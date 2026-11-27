@@ -1,0 +1,44 @@
+---
+import HandbookLayout from '../../layouts/HandbookLayout.astro';
+import { TRACKS, getModulesForTrack } from '../../data/curriculum';
+import { withBase } from '../../lib/paths';
+
+const headings = TRACKS.map((track) => ({
+  depth: 2,
+  slug: track.slug,
+  text: track.title,
+}));
+---
+
+<HandbookLayout title="Tracks | Data Engineering Handbook" headings={headings}>
+  <article class="prose">
+    <h1>Tracks Overview</h1>
+    <p>
+      The curriculum spans five tracks and twenty modules, progressing from shell tooling and SQL
+      fundamentals to distributed pipelines, governance, and production system design.
+    </p>
+
+    {TRACKS.map((track) => {
+      const modules = getModulesForTrack(track.slug);
+      return (
+        <section>
+          <h2 id={track.slug}>
+            <a href={withBase(`/tracks/${track.slug}/`)}>{track.title}</a>
+          </h2>
+          <p>{track.summary}</p>
+          <ul>
+            {modules.map((mod) => (
+              <li>
+                <a href={withBase(`/tracks/${track.slug}/#module-${mod.slug}`)}>
+                  Module {String(mod.number).padStart(2, '0')}: {mod.title}
+                </a>{' '}
+                ({mod.targetLessons} lessons
+                {mod.targetProblems > 0 ? `, ${mod.targetProblems} problems` : ''})
+              </li>
+            ))}
+          </ul>
+        </section>
+      );
+    })}
+  </article>
+</HandbookLayout>

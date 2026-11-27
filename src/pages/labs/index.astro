@@ -1,0 +1,23 @@
+---
+import HandbookLayout from '../../layouts/HandbookLayout.astro';
+---
+
+<HandbookLayout title="Local Labs | Data Engineering Handbook">
+  <article class="prose">
+    <h1>Local Hands-On Labs</h1>
+    <p>
+      Topics that require multi-container networking, persistent databases, or cloud emulation run
+      locally with Docker Compose under <code>/labs</code>. Each lab ships with starter code,
+      infrastructure setup, and a verified solution.
+    </p>
+    <ul>
+      <li>Postgres ingestion pipeline with Python (Milestone 6)</li>
+      <li>Airflow DAG with retries, backfill, and data quality checks (Milestone 6)</li>
+      <li>dbt project running locally on DuckDB (Milestone 6)</li>
+      <li>PySpark batch job with a skewed join fix (Milestone 6)</li>
+      <li>Kafka producer and consumer with windowed aggregation (Milestone 7)</li>
+      <li>Debezium Postgres CDC into an Iceberg or Delta lake folder (Milestone 7)</li>
+      <li>Terraform S3 bucket and IAM role plan (Milestone 7)</li>
+    </ul>
+  </article>
+</HandbookLayout>

@@ -1,0 +1,193 @@
+---
+import BaseLayout from './BaseLayout.astro';
+import Sidebar from '../components/Sidebar.astro';
+import TableOfContents, { type TocHeading } from '../components/TableOfContents.astro';
+
+interface Props {
+  title: string;
+  description?: string;
+  headings?: TocHeading[];
+  activeTrackSlug?: string;
+  activeModuleSlug?: string;
+}
+
+const { title, description, headings = [], activeTrackSlug, activeModuleSlug } = Astro.props;
+const currentPath = Astro.url.pathname;
+const visibleHeadings = headings.filter((h) => h.depth >= 2 && h.depth <= 3);
+---
+
+<BaseLayout title={title} description={description}>
+  <div class="handbook-shell">
+    <aside class="handbook-sidebar" aria-label="Curriculum sidebar">
+      <Sidebar
+        currentPath={currentPath}
+        activeTrackSlug={activeTrackSlug}
+        activeModuleSlug={activeModuleSlug}
+      />
+    </aside>
+
+    <main id="main-content" class="handbook-main">
+      <details class="mobile-sidebar-drawer">
+        <summary class="mobile-sidebar-drawer__summary">Browse tracks and modules</summary>
+        <div class="mobile-sidebar-drawer__body">
+          <Sidebar
+            currentPath={currentPath}
+            activeTrackSlug={activeTrackSlug}
+            activeModuleSlug={activeModuleSlug}
+          />
+        </div>
+      </details>
+
+      {visibleHeadings.length > 0 && (
+        <details class="mobile-toc-drawer">
+          <summary class="mobile-toc-drawer__summary">On this page</summary>
+          <div class="mobile-toc-drawer__body">
+            <TableOfContents headings={visibleHeadings} />
+          </div>
+        </details>
+      )}
+
+      <div class="handbook-content">
+        <slot />
+      </div>
+    </main>
+
+    {visibleHeadings.length > 0 && (
+      <aside class="handbook-toc" aria-label="Table of contents">
+        <TableOfContents headings={visibleHeadings} />
+      </aside>
+    )}
+  </div>
+
+  <script is:inline>
+    (() => {
+      const links = Array.prototype.slice.call(document.querySelectorAll('[data-toc-link]'));
+      if (!links.length || !('IntersectionObserver' in window)) return;
+
+      const headingEls = links
+        .map((link) => {
+          const id = link.getAttribute('data-toc-link');
+          return id ? document.getElementById(id) : null;
+        })
+        .filter(Boolean);
+
+      if (!headingEls.length) return;
+
+      function setActive(id) {
+        links.forEach((link) => {
+          link.setAttribute(
+            'data-active',
+            link.getAttribute('data-toc-link') === id ? 'true' : 'false'
+          );
+        });
+      }
+
+      setActive(headingEls[0].id);
+
+      const observer = new IntersectionObserver(
+        (entries) => {
+          entries.forEach((entry) => {
+            if (entry.isIntersecting) {
+              setActive(entry.target.id);
+            }
+          });
+        },
+        { rootMargin: '-80px 0px -70% 0px', threshold: 0 }
+      );
+
+      headingEls.forEach((el) => {
+        observer.observe(el);
+      });
+    })();
+  </script>
+</BaseLayout>
+
+<style>
+  .handbook-shell {
+    max-width: var(--container-max);
+    margin: 0 auto;
+    padding: var(--space-6) var(--space-5);
+    display: grid;
+    grid-template-columns: var(--sidebar-width) minmax(0, 1fr) var(--toc-width);
+    gap: var(--space-8);
+    align-items: start;
+  }
+
+  .handbook-sidebar {
+    position: sticky;
+    top: calc(var(--header-height) + var(--space-6));
+    max-height: calc(100vh - var(--header-height) - var(--space-8));
+    overflow-y: auto;
+    padding-right: var(--space-3);
+  }
+
+  .handbook-main {
+    min-width: 0;
+  }
+
+  .handbook-content {
+    min-width: 0;
+  }
+
+  .handbook-toc {
+    position: sticky;
+    top: calc(var(--header-height) + var(--space-6));
+    max-height: calc(100vh - var(--header-height) - var(--space-8));
+    overflow-y: auto;
+  }
+
+  .mobile-sidebar-drawer,
+  .mobile-toc-drawer {
+    display: none;
+    margin-bottom: var(--space-4);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    background: var(--bg-surface);
+    padding: var(--space-2) var(--space-3);
+  }
+
+  .mobile-sidebar-drawer__summary,
+  .mobile-toc-drawer__summary {
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: var(--text-primary);
+    cursor: pointer;
+  }
+
+  .mobile-sidebar-drawer__body,
+  .mobile-toc-drawer__body {
+    margin-top: var(--space-3);
+    padding-top: var(--space-3);
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  @media (max-width: 1160px) {
+    .handbook-shell {
+      grid-template-columns: var(--sidebar-width) minmax(0, 1fr);
+    }
+
+    .handbook-toc {
+      display: none;
+    }
+
+    .mobile-toc-drawer {
+      display: block;
+    }
+  }
+
+  @media (max-width: 900px) {
+    .handbook-shell {
+      grid-template-columns: minmax(0, 1fr);
+      padding: var(--space-4);
+      gap: var(--space-4);
+    }
+
+    .handbook-sidebar {
+      display: none;
+    }
+
+    .mobile-sidebar-drawer {
+      display: block;
+    }
+  }
+</style>

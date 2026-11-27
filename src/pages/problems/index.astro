@@ -1,0 +1,44 @@
+---
+import HandbookLayout from '../../layouts/HandbookLayout.astro';
+import { MODULES } from '../../data/curriculum';
+import { withBase } from '../../lib/paths';
+
+const problemModules = MODULES.filter((m) => m.targetProblems > 0);
+---
+
+<HandbookLayout title="Practice Problems | Data Engineering Handbook">
+  <article class="prose">
+    <h1>Practice Problems</h1>
+    <p>
+      In-browser practice problems run DuckDB WASM against real public Parquet datasets and Python
+      tests in Pyodide, alongside self-graded data modeling and system design prompts.
+    </p>
+    <p>
+      The interactive problem runners and initial datasets will be added in Milestone 3, followed by
+      module problem sets in Milestones 4 through 7.
+    </p>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Module</th>
+            <th>Title</th>
+            <th>Planned Problems</th>
+          </tr>
+        </thead>
+        <tbody>
+          {problemModules.map((mod) => (
+            <tr>
+              <td>{String(mod.number).padStart(2, '0')}</td>
+              <td>
+                <a href={withBase(`/tracks/${mod.trackSlug}/#module-${mod.slug}`)}>{mod.title}</a>
+              </td>
+              <td>{mod.targetProblems}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  </article>
+</HandbookLayout>

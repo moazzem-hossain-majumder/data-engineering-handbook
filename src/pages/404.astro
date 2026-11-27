@@ -1,42 +1,22 @@
 ---
+import BaseLayout from '../layouts/BaseLayout.astro';
 import { withBase } from '../lib/paths';
 ---
 
-<!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Page not found | Data Engineering Handbook</title>
-    <link rel="icon" type="image/svg+xml" href={withBase('/favicon.svg')} />
-    <style>
-      body {
-        margin: 0;
-        padding: 3rem 1.25rem;
-        font-family:
-          system-ui,
-          -apple-system,
-          sans-serif;
-        line-height: 1.6;
-        background: #faf9f5;
-        color: #1a1b1e;
-      }
-      main {
-        max-width: 68ch;
-        margin: 0 auto;
-      }
-      a {
-        color: #1e5b70;
-      }
-    </style>
-  </head>
-  <body>
-    <main>
-      <h1>404: Page not found</h1>
-      <p>The requested lesson or problem path does not exist yet.</p>
-      <p>
-        <a href={withBase('/')}>Return to the curriculum map</a>
-      </p>
-    </main>
-  </body>
-</html>
+<BaseLayout title="Page not found | Data Engineering Handbook">
+  <main id="main-content" class="not-found prose">
+    <h1>404: Page not found</h1>
+    <p>The requested lesson, problem, or lab path does not exist.</p>
+    <p>
+      <a href={withBase('/')}>Return to the curriculum map</a>
+    </p>
+  </main>
+</BaseLayout>
+
+<style>
+  .not-found {
+    max-width: var(--measure-prose);
+    margin: var(--space-10) auto;
+    padding: 0 var(--space-5);
+  }
+</style>

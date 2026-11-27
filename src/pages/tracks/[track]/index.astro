@@ -1,0 +1,82 @@
+---
+import HandbookLayout from '../../../layouts/HandbookLayout.astro';
+import { TRACKS, getModulesForTrack, type TrackSpec } from '../../../data/curriculum';
+import { withBase } from '../../../lib/paths';
+
+export function getStaticPaths() {
+  return TRACKS.map((track) => ({
+    params: { track: track.slug },
+    props: { track },
+  }));
+}
+
+interface Props {
+  track: TrackSpec;
+}
+
+const { track } = Astro.props;
+const modules = getModulesForTrack(track.slug);
+const headings = modules.map((mod) => ({
+  depth: 2,
+  slug: `module-${mod.slug}`,
+  text: `Module ${String(mod.number).padStart(2, '0')}: ${mod.title}`,
+}));
+---
+
+<HandbookLayout
+  title={`${track.title} | Data Engineering Handbook`}
+  description={track.summary}
+  headings={headings}
+  activeTrackSlug={track.slug}
+>
+  <article class="prose">
+    <h1>{track.title}</h1>
+    <p>{track.summary}</p>
+
+    {modules.map((mod) => (
+      <section class="track-module" id={`module-${mod.slug}`}>
+        <h2>
+          Module {String(mod.number).padStart(2, '0')}: {mod.title}
+        </h2>
+        <p>{mod.summary}</p>
+        <p class="track-module__meta">
+          <strong>Prerequisites:</strong>{' '}
+          {mod.prerequisites.length > 0 ? mod.prerequisites.join(', ') : 'None'} ·{' '}
+          <strong>Target scope:</strong> {mod.targetLessons} lessons
+          {mod.targetProblems > 0 ? `, ${mod.targetProblems} practice problems` : ''}
+        </p>
+
+        {mod.lessons.length > 0 ? (
+          <ol>
+            {mod.lessons.map((lesson) =>
+              lesson.available ? (
+                <li>
+                  <a href={withBase(`/tracks/${track.slug}/${mod.slug}/${lesson.slug}/`)}>
+                    {lesson.title}
+                  </a>{' '}
+                  ({lesson.estimatedMinutes} min, {lesson.difficulty})
+                </li>
+              ) : (
+                <li>
+                  {lesson.title} (planned, {lesson.estimatedMinutes} min)
+                </li>
+              )
+            )}
+          </ol>
+        ) : (
+          <p class="track-module__planned">
+            Topics: {mod.topics.join(', ')}. Lessons will be published in upcoming milestones.
+          </p>
+        )}
+      </section>
+    ))}
+  </article>
+</HandbookLayout>
+
+<style>
+  .track-module__meta,
+  .track-module__planned {
+    font-size: var(--text-sm);
+    color: var(--text-secondary);
+  }
+</style>

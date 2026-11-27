@@ -1,78 +1,377 @@
 ---
+import BaseLayout from '../layouts/BaseLayout.astro';
+import {
+  TRACKS,
+  TOTAL_TARGET_LESSONS,
+  TOTAL_TARGET_PROBLEMS,
+  getModulesForTrack,
+} from '../data/curriculum';
 import { withBase } from '../lib/paths';
 ---
 
-<!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Data Engineering Handbook</title>
-    <meta
-      name="description"
-      content="Open-source curriculum from shell, Git, and SQL to batch, streaming, data modeling, cloud, and system design."
-    />
-    <link rel="icon" type="image/svg+xml" href={withBase('/favicon.svg')} />
-    <style>
-      :root {
-        color-scheme: light dark;
-      }
-      body {
-        margin: 0;
-        padding: 3rem 1.25rem;
-        font-family:
-          system-ui,
-          -apple-system,
-          sans-serif;
-        line-height: 1.6;
-        background: #faf9f5;
-        color: #1a1b1e;
-      }
-      main {
-        max-width: 68ch;
-        margin: 0 auto;
-      }
-      h1 {
-        font-size: 1.75rem;
-        margin: 0 0 0.75rem;
-      }
-      p {
-        margin: 0 0 1rem;
-      }
-      code {
-        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-        font-size: 0.9em;
-      }
-      a {
-        color: #1e5b70;
-      }
-      @media (prefers-color-scheme: dark) {
-        body {
-          background: #15171a;
-          color: #e6e8eb;
-        }
-        a {
-          color: #5fa8c2;
-        }
-      }
-    </style>
-  </head>
-  <body>
-    <main>
-      <h1>Data Engineering Handbook</h1>
-      <p>
-        Milestone 0 build verification shell. Site configured for{' '}
-        <code>/data-engineering-handbook/</code>.
-      </p>
-      <p>
-        Next milestones add the design system, curriculum map across 5 tracks and 20 modules,
-        in-browser DuckDB SQL and Pyodide Python practice engines, local Docker labs, and capstones.
-      </p>
-      <p>
-        <a href="https://github.com/moazzem-hossain-majumder/data-engineering-handbook">
-          GitHub Repository
-        </a>
-      </p>
-    </main>
-  </body>
-</html>
+<BaseLayout title="Data Engineering Handbook">
+  <main id="main-content" class="curriculum-home">
+    <header class="curriculum-header">
+      <div class="curriculum-header__top">
+        <div>
+          <h1>Curriculum Map</h1>
+          <p class="curriculum-header__lead">
+            From shell, Git, and SQL to batch processing, streaming, dimensional modeling, cloud
+            infrastructure, and system design.
+          </p>
+        </div>
+        <div class="progress-summary" aria-label="Curriculum progress summary">
+          <div class="progress-summary__row">
+            <span class="progress-summary__label">Lessons</span>
+            <span class="progress-summary__value" data-progress-lessons>
+              1 live · {TOTAL_TARGET_LESSONS} planned
+            </span>
+          </div>
+          <div class="progress-summary__row">
+            <span class="progress-summary__label">Problems</span>
+            <span class="progress-summary__value" data-progress-problems>
+              0 / {TOTAL_TARGET_PROBLEMS} solved
+            </span>
+          </div>
+          <div class="progress-summary__row">
+            <span class="progress-summary__label">Engines</span>
+            <span class="progress-summary__value">DuckDB WASM · Pyodide · Docker</span>
+          </div>
+        </div>
+      </div>
+
+      <nav class="track-jump" aria-label="Jump to track">
+        {TRACKS.map((track) => (
+          <a class="track-jump__link" href={`#track-${track.id.toLowerCase()}`}>
+            {track.title}
+          </a>
+        ))}
+      </nav>
+    </header>
+
+    <div class="tracks-stack">
+      {TRACKS.map((track) => {
+        const modules = getModulesForTrack(track.slug);
+        const trackLessons = modules.reduce((sum, m) => sum + m.targetLessons, 0);
+        const trackProblems = modules.reduce((sum, m) => sum + m.targetProblems, 0);
+
+        return (
+          <section class="track-section" id={`track-${track.id.toLowerCase()}`}>
+            <div class="track-section__header">
+              <div>
+                <h2>
+                  <a class="track-section__title-link" href={withBase(`/tracks/${track.slug}/`)}>
+                    {track.title}
+                  </a>
+                </h2>
+                <p class="track-section__summary">{track.summary}</p>
+              </div>
+              <p class="track-section__counts">
+                {modules.length} modules · {trackLessons} lessons · {trackProblems} problems
+              </p>
+            </div>
+
+            <div class="module-grid">
+              {modules.map((mod) => {
+                const firstLiveLesson = mod.lessons.find((l) => l.available);
+
+                return (
+                  <article class="module-card">
+                    <div class="module-card__top">
+                      <span class="module-card__num">
+                        Module {String(mod.number).padStart(2, '0')}
+                      </span>
+                      <span class="module-card__prereq">
+                        {mod.prerequisites.length > 0
+                          ? `Prereq: ${mod.prerequisites.join(', ')}`
+                          : 'No prerequisites'}
+                      </span>
+                    </div>
+
+                    <h3 class="module-card__title">
+                      <a href={withBase(`/tracks/${track.slug}/#module-${mod.slug}`)}>
+                        {mod.title}
+                      </a>
+                    </h3>
+
+                    <p class="module-card__summary">{mod.summary}</p>
+
+                    <ul class="module-card__topics" aria-label={`Topics in ${mod.title}`}>
+                      {mod.topics.map((topic) => (
+                        <li>{topic}</li>
+                      ))}
+                    </ul>
+
+                    <div class="module-card__footer">
+                      <span class="module-card__stats">
+                        {mod.targetLessons} lessons
+                        {mod.targetProblems > 0 ? ` · ${mod.targetProblems} problems` : ''}
+                      </span>
+                      {firstLiveLesson ? (
+                        <a
+                          class="module-card__cta"
+                          href={withBase(
+                            `/tracks/${track.slug}/${mod.slug}/${firstLiveLesson.slug}/`
+                          )}
+                        >
+                          Start lesson
+                        </a>
+                      ) : (
+                        <a
+                          class="module-card__cta module-card__cta--muted"
+                          href={withBase(`/tracks/${track.slug}/#module-${mod.slug}`)}
+                        >
+                          Syllabus
+                        </a>
+                      )}
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          </section>
+        );
+      })}
+    </div>
+  </main>
+</BaseLayout>
+
+<style>
+  .curriculum-home {
+    max-width: var(--container-max);
+    margin: 0 auto;
+    padding: var(--space-6) var(--space-5) var(--space-10);
+  }
+
+  .curriculum-header {
+    padding-bottom: var(--space-6);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .curriculum-header__top {
+    display: grid;
+    grid-template-columns: minmax(0, 1.5fr) minmax(16rem, 1fr);
+    gap: var(--space-6);
+    align-items: start;
+  }
+
+  .curriculum-header h1 {
+    margin: 0 0 var(--space-2);
+  }
+
+  .curriculum-header__lead {
+    margin: 0;
+    color: var(--text-secondary);
+    max-width: 62ch;
+  }
+
+  .progress-summary {
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    background: var(--bg-surface);
+    padding: var(--space-3) var(--space-4);
+    font-size: var(--text-sm);
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+  }
+
+  .progress-summary__row {
+    display: flex;
+    justify-content: space-between;
+    gap: var(--space-3);
+  }
+
+  .progress-summary__label {
+    color: var(--text-muted);
+  }
+
+  .progress-summary__value {
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    color: var(--text-primary);
+    text-align: right;
+  }
+
+  .track-jump {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+    margin-top: var(--space-5);
+  }
+
+  .track-jump__link {
+    font-size: var(--text-xs);
+    font-weight: 500;
+    text-decoration: none;
+    color: var(--text-secondary);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    padding: 0.3rem 0.65rem;
+  }
+
+  .track-jump__link:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  .tracks-stack {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-10);
+    margin-top: var(--space-8);
+  }
+
+  .track-section__header {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: var(--space-3);
+    margin-bottom: var(--space-4);
+    padding-bottom: var(--space-3);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .track-section__header h2 {
+    margin: 0 0 var(--space-1);
+    padding: 0;
+    border: 0;
+  }
+
+  .track-section__title-link {
+    color: var(--text-primary);
+    text-decoration: none;
+  }
+
+  .track-section__title-link:hover {
+    color: var(--accent);
+    text-decoration: underline;
+  }
+
+  .track-section__summary {
+    margin: 0;
+    font-size: var(--text-sm);
+    color: var(--text-secondary);
+  }
+
+  .track-section__counts {
+    margin: 0;
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+
+  .module-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(17.5rem, 1fr));
+    gap: var(--space-4);
+  }
+
+  .module-card {
+    display: flex;
+    flex-direction: column;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    background: var(--bg-elevated);
+    padding: var(--space-4);
+  }
+
+  .module-card__top {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: var(--space-2);
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    color: var(--text-muted);
+    margin-bottom: var(--space-2);
+  }
+
+  .module-card__prereq {
+    text-align: right;
+  }
+
+  .module-card__title {
+    font-size: 1.1rem;
+    margin: 0 0 var(--space-2);
+  }
+
+  .module-card__title a {
+    color: var(--text-primary);
+    text-decoration: none;
+  }
+
+  .module-card__title a:hover {
+    color: var(--accent);
+    text-decoration: underline;
+  }
+
+  .module-card__summary {
+    margin: 0 0 var(--space-3);
+    font-size: var(--text-sm);
+    color: var(--text-secondary);
+    line-height: var(--line-height-ui);
+  }
+
+  .module-card__topics {
+    list-style: none;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+    margin: 0 0 var(--space-4);
+    padding: 0;
+  }
+
+  .module-card__topics li {
+    margin: 0;
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    color: var(--text-secondary);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    padding: 0.1rem 0.4rem;
+  }
+
+  .module-card__footer {
+    margin-top: auto;
+    padding-top: var(--space-3);
+    border-top: 1px solid var(--border-subtle);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: var(--space-2);
+    font-size: var(--text-xs);
+  }
+
+  .module-card__stats {
+    font-family: var(--font-mono);
+    color: var(--text-muted);
+  }
+
+  .module-card__cta {
+    font-weight: 600;
+    text-decoration: none;
+  }
+
+  .module-card__cta--muted {
+    color: var(--text-secondary);
+  }
+
+  @media (max-width: 820px) {
+    .curriculum-home {
+      padding: var(--space-4) var(--space-4) var(--space-8);
+    }
+
+    .curriculum-header__top {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .module-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+</style>

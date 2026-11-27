@@ -1,0 +1,28 @@
+---
+import HandbookLayout from '../../layouts/HandbookLayout.astro';
+---
+
+<HandbookLayout title="Capstone Projects | Data Engineering Handbook">
+  <article class="prose">
+    <h1>Capstone Projects</h1>
+    <p>
+      Three end-to-end capstone projects tie together ingestion, modeling, transformation,
+      orchestration, streaming, testing, and cost control. Full specifications, architecture
+      diagrams, and grading rubrics arrive in Milestone 8.
+    </p>
+    <ol>
+      <li>
+        <strong>Batch ELT Platform:</strong> public API ingestion to object storage and DuckDB or
+        BigQuery, dbt models, automated tests, orchestration, and reporting.
+      </li>
+      <li>
+        <strong>Streaming Lakehouse:</strong> Kafka event stream with windowed aggregates, watermark
+        late-data handling, and sink to a lakehouse table.
+      </li>
+      <li>
+        <strong>Full Data Platform:</strong> CDC plus batch and streaming pipelines, data contracts,
+        lineage tracking, CI/CD, and documented cost tradeoffs.
+      </li>
+    </ol>
+  </article>
+</HandbookLayout>

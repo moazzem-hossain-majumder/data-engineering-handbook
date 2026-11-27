@@ -1,0 +1,86 @@
+---
+export interface TocHeading {
+  depth: number;
+  slug: string;
+  text: string;
+}
+
+interface Props {
+  headings: TocHeading[];
+}
+
+const { headings } = Astro.props;
+const visibleHeadings = headings.filter((h) => h.depth >= 2 && h.depth <= 3);
+---
+
+{visibleHeadings.length > 0 && (
+  <nav class="toc" aria-label="On this page">
+    <h2 class="toc__title">On this page</h2>
+    <ul class="toc__list">
+      {visibleHeadings.map((heading) => (
+        <li class:list={['toc__item', { 'toc__item--nested': heading.depth === 3 }]}>
+          <a class="toc__link" href={`#${heading.slug}`} data-toc-link={heading.slug}>
+            {heading.text}
+          </a>
+        </li>
+      ))}
+    </ul>
+  </nav>
+)}
+
+<style>
+  .toc {
+    font-size: var(--text-xs);
+    line-height: var(--line-height-ui);
+  }
+
+  .toc__title {
+    font-family: var(--font-sans);
+    font-size: var(--text-xs);
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-muted);
+    margin: 0 0 var(--space-3);
+    padding: 0;
+    border: 0;
+  }
+
+  .toc__list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    border-left: 1px solid var(--border-subtle);
+  }
+
+  .toc__item {
+    margin: 0;
+  }
+
+  .toc__item + .toc__item {
+    margin-top: 0;
+  }
+
+  .toc__link {
+    display: block;
+    padding: 0.25rem 0 0.25rem var(--space-3);
+    color: var(--text-secondary);
+    text-decoration: none;
+    border-left: 2px solid transparent;
+    margin-left: -1px;
+  }
+
+  .toc__item--nested .toc__link {
+    padding-left: var(--space-5);
+  }
+
+  .toc__link:hover {
+    color: var(--text-primary);
+  }
+
+  .toc__link[data-active='true'] {
+    color: var(--accent);
+    border-left-color: var(--accent);
+    font-weight: 600;
+  }
+</style>

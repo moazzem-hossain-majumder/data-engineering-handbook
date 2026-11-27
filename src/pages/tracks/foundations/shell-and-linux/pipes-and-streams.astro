@@ -1,0 +1,371 @@
+---
+import LessonLayout from '../../../../layouts/LessonLayout.astro';
+import CodeBlock from '../../../../components/CodeBlock.astro';
+import { withBase } from '../../../../lib/paths';
+
+const headings = [
+  { depth: 2, slug: 'why-this-matters', text: 'Why this matters' },
+  { depth: 2, slug: 'core-idea', text: 'Core idea' },
+  { depth: 2, slug: 'worked-example', text: 'Worked example' },
+  { depth: 2, slug: 'common-mistakes', text: 'Common mistakes' },
+  { depth: 2, slug: 'practice', text: 'Practice' },
+  { depth: 2, slug: 'check-yourself', text: 'Check yourself' },
+  { depth: 2, slug: 'further-reading', text: 'Further reading' },
+];
+
+const workedScript = `#!/usr/bin/env bash
+set -euo pipefail
+
+# Count HTTP 5xx errors per source IP from a gzipped ingestion log
+# without copying uncompressed output onto local disk.
+gzip -dc /var/log/ingest/api-2026-11-27.log.gz \\
+  | awk '$9 ~ /^5[0-9]{2}$/ { counts[$1]++ } END { for (ip in counts) print counts[ip], ip }' \\
+  | sort -nr \\
+  | head -n 5`;
+
+const sampleOutput = `148 10.24.8.19
+63 10.24.11.42
+19 10.24.3.7
+4 10.24.9.105`;
+---
+
+<LessonLayout
+  title="Standard Streams, Pipes, and Exit Codes"
+  description="Inspect and chain multi-gigabyte ingestion logs safely in Unix shells using stdin, stdout, stderr, pipes, and pipefail."
+  trackSlug="foundations"
+  trackTitle="Track A: Foundations"
+  moduleSlug="shell-and-linux"
+  moduleNumber={1}
+  moduleTitle="Shell and Linux for Data Work"
+  difficulty="beginner"
+  estimatedMinutes={15}
+  prerequisites={[]}
+  tags={['bash', 'pipes', 'streams', 'exit-codes']}
+  lastReviewed="2026-11-27"
+  headings={headings}
+>
+  <h2 id="why-this-matters">Why this matters</h2>
+  <p>
+    An ingestion worker crashes after downloading a 14 GB compressed log archive onto a container
+    with 4 GB of RAM. Loading that file into a Python list triggers an out-of-memory kill, whereas
+    streaming it line by line through Unix pipes inspects the failing records in seconds using
+    almost zero memory. Without strict exit-code handling, a failed upstream download in a piped
+    shell step can silently leave an empty staging table while reporting success to the scheduler.
+  </p>
+
+  <h2 id="core-idea">Core idea</h2>
+  <p>
+    Every Unix process opens three numbered file descriptors at startup: standard input (
+    <code>0</code>, <code>stdin</code>), standard output (<code>1</code>, <code>stdout</code>), and
+    standard error (<code>2</code>, <code>stderr</code>). A pipe (<code>|</code>) connects the{' '}
+    <code>stdout</code> of the left command directly to the <code>stdin</code> of the right command
+    through a bounded kernel memory buffer, typically 64 KB on Linux. Neither command needs to
+    buffer the full file, and <code>stderr</code> stays separate so warning messages do not corrupt
+    downstream data rows.
+  </p>
+
+  <figure class="diagram-figure">
+    <svg
+      viewBox="0 0 680 180"
+      width="680"
+      height="180"
+      role="img"
+      aria-labelledby="streams-diagram-title"
+      class="concept-svg"
+    >
+      <title id="streams-diagram-title">
+        Unix process pipeline connecting stdout to stdin while routing stderr separately
+      </title>
+      <defs>
+        <marker
+          id="arrow"
+          viewBox="0 0 10 10"
+          refX="8"
+          refY="5"
+          markerWidth="6"
+          markerHeight="6"
+          orient="auto-start-reverse"
+        >
+          <path d="M 0 1 L 10 5 L 0 9 z" class="svg-arrow"></path>
+        </marker>
+      </defs>
+
+      <rect x="20" y="28" width="150" height="62" rx="4" class="svg-box"></rect>
+      <text x="95" y="54" text-anchor="middle" class="svg-title">
+        gzip -dc
+      </text>
+      <text x="95" y="74" text-anchor="middle" class="svg-sub">
+        fd 1 (stdout)
+      </text>
+
+      <rect x="245" y="28" width="160" height="62" rx="4" class="svg-box"></rect>
+      <text x="325" y="54" text-anchor="middle" class="svg-title">
+        awk filter
+      </text>
+      <text x="325" y="74" text-anchor="middle" class="svg-sub">
+        fd 0 in / fd 1 out
+      </text>
+
+      <rect x="480" y="28" width="175" height="62" rx="4" class="svg-box"></rect>
+      <text x="567" y="54" text-anchor="middle" class="svg-title">
+        sort -nr | head
+      </text>
+      <text x="567" y="74" text-anchor="middle" class="svg-sub">
+        exit code via pipefail
+      </text>
+
+      <line x1="170" y1="59" x2="241" y2="59" class="svg-line" marker-end="url(#arrow)"></line>
+      <text x="205" y="49" text-anchor="middle" class="svg-label">
+        64 KB pipe
+      </text>
+
+      <line x1="405" y1="59" x2="476" y2="59" class="svg-line" marker-end="url(#arrow)"></line>
+      <text x="440" y="49" text-anchor="middle" class="svg-label">
+        pipe
+      </text>
+
+      <line
+        x1="95"
+        y1="90"
+        x2="95"
+        y2="132"
+        class="svg-line svg-line--err"
+        marker-end="url(#arrow)"
+      ></line>
+      <text x="106" y="122" class="svg-label">
+        fd 2 (stderr) to terminal or error log
+      </text>
+    </svg>
+    <figcaption>
+      Pipes connect file descriptor 1 (stdout) to file descriptor 0 (stdin) in fixed-size kernel
+      buffers while keeping stderr isolated.
+    </figcaption>
+  </figure>
+
+  <p>
+    Every process also returns an integer exit code from <code>0</code> to <code>255</code> when it
+    terminates. Zero means success; any non-zero value indicates failure. By default, Bash sets the
+    exit code of a pipeline to the status of the <em>last</em> command only, so enabling{' '}
+    <code>set -euo pipefail</code> ensures any broken stage aborts the script instead of passing
+    truncated data downstream.
+  </p>
+
+  <h2 id="worked-example">Worked example</h2>
+  <p>
+    This command scans an API gateway archive for HTTP 5xx status codes and ranks the top five
+    client IP addresses without decompressing the file to disk.
+  </p>
+
+  <CodeBlock code={workedScript} lang="bash" filename="scripts/top_5xx_ips.sh" />
+
+  <p>Key behavior on each line:</p>
+  <ul>
+    <li>
+      <code>set -euo pipefail</code> exits immediately on an undefined variable (<code>-u</code>),
+      any non-zero standalone command (<code>-e</code>), or any failing stage inside a pipeline (
+      <code>-o pipefail</code>).
+    </li>
+    <li>
+      <code>gzip -dc</code> decompresses to <code>stdout</code> without removing or modifying the
+      source <code>.gz</code> archive.
+    </li>
+    <li>
+      <code>awk '$9 ~ /^5[0-9]&#123;2&#125;$/ ...'</code> checks column 9 in a single pass and
+      aggregates counts in memory keyed only by distinct failing IP addresses.
+    </li>
+    <li>
+      <code>sort -nr | head -n 5</code> prints the five busiest failing client IPs. Note that{' '}
+      <code>head</code> closes the pipe early once five lines arrive, sending <code>SIGPIPE</code>{' '}
+      (exit code 141) upstream if the upstream writer has not exited yet.
+    </li>
+  </ul>
+
+  <CodeBlock code={sampleOutput} lang="text" filename="stdout" />
+
+  <h2 id="common-mistakes">Common mistakes</h2>
+  <ul>
+    <li>
+      <strong>Masking upstream failures without pipefail:</strong> Symptom: a pipeline step{' '}
+      <code>curl -sS https://api.example.com/export | jq '.rows[]' &gt; out.json</code> exits
+      <code>0</code> on an HTTP 500 timeout because <code>jq</code> parsed empty input cleanly,
+      truncating yesterday's extract. Fix: always set <code>set -euo pipefail</code> and pass{' '}
+      <code>--fail</code> to <code>curl</code>.
+    </li>
+    <li>
+      <strong>Redirecting stderr after stdout is redirected:</strong> Symptom: running{' '}
+      <code>python ingest.py 2&gt;&amp;1 &gt; run.log</code> writes error traces to the console
+      instead of <code>run.log</code> because file descriptor <code>2</code> copied the original
+      terminal descriptor before <code>1</code> moved. Fix: redirect stdout first, then duplicate:{' '}
+      <code>python ingest.py &gt; run.log 2&gt;&amp;1</code>.
+    </li>
+    <li>
+      <strong>Ignoring SIGPIPE exit 141 under pipefail:</strong> Symptom: a script using{' '}
+      <code>set -o pipefail</code> fails intermittently on <code>zcat big.gz | head -n 10</code>{' '}
+      because <code>head</code> closes the read end early. Fix: restrict early-exit inspection to
+      interactive checks or handle <code>SIGPIPE</code> explicitly when sampling in automated
+      scripts.
+    </li>
+    <li>
+      <strong>Overwriting an input file in the same pipeline:</strong> Symptom: running{' '}
+      <code>sort events.csv &gt; events.csv</code> produces a zero-byte file because the shell
+      truncates the redirection target before <code>sort</code> starts reading. Fix: write to a
+      temporary path and atomically <code>mv</code> on success.
+    </li>
+  </ul>
+
+  <h2 id="practice">Practice</h2>
+  <p>
+    Module 1 builds shell fluency before interactive SQL and Python drills begin in Modules 3 and 4.
+    Interactive DuckDB SQL and Pyodide problem sets unlock in Milestone 3 and Milestone 4; for now,
+    verify the concepts using the self-check below and inspect the{' '}
+    <a href={withBase('/problems/')}>Problems catalog</a>.
+  </p>
+
+  <h2 id="check-yourself">Check yourself</h2>
+  <div class="quiz-preview">
+    <details class="quiz-item">
+      <summary>
+        1. Why does <code>python extract.py 2&gt;&amp;1 &gt; output.csv</code> fail to capture error
+        messages inside <code>output.csv</code>?
+      </summary>
+      <p>
+        Redirections evaluate left to right. <code>2&gt;&amp;1</code> points <code>stderr</code> at
+        where <code>stdout</code> currently points (the terminal), before{' '}
+        <code>&gt; output.csv</code> redirects <code>stdout</code> to the file. Placing{' '}
+        <code>&gt; output.csv</code> first fixes the order.
+      </p>
+    </details>
+
+    <details class="quiz-item">
+      <summary>
+        2. Which command fails loudly if the first stage of a three-stage pipeline returns exit code
+        2?
+      </summary>
+      <p>
+        Enabling <code>set -o pipefail</code> returns the rightmost non-zero exit code in the
+        pipeline instead of masking it behind the final command's exit status.
+      </p>
+    </details>
+
+    <details class="quiz-item">
+      <summary>
+        3. Why does <code>awk</code> use less RAM than loading a 10 GB CSV into a Python list?
+      </summary>
+      <p>
+        <code>awk</code> processes one record at a time from <code>stdin</code> and discards lines
+        immediately unless explicitly stored in an associative array, keeping memory proportional to
+        aggregated keys rather than total input bytes.
+      </p>
+    </details>
+  </div>
+
+  <h2 id="further-reading">Further reading</h2>
+  <ul class="further-reading">
+    <li>
+      <a href="https://github.com/DataTalksClub/data-engineering-zoomcamp">
+        DataTalksClub/data-engineering-zoomcamp
+      </a>{' '}
+      - Linux, Docker, and CLI ingestion patterns used at the start of containerized data workflows.
+    </li>
+    <li>
+      <a href="https://github.com/data-engineering-community/data-engineering-wiki">
+        data-engineering-community/data-engineering-wiki
+      </a>{' '}
+      - Community reference notes on foundational tooling and operational hygiene.
+    </li>
+    <li>
+      <a href="https://www.gnu.org/software/bash/manual/html_node/Pipelines.html">
+        GNU Bash Reference: Pipelines and Exit Status
+      </a>{' '}
+      - Authoritative specification of <code>pipefail</code>, redirection ordering, and file
+      descriptors.
+    </li>
+  </ul>
+</LessonLayout>
+
+<style>
+  .diagram-figure {
+    margin: var(--space-6) 0;
+    padding: var(--space-4);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    background: var(--bg-surface);
+  }
+
+  .diagram-figure figcaption {
+    margin-top: var(--space-3);
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+  }
+
+  .concept-svg {
+    width: 100%;
+    height: auto;
+    display: block;
+  }
+
+  .svg-box {
+    fill: var(--bg-elevated);
+    stroke: var(--border-strong);
+    stroke-width: 1.5;
+  }
+
+  .svg-title {
+    font-family: var(--font-mono);
+    font-size: 13px;
+    font-weight: 600;
+    fill: var(--text-primary);
+  }
+
+  .svg-sub {
+    font-family: var(--font-sans);
+    font-size: 11px;
+    fill: var(--text-secondary);
+  }
+
+  .svg-label {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    fill: var(--text-secondary);
+  }
+
+  .svg-line {
+    stroke: var(--accent);
+    stroke-width: 1.8;
+  }
+
+  .svg-line--err {
+    stroke: var(--status-warn);
+    stroke-dasharray: 4 3;
+  }
+
+  .svg-arrow {
+    fill: var(--accent);
+  }
+
+  .quiz-preview {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+    margin: var(--space-4) 0;
+  }
+
+  .quiz-item {
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    background: var(--bg-surface);
+    padding: var(--space-3) var(--space-4);
+  }
+
+  .quiz-item summary {
+    cursor: pointer;
+    font-weight: 500;
+    color: var(--text-primary);
+  }
+
+  .quiz-item p {
+    margin: var(--space-3) 0 0;
+    font-size: var(--text-sm);
+    color: var(--text-secondary);
+  }
+</style>

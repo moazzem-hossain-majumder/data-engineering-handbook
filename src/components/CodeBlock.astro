@@ -1,0 +1,33 @@
+---
+import { Code } from 'astro:components';
+import type { ComponentProps } from 'astro/types';
+
+interface Props {
+  code: string;
+  lang?: ComponentProps<typeof Code>['lang'];
+  filename?: string;
+}
+
+const { code, lang = 'text', filename } = Astro.props;
+const trimmedCode = code.trimEnd();
+---
+
+<div class="code-block" data-code-container>
+  <div class="code-block__header">
+    <span class="code-block__filename">{filename ?? lang}</span>
+    <button
+      type="button"
+      class="code-block__copy"
+      data-copy-button
+      aria-label={filename ? `Copy code from ${filename}` : `Copy ${lang} code`}
+    >
+      Copy
+    </button>
+  </div>
+  <Code
+    code={trimmedCode}
+    lang={lang}
+    themes={{ light: 'github-light', dark: 'github-dark' }}
+    defaultColor="light"
+  />
+</div>
