@@ -1,6 +1,7 @@
 ---
 import HandbookLayout from '../../../layouts/HandbookLayout.astro';
 import { TRACKS, getModulesForTrack, type TrackSpec } from '../../../data/curriculum';
+import { getAllPublishedLessons, getLessonsForModule } from '../../../lib/lessons';
 import { withBase } from '../../../lib/paths';
 
 export function getStaticPaths() {
@@ -16,6 +17,7 @@ interface Props {
 
 const { track } = Astro.props;
 const modules = getModulesForTrack(track.slug);
+const publishedLessons = await getAllPublishedLessons();
 const headings = modules.map((mod) => ({
   depth: 2,
   slug: `module-${mod.slug}`,
@@ -29,47 +31,50 @@ const headings = modules.map((mod) => ({
   headings={headings}
   activeTrackSlug={track.slug}
 >
-  <article class="prose">
+  <article class="prose" data-pagefind-body>
     <h1>{track.title}</h1>
     <p>{track.summary}</p>
 
-    {modules.map((mod) => (
-      <section class="track-module" id={`module-${mod.slug}`}>
-        <h2>
-          Module {String(mod.number).padStart(2, '0')}: {mod.title}
-        </h2>
-        <p>{mod.summary}</p>
-        <p class="track-module__meta">
-          <strong>Prerequisites:</strong>{' '}
-          {mod.prerequisites.length > 0 ? mod.prerequisites.join(', ') : 'None'} ·{' '}
-          <strong>Target scope:</strong> {mod.targetLessons} lessons
-          {mod.targetProblems > 0 ? `, ${mod.targetProblems} practice problems` : ''}
-        </p>
+    {modules.map((mod) => {
+      const liveLessons = getLessonsForModule(publishedLessons, mod.slug);
+      const liveBySlug = new Map(liveLessons.map((l) => [l.lessonSlug, l]));
+      const plannedExtras = mod.lessons.filter((l) => !liveBySlug.has(l.slug));
 
-        {mod.lessons.length > 0 ? (
-          <ol>
-            {mod.lessons.map((lesson) =>
-              lesson.available ? (
+      return (
+        <section class="track-module" id={`module-${mod.slug}`}>
+          <h2>
+            Module {String(mod.number).padStart(2, '0')}: {mod.title}
+          </h2>
+          <p>{mod.summary}</p>
+          <p class="track-module__meta">
+            <strong>Prerequisites:</strong>{' '}
+            {mod.prerequisites.length > 0 ? mod.prerequisites.join(', ') : 'None'} ·{' '}
+            <strong>Target scope:</strong> {mod.targetLessons} lessons
+            {mod.targetProblems > 0 ? `, ${mod.targetProblems} practice problems` : ''}
+          </p>
+
+          {liveLessons.length > 0 || plannedExtras.length > 0 ? (
+            <ol>
+              {liveLessons.map((lesson) => (
                 <li>
-                  <a href={withBase(`/tracks/${track.slug}/${mod.slug}/${lesson.slug}/`)}>
-                    {lesson.title}
-                  </a>{' '}
-                  ({lesson.estimatedMinutes} min, {lesson.difficulty})
+                  <a href={withBase(lesson.href)}>{lesson.entry.data.title}</a> (
+                  {lesson.entry.data.estimatedMinutes} min, {lesson.entry.data.difficulty})
                 </li>
-              ) : (
+              ))}
+              {plannedExtras.map((lesson) => (
                 <li>
                   {lesson.title} (planned, {lesson.estimatedMinutes} min)
                 </li>
-              )
-            )}
-          </ol>
-        ) : (
-          <p class="track-module__planned">
-            Topics: {mod.topics.join(', ')}. Lessons will be published in upcoming milestones.
-          </p>
-        )}
-      </section>
-    ))}
+              ))}
+            </ol>
+          ) : (
+            <p class="track-module__planned">
+              Topics: {mod.topics.join(', ')}. Lessons will be published in upcoming milestones.
+            </p>
+          )}
+        </section>
+      );
+    })}
   </article>
 </HandbookLayout>
 

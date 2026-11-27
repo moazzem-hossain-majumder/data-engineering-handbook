@@ -258,3 +258,63 @@ th {
   white-space: nowrap;
   border: 0;
 }
+
+/* Build-time Mermaid inline SVG framing and native token theming */
+.prose svg[id^='mermaid'] {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: var(--space-5) auto;
+  padding: var(--space-4);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  font-family: var(--font-sans) !important;
+}
+
+.prose svg[id^='mermaid'] .node rect,
+.prose svg[id^='mermaid'] .node circle,
+.prose svg[id^='mermaid'] .node ellipse,
+.prose svg[id^='mermaid'] .node polygon,
+.prose svg[id^='mermaid'] .node path {
+  fill: var(--bg-elevated) !important;
+  stroke: var(--border-strong) !important;
+  stroke-width: 1.4px !important;
+}
+
+.prose svg[id^='mermaid'] .cluster rect {
+  fill: var(--bg-code) !important;
+  stroke: var(--border-subtle) !important;
+}
+
+.prose svg[id^='mermaid'] .label text,
+.prose svg[id^='mermaid'] .nodeLabel,
+.prose svg[id^='mermaid'] text,
+.prose svg[id^='mermaid'] tspan {
+  fill: var(--text-primary) !important;
+  color: var(--text-primary) !important;
+  font-family: var(--font-sans) !important;
+  font-size: 13.5px !important;
+}
+
+.prose svg[id^='mermaid'] .edgeLabel rect {
+  fill: var(--bg-surface) !important;
+  opacity: 0.95 !important;
+}
+
+.prose svg[id^='mermaid'] .edgeLabel text,
+.prose svg[id^='mermaid'] .edgeLabel tspan {
+  fill: var(--text-secondary) !important;
+  font-family: var(--font-mono) !important;
+  font-size: 12px !important;
+}
+
+.prose svg[id^='mermaid'] .flowchart-link,
+.prose svg[id^='mermaid'] .edgePath .path {
+  stroke: var(--accent) !important;
+}
+
+.prose svg[id^='mermaid'] .marker {
+  fill: var(--accent) !important;
+  stroke: var(--accent) !important;
+}

@@ -1,0 +1,28 @@
+---
+interface Props {
+  class?: string;
+  'data-language'?: string;
+  title?: string;
+  filename?: string;
+  [key: string]: unknown;
+}
+
+const { class: className, title, filename, ...rest } = Astro.props;
+const lang = typeof rest['data-language'] === 'string' ? rest['data-language'] : 'text';
+const label = filename ?? title ?? lang;
+---
+
+<div class="code-block" data-code-container>
+  <div class="code-block__header">
+    <span class="code-block__filename">{label}</span>
+    <button
+      type="button"
+      class="code-block__copy"
+      data-copy-button
+      aria-label={`Copy ${label} code`}
+    >
+      Copy
+    </button>
+  </div>
+  <pre class={className} {...rest}><slot /></pre>
+</div>

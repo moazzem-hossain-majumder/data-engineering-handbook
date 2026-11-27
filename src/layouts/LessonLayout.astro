@@ -43,7 +43,12 @@ const {
   activeTrackSlug={trackSlug}
   activeModuleSlug={moduleSlug}
 >
-  <article class="lesson-article prose">
+  <article
+    class="lesson-article prose"
+    data-pagefind-body
+    data-pagefind-filter={`type:lesson`}
+    data-pagefind-meta={`track:${trackTitle}`}
+  >
     <header class="lesson-header">
       <nav class="lesson-breadcrumb" aria-label="Breadcrumb">
         <a href={withBase('/')}>Curriculum</a>

@@ -1,0 +1,46 @@
+---
+export interface ReadingItem {
+  title: string;
+  url: string;
+  note: string;
+}
+
+interface Props {
+  items: ReadingItem[];
+}
+
+const { items } = Astro.props;
+---
+
+<ul class="further-reading-list">
+  {items.map((item) => {
+    const isExternal = item.url.startsWith('http://') || item.url.startsWith('https://');
+    return (
+      <li class="further-reading-item">
+        <a
+          href={item.url}
+          target={isExternal ? '_blank' : undefined}
+          rel={isExternal ? 'noopener noreferrer' : undefined}
+        >
+          {item.title}
+        </a>
+        <span class="further-reading-note">: {item.note}</span>
+      </li>
+    );
+  })}
+</ul>
+
+<style>
+  .further-reading-list {
+    margin: var(--space-3) 0 0;
+    padding-left: var(--space-5);
+  }
+
+  .further-reading-item + .further-reading-item {
+    margin-top: var(--space-2);
+  }
+
+  .further-reading-note {
+    color: var(--text-secondary);
+  }
+</style>

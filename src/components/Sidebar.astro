@@ -1,5 +1,6 @@
 ---
 import { TRACKS, getModulesForTrack } from '../data/curriculum';
+import { getAllPublishedLessons, getLessonsForModule } from '../lib/lessons';
 import { withBase } from '../lib/paths';
 
 interface Props {
@@ -9,6 +10,7 @@ interface Props {
 }
 
 const { currentPath, activeTrackSlug, activeModuleSlug } = Astro.props;
+const publishedLessons = await getAllPublishedLessons();
 
 function isCurrent(targetPath: string): boolean {
   const normalizedCurrent = currentPath.endsWith('/') ? currentPath : `${currentPath}/`;
@@ -44,6 +46,9 @@ function isCurrent(targetPath: string): boolean {
           <ul class="module-list">
             {modules.map((mod) => {
               const isActiveMod = activeModuleSlug === mod.slug;
+              const liveLessons = getLessonsForModule(publishedLessons, mod.slug);
+              const liveBySlug = new Map(liveLessons.map((l) => [l.lessonSlug, l]));
+              const plannedExtras = mod.lessons.filter((l) => !liveBySlug.has(l.slug));
 
               return (
                 <li class:list={['module-item', { 'module-item--active': isActiveMod }]}>
@@ -57,24 +62,22 @@ function isCurrent(targetPath: string): boolean {
                     </a>
                   </div>
 
-                  {mod.lessons.length > 0 && (
+                  {(liveLessons.length > 0 || plannedExtras.length > 0) && (
                     <ul class="lesson-sublist">
-                      {mod.lessons.map((lesson) => {
-                        const lessonHref = `/tracks/${track.slug}/${mod.slug}/${lesson.slug}/`;
-                        return lesson.available ? (
-                          <li>
-                            <a
-                              class="lesson-sublist__link"
-                              href={withBase(lessonHref)}
-                              aria-current={isCurrent(lessonHref) ? 'page' : undefined}
-                            >
-                              {lesson.title}
-                            </a>
-                          </li>
-                        ) : (
-                          <li class="lesson-sublist__planned">{lesson.title}</li>
-                        );
-                      })}
+                      {liveLessons.map((lesson) => (
+                        <li>
+                          <a
+                            class="lesson-sublist__link"
+                            href={withBase(lesson.href)}
+                            aria-current={isCurrent(lesson.href) ? 'page' : undefined}
+                          >
+                            {lesson.entry.data.title}
+                          </a>
+                        </li>
+                      ))}
+                      {plannedExtras.map((lesson) => (
+                        <li class="lesson-sublist__planned">{lesson.title}</li>
+                      ))}
                     </ul>
                   )}
                 </li>

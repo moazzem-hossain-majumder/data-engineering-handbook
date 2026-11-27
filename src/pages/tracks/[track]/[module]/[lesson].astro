@@ -1,0 +1,48 @@
+---
+import { render } from 'astro:content';
+import LessonLayout from '../../../../layouts/LessonLayout.astro';
+import MdxPre from '../../../../components/MdxPre.astro';
+import { TRACKS, MODULES } from '../../../../data/curriculum';
+import { getAllPublishedLessons, type ResolvedLesson } from '../../../../lib/lessons';
+
+export async function getStaticPaths() {
+  const lessons = await getAllPublishedLessons();
+  return lessons.map((item) => ({
+    params: {
+      track: item.trackSlug,
+      module: item.moduleSlug,
+      lesson: item.lessonSlug,
+    },
+    props: { item },
+  }));
+}
+
+interface Props {
+  item: ResolvedLesson;
+}
+
+const { item } = Astro.props;
+const { entry } = item;
+const { Content, headings } = await render(entry);
+
+const trackMeta = TRACKS.find((t) => t.slug === entry.data.track);
+const moduleMeta = MODULES.find((m) => m.slug === entry.data.module);
+---
+
+<LessonLayout
+  title={entry.data.title}
+  description={entry.data.description}
+  trackSlug={entry.data.track}
+  trackTitle={trackMeta?.title ?? entry.data.track}
+  moduleSlug={entry.data.module}
+  moduleNumber={entry.data.moduleNumber}
+  moduleTitle={moduleMeta?.title ?? entry.data.module}
+  difficulty={entry.data.difficulty}
+  estimatedMinutes={entry.data.estimatedMinutes}
+  prerequisites={entry.data.prerequisites}
+  tags={entry.data.tags}
+  lastReviewed={entry.data.lastReviewed}
+  headings={headings}
+>
+  <Content components={{ pre: MdxPre }} />
+</LessonLayout>

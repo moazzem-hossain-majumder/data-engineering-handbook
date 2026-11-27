@@ -6,11 +6,14 @@ import {
   TOTAL_TARGET_PROBLEMS,
   getModulesForTrack,
 } from '../data/curriculum';
+import { getAllPublishedLessons, getLessonsForModule } from '../lib/lessons';
 import { withBase } from '../lib/paths';
+
+const publishedLessons = await getAllPublishedLessons();
 ---
 
 <BaseLayout title="Data Engineering Handbook">
-  <main id="main-content" class="curriculum-home">
+  <main id="main-content" class="curriculum-home" data-pagefind-body>
     <header class="curriculum-header">
       <div class="curriculum-header__top">
         <div>
@@ -24,7 +27,7 @@ import { withBase } from '../lib/paths';
           <div class="progress-summary__row">
             <span class="progress-summary__label">Lessons</span>
             <span class="progress-summary__value" data-progress-lessons>
-              1 live · {TOTAL_TARGET_LESSONS} planned
+              {publishedLessons.length} live · {TOTAL_TARGET_LESSONS} planned
             </span>
           </div>
           <div class="progress-summary__row">
@@ -73,7 +76,8 @@ import { withBase } from '../lib/paths';
 
             <div class="module-grid">
               {modules.map((mod) => {
-                const firstLiveLesson = mod.lessons.find((l) => l.available);
+                const liveLessons = getLessonsForModule(publishedLessons, mod.slug);
+                const firstLiveLesson = liveLessons[0];
 
                 return (
                   <article class="module-card">
@@ -108,12 +112,7 @@ import { withBase } from '../lib/paths';
                         {mod.targetProblems > 0 ? ` · ${mod.targetProblems} problems` : ''}
                       </span>
                       {firstLiveLesson ? (
-                        <a
-                          class="module-card__cta"
-                          href={withBase(
-                            `/tracks/${track.slug}/${mod.slug}/${firstLiveLesson.slug}/`
-                          )}
-                        >
+                        <a class="module-card__cta" href={withBase(firstLiveLesson.href)}>
                           Start lesson
                         </a>
                       ) : (

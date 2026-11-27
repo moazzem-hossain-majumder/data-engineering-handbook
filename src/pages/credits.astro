@@ -1,61 +1,233 @@
 ---
 import HandbookLayout from '../layouts/HandbookLayout.astro';
+
+interface CreditEntry {
+  repo: string;
+  url: string;
+  status: string;
+  license: string;
+  informed: string;
+}
+
+const curriculumRepos: CreditEntry[] = [
+  {
+    repo: 'DataTalksClub/data-engineering-zoomcamp',
+    url: 'https://github.com/DataTalksClub/data-engineering-zoomcamp',
+    status: 'Active',
+    license: 'No repository-wide LICENSE file (default copyright; select docs note CC BY 4.0)',
+    informed:
+      'End-to-end course sequencing across Docker, Postgres, orchestration, warehouses, dbt, Spark, Kafka, and capstones.',
+  },
+  {
+    repo: 'DataExpert-io/data-engineer-handbook',
+    url: 'https://github.com/DataExpert-io/data-engineer-handbook',
+    status: 'Active',
+    license: 'No explicit LICENSE file (default copyright)',
+    informed:
+      'Topic taxonomy, dimensional and cumulative modeling depth, and interview expectations.',
+  },
+  {
+    repo: 'andkret/Cookbook',
+    url: 'https://github.com/andkret/Cookbook',
+    status: 'Active',
+    license: 'Apache License 2.0',
+    informed:
+      'Data platform architecture fundamentals, ingestion patterns, and case-study framing.',
+  },
+  {
+    repo: 'datastacktv/data-engineer-roadmap',
+    url: 'https://github.com/datastacktv/data-engineer-roadmap',
+    status: 'Active',
+    license: 'Copyright (c) Alexandra Abbas (all rights reserved; structural inspiration only)',
+    informed: 'Skill progression ordering from core Linux/SQL skills toward cloud platforms.',
+  },
+  {
+    repo: 'ErdemOzgen/Data-Engineering-Roadmap',
+    url: 'https://github.com/ErdemOzgen/Data-Engineering-Roadmap',
+    status: 'Active',
+    license: 'No explicit LICENSE file (default copyright)',
+    informed: 'Topic sequencing checkpoints across storage, processing, and serving tools.',
+  },
+  {
+    repo: 'data-engineering-community/data-engineering-wiki',
+    url: 'https://github.com/data-engineering-community/data-engineering-wiki',
+    status: 'Active',
+    license: 'CC0 1.0 Universal (Public Domain)',
+    informed:
+      'Concept definitions, warehouse vs lakehouse comparisons, and practitioner tool notes.',
+  },
+  {
+    repo: 'igorbarinov/awesome-data-engineering',
+    url: 'https://github.com/igorbarinov/awesome-data-engineering',
+    status: 'Active',
+    license: 'No explicit LICENSE file (default copyright)',
+    informed:
+      'Broader ecosystem coverage across databases, messaging systems, and metadata catalogs.',
+  },
+  {
+    repo: 'gunnarmorling/awesome-opensource-data-engineering',
+    url: 'https://github.com/gunnarmorling/awesome-opensource-data-engineering',
+    status: 'Active',
+    license: 'CC BY-SA 4.0',
+    informed:
+      'Open-source tool landscape for CDC, OpenLineage, lakehouse formats, and quality frameworks.',
+  },
+];
+
+const practiceRepos: CreditEntry[] = [
+  {
+    repo: 'danielbeach/data-engineering-practice',
+    url: 'https://github.com/danielbeach/data-engineering-practice',
+    status: 'Active',
+    license: 'No explicit LICENSE file (default copyright)',
+    informed:
+      'Practical exercise patterns: file downloads, JSON-to-CSV, Postgres loading, DuckDB, Polars, PySpark, and quality checks.',
+  },
+  {
+    repo: 'josephmachado/beginner_de_project',
+    url: 'https://github.com/josephmachado/beginner_de_project',
+    status: 'Active',
+    license: 'MIT License',
+    informed: 'Local container-based batch pipeline structure and test layout.',
+  },
+  {
+    repo: 'josephmachado/data_engineering_project_template',
+    url: 'https://github.com/josephmachado/data_engineering_project_template',
+    status: 'Active',
+    license: 'MIT License',
+    informed: 'Project scaffolding for CI/CD, IaC, data migrations, and automated tests.',
+  },
+  {
+    repo: 'josephmachado/data_engineering_best_practices',
+    url: 'https://github.com/josephmachado/data_engineering_best_practices',
+    status: 'Active',
+    license: 'No explicit LICENSE file (default copyright)',
+    informed: 'Pipeline hygiene, validation gates, and production testing checklists.',
+  },
+  {
+    repo: 'josephmachado/simple_dbt_project',
+    url: 'https://github.com/josephmachado/simple_dbt_project',
+    status: 'Active',
+    license: 'No explicit LICENSE file (default copyright)',
+    informed: 'Introductory dbt transformation structure and local setup notes.',
+  },
+  {
+    repo: 'dbt-labs/jaffle-shop',
+    url: 'https://github.com/dbt-labs/jaffle-shop',
+    status: 'Active (replaces legacy jaffle_shop)',
+    license: 'No root LICENSE file in current repo',
+    informed: 'Modern dbt project layout, staging/mart layering, and schema tests.',
+  },
+  {
+    repo: 'dbt-labs/jaffle-shop-classic',
+    url: 'https://github.com/dbt-labs/jaffle-shop-classic',
+    status: 'Redirect target from dbt-labs/jaffle_shop',
+    license: 'Apache License 2.0',
+    informed: 'Classic standalone dbt project layout, snapshots, and incremental model patterns.',
+  },
+  {
+    repo: 'jrlasak/databricks-code-practice',
+    url: 'https://github.com/jrlasak/databricks-code-practice',
+    status: 'Active (consolidated hub for archived cert prep repos)',
+    license: 'CC BY-SA 4.0',
+    informed:
+      'Coverage scope for Spark SQL, window functions, medallion modeling, and streaming drills.',
+  },
+  {
+    repo: 'OBenner/data-engineering-interview-questions',
+    url: 'https://github.com/OBenner/data-engineering-interview-questions',
+    status: 'Active',
+    license: 'No explicit LICENSE file (default copyright)',
+    informed:
+      'Interview topic breadth across SQL, distributed execution, warehousing, and system design.',
+  },
+];
+
+const headings = [
+  { depth: 2, slug: 'curriculum-references', text: 'Curriculum and roadmap references' },
+  { depth: 2, slug: 'practice-references', text: 'Practice, dbt, and interview references' },
+  { depth: 2, slug: 'dataset-attribution', text: 'Dataset attribution' },
+];
 ---
 
-<HandbookLayout title="Credits | Data Engineering Handbook">
-  <article class="prose">
+<HandbookLayout title="Credits | Data Engineering Handbook" headings={headings}>
+  <article class="prose" data-pagefind-body data-pagefind-filter="type:reference">
     <h1>Source Credits and Licenses</h1>
     <p>
-      Every lesson and exercise in this handbook is written from scratch. This page documents the
-      open repositories and public resources that informed topic sequencing, architectural coverage,
-      and exercise design. Full per-repository status and license notes will be finalized in
-      Milestone 2.
+      Every lesson, diagram, code example, and practice problem in Data Engineering Handbook is
+      authored originally in our own words. No prose or exercise text is copied from external
+      repositories. The open repositories below informed curriculum sequencing, coverage depth, and
+      the kinds of engineering drills included across Tracks A through E.
+    </p>
+    <p>
+      Where upstream repositories changed names or consolidated (for example,
+      <code>dbt-labs/jaffle_shop</code> redirecting to <code>dbt-labs/jaffle-shop-classic</code> and{' '}
+      <code>jrlasak/databricks-code-practice</code> consolidating older certification repositories),
+      their current canonical URLs and verified license statuses are recorded below.
     </p>
 
+    <h2 id="curriculum-references">Curriculum and roadmap references</h2>
     <div class="table-wrap">
       <table>
         <thead>
           <tr>
             <th>Repository</th>
-            <th>Focus</th>
-            <th>Status &amp; License Notes</th>
+            <th>Status</th>
+            <th>Verified License</th>
+            <th>What It Informed</th>
           </tr>
         </thead>
         <tbody>
-          <tr>
-            <td>
-              <a href="https://github.com/DataTalksClub/data-engineering-zoomcamp">
-                DataTalksClub/data-engineering-zoomcamp
-              </a>
-            </td>
-            <td>End-to-end project progression</td>
-            <td>Active; default copyright unless file notes CC BY 4.0</td>
-          </tr>
-          <tr>
-            <td>
-              <a href="https://github.com/andkret/Cookbook">andkret/Cookbook</a>
-            </td>
-            <td>Fundamentals and platform architecture</td>
-            <td>Active; Apache License 2.0</td>
-          </tr>
-          <tr>
-            <td>
-              <a href="https://github.com/data-engineering-community/data-engineering-wiki">
-                data-engineering-community/data-engineering-wiki
-              </a>
-            </td>
-            <td>Concept definitions and comparisons</td>
-            <td>Active; CC0 1.0 Public Domain</td>
-          </tr>
-          <tr>
-            <td>
-              <a href="https://github.com/dbt-labs/jaffle-shop">dbt-labs/jaffle-shop</a>
-            </td>
-            <td>dbt project layout and incremental testing</td>
-            <td>Active (classic repo archived at dbt-labs/jaffle-shop-classic); Apache 2.0</td>
-          </tr>
+          {curriculumRepos.map((item) => (
+            <tr>
+              <td>
+                <a href={item.url} target="_blank" rel="noopener noreferrer">
+                  {item.repo}
+                </a>
+              </td>
+              <td>{item.status}</td>
+              <td>{item.license}</td>
+              <td>{item.informed}</td>
+            </tr>
+          ))}
         </tbody>
       </table>
     </div>
+
+    <h2 id="practice-references">Practice, dbt, and interview references</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Repository</th>
+            <th>Status</th>
+            <th>Verified License</th>
+            <th>What It Informed</th>
+          </tr>
+        </thead>
+        <tbody>
+          {practiceRepos.map((item) => (
+            <tr>
+              <td>
+                <a href={item.url} target="_blank" rel="noopener noreferrer">
+                  {item.repo}
+                </a>
+              </td>
+              <td>{item.status}</td>
+              <td>{item.license}</td>
+              <td>{item.informed}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+
+    <h2 id="dataset-attribution">Dataset attribution</h2>
+    <p>
+      In-browser SQL and Python exercises use only real public datasets under permissive licenses
+      (Public Domain, CC0 1.0, or CC BY 4.0). Exact download URLs, pull dates, license texts, and
+      trimming scripts are documented in <code>public/data/DATA_SOURCES.md</code> and{' '}
+      <code>scripts/fetch_data.py</code> starting in Milestone 3.
+    </p>
   </article>
 </HandbookLayout>

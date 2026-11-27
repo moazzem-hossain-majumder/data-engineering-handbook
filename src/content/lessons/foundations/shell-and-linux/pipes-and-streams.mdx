@@ -1,0 +1,146 @@
+---
+title: Standard Streams, Pipes, and Exit Codes
+description: Inspect and chain multi-gigabyte ingestion logs safely in Unix shells using stdin, stdout, stderr, pipes, and pipefail.
+track: foundations
+module: shell-and-linux
+moduleNumber: 1
+order: 1
+difficulty: beginner
+estimatedMinutes: 15
+prerequisites: []
+tags:
+  - bash
+  - pipes
+  - streams
+  - exit-codes
+lastReviewed: '2026-11-27'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+An ingestion worker crashes after downloading a 14 GB compressed log archive onto a container provisioned with 4 GB of RAM. Loading that file into a Python list triggers an out-of-memory kill from the Linux kernel, whereas streaming it line by line through Unix pipes inspects the failing records in seconds using megabytes of memory. Worse, without strict exit-code handling, a failed upstream API fetch inside a piped shell command can silently truncate a downstream staging load while reporting exit code 0 to your scheduler.
+
+## Core idea
+
+Every Unix process receives three open file descriptors at startup: standard input (`0`, `stdin`), standard output (`1`, `stdout`), and standard error (`2`, `stderr`). Data records flow through `stdout`, while warnings, progress counters, and diagnostics belong on `stderr` so they never contaminate downstream CSV or JSON lines.
+
+A pipe (`|`) connects the `stdout` of the left-hand process directly to the `stdin` of the right-hand process through a bounded kernel ring buffer (64 KB by default on modern Linux). Because the operating system schedules both processes concurrently and applies backpressure whenever the buffer fills, neither process ever materializes the full dataset in memory. When the downstream consumer reads fast enough, bytes move through CPU caches without touching temporary disk files.
+
+```mermaid
+flowchart LR
+  Gzip["gzip -dc (fd 1: stdout)"] -->|"64 KB kernel pipe"| Awk["awk filter (fd 0 in / fd 1 out)"]
+  Awk -->|"pipe"| Sort["sort -nr | head -n 5"]
+  Gzip -.->|"fd 2: stderr"| ErrLog["Terminal or error log"]
+```
+
+Every terminating process also returns an exit status integer between `0` and `255` to its parent shell. Zero signals success; any non-zero integer signals an error. By default, Bash sets the exit status of a pipeline to the exit status of the rightmost command only. If `curl` fails on step one of `curl ... | jq ... > out.json`, `jq` sees empty input, exits `0`, and your orchestration task marks a broken extract as green. Enabling `set -euo pipefail` at the top of every data script turns silent partial failures into immediate, traceable aborts:
+
+- `-e` stops execution if a standalone command exits non-zero.
+- `-u` fails immediately when referencing an unset environment variable (catching missing target paths before `rm -rf "$DATA_DIR/"` turns into `rm -rf /`).
+- `-o pipefail` propagates the rightmost non-zero exit code from any stage inside a pipeline.
+
+Before chaining a multi-stage shell pipeline into production, verify where file descriptors point when you redirect output. Shell redirections evaluate strictly from left to right. Redirecting `> run.log` moves descriptor `1` to `run.log`; duplicating `2>&1` afterward points descriptor `2` at the same destination as descriptor `1`. Reversing the order leaves `stderr` attached to the terminal while `stdout` goes to disk.
+
+## Worked example
+
+Suppose an overnight API collector drops compressed nginx-style gateway logs into a staging directory. You need to find the top five client IP addresses generating HTTP 5xx server errors without unpacking the 14 GB `.gz` archive onto local container storage.
+
+First, verify the command works deterministically on a reproducible sample stream:
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Stream compressed logs through awk without writing an intermediate file.
+# Print the 5 client IPs with the highest 5xx error counts.
+gzip -dc /var/log/ingest/api-2026-11-27.log.gz \
+  | awk '$9 ~ /^5[0-9]{2}$/ { counts[$1]++ } END { for (ip in counts) print counts[ip], ip }' \
+  | sort -nr \
+  | head -n 5
+```
+
+Testing the exact `awk | sort | head` filter on synthetic stdin lines confirms both the matching logic and the sorted output shape:
+
+```bash
+printf '%s\n' \
+  '10.24.8.19 - - [27/Nov/2026:01:00:01] "GET /v1/events" 502 128' \
+  '10.24.11.42 - - [27/Nov/2026:01:00:02] "GET /v1/events" 200 512' \
+  '10.24.8.19 - - [27/Nov/2026:01:00:03] "POST /v1/batch" 504 64' \
+  '10.24.3.7 - - [27/Nov/2026:01:00:04] "GET /v1/health" 500 96' \
+  | awk '$9 ~ /^5[0-9]{2}$/ { counts[$1]++ } END { for (ip in counts) print counts[ip], ip }' \
+  | sort -nr \
+  | head -n 5
+```
+
+Resulting output on `stdout`:
+
+```text
+2 10.24.8.19
+1 10.24.3.7
+```
+
+Key lines explained:
+
+- `gzip -dc`: `-d` decompresses and `-c` streams bytes to `stdout` instead of replacing `.log.gz` on disk. Because the output feeds a kernel pipe, disk usage stays flat.
+- `awk '$9 ~ /^5[0-9]{2}$/'`: checks whitespace-delimited field `9` (the HTTP status column) against a regular expression for `500` through `599`. Memory holds only one entry per unique offending IP in `counts[]`, ignoring the `200` row completely.
+- `sort -nr`: sorts lines numerically (`-n`) in descending order (`-r`) so the noisiest client IP appears first.
+- `head -n 5`: keeps the top five rows and closes its `stdin` pipe immediately after receiving five lines.
+
+## Common mistakes
+
+- **Masking upstream errors without pipefail:** Symptom: a nightly cron job running `curl -sS https://api.example.com/export | gzip > export.json.gz` finishes with exit code `0` even though the API returned HTTP 503, overwriting yesterday's archive with a 20-byte error body. Fix: enable `set -euo pipefail` and pass `--fail` (`-f`) to `curl` so HTTP 4xx/5xx responses emit a non-zero exit code.
+- **Redirecting stderr before stdout:** Symptom: running `python ingest.py 2>&1 > logs/ingest.log` leaves tracebacks missing from `logs/ingest.log` during an Airflow task failure. Fix: redirect `stdout` to the target file first, then duplicate descriptor `2` onto `1`: `python ingest.py > logs/ingest.log 2>&1`.
+- **Breaking pipelines with SIGPIPE exit 141:** Symptom: a CI script with `set -o pipefail` intermittently fails with exit code `141` on `gzip -dc big.csv.gz | head -n 20` because `head` closes the read end of the pipe while `gzip` is still writing. Fix: limit `head`-style early truncation to interactive exploration, or stream through `awk 'NR <= 20'` / handle exit `141` explicitly when sampling inside automated jobs.
+- **Overwriting an input file inside the same pipeline:** Symptom: running `grep -v '^#' raw.csv > raw.csv` wipes `raw.csv` to zero bytes. Fix: shell output redirection truncates the target file before starting either side of the pipe; write to a temporary file (`raw.csv.tmp`) and replace atomically with `mv` only after `set -e` succeeds.
+
+## Practice
+
+Module 1 focuses on terminal mechanics before interactive SQL and Python grading begin in Modules 3 and 4. Review the self-check items below and inspect the planned exercise breakdown on the <a href={withBase('/problems/')}>Practice Problems</a> page.
+
+## Check yourself
+
+1. **Why does `python extract.py 2>&1 > output.csv` fail to capture tracebacks inside `output.csv`?**
+   - **A.** Python flushes `stderr` asynchronously after the shell exits.
+   - **B.** Redirections evaluate left to right, so `2>&1` copies the terminal descriptor before `>` redirects `stdout` to `output.csv`. _(Correct: descriptor `2` keeps pointing at the original terminal unless `> output.csv` comes first.)_
+   - **C.** File descriptor `2` cannot be redirected to regular files on Linux.
+   - **D.** `2>&1` merges `stdout` into `stderr` instead of the reverse.
+2. **In Bash, what does `set -o pipefail` change about `cmd_a | cmd_b | cmd_c`?**
+   - **A.** It pauses `cmd_b` until `cmd_a` finishes completely on disk.
+   - **B.** It doubles the kernel pipe buffer from 64 KB to 128 KB.
+   - **C.** It returns the rightmost non-zero exit status from any stage instead of returning only `cmd_c`'s exit code. _(Correct: any failing upstream stage propagates as a non-zero pipeline status.)_
+   - **D.** It automatically restarts failed stages once before aborting.
+3. **Why does `awk` handle a 20 GB log file more safely than `readlines()` in Python?**
+   - **A.** `awk` compresses lines in kernel space before reading them.
+   - **B.** `awk` processes one line at a time from `stdin` and discards non-matching records immediately instead of buffering the entire file in RAM. _(Correct: memory scales with aggregated keys, not total file size.)_
+   - **C.** `awk` runs across multiple machines using SSH by default.
+   - **D.** Python cannot read from standard input (`stdin`).
+4. **What happens if you run `sort orders.csv > orders.csv` in Bash?**
+   - **A.** `sort` buffers the file in `/tmp` before opening `orders.csv` for writing.
+   - **B.** The shell truncates `orders.csv` to 0 bytes before `sort` reads its first line, losing the data. _(Correct: output redirection opens and truncates the destination file before executing the command.)_
+   - **C.** Bash blocks the command with a permission error.
+   - **D.** `sort` appends sorted lines to the bottom of `orders.csv`.
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'DataTalksClub/data-engineering-zoomcamp (Module 1: Containerization and CLI)',
+      url: 'https://github.com/DataTalksClub/data-engineering-zoomcamp',
+      note: 'Shows how shell commands, environment variables, and Docker entrypoint scripts kick off ingestion pipelines.',
+    },
+    {
+      title: 'data-engineering-community/data-engineering-wiki',
+      url: 'https://github.com/data-engineering-community/data-engineering-wiki',
+      note: 'Open CC0 community notes covering foundational data tooling and operational workflows.',
+    },
+    {
+      title: 'GNU Bash Reference Manual: Pipelines and Redirections',
+      url: 'https://www.gnu.org/software/bash/manual/html_node/Pipelines.html',
+      note: 'Exact specification for pipefail, file descriptor ordering, and SIGPIPE semantics.',
+    },
+  ]}
+/>

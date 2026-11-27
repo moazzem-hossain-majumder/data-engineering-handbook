@@ -9,12 +9,13 @@
   },
   "scripts": {
     "dev": "astro dev",
-    "build": "astro build",
+    "build": "astro build && pagefind --site dist",
     "preview": "astro preview",
     "check": "astro check && tsc --noEmit",
     "lint": "eslint . && prettier --check .",
     "format": "prettier --write .",
-    "test": "vitest run"
+    "test": "vitest run",
+    "verify:content": "node scripts/verify_content.mjs"
   },
   "dependencies": {
     "@astrojs/markdown-remark": "^7.3.10",
@@ -35,9 +36,11 @@
     "@types/react-dom": "^19.0.0",
     "eslint": "^10.16.0",
     "eslint-plugin-astro": "^3.2.2",
+    "pagefind": "^1.6.0",
     "playwright": "^1.65.1",
     "prettier": "^3.10.1",
     "prettier-plugin-astro": "^1.1.2",
+    "rehype-mermaid": "^3.0.0",
     "typescript": "^5.8.0",
     "typescript-eslint": "^8.74.0",
     "vitest": "^5.1.2"

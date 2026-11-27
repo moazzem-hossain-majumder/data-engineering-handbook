@@ -18,7 +18,7 @@ const visibleHeadings = headings.filter((h) => h.depth >= 2 && h.depth <= 3);
 
 <BaseLayout title={title} description={description}>
   <div class="handbook-shell">
-    <aside class="handbook-sidebar" aria-label="Curriculum sidebar">
+    <aside class="handbook-sidebar" aria-label="Curriculum sidebar" data-pagefind-ignore="all">
       <Sidebar
         currentPath={currentPath}
         activeTrackSlug={activeTrackSlug}
@@ -27,7 +27,7 @@ const visibleHeadings = headings.filter((h) => h.depth >= 2 && h.depth <= 3);
     </aside>
 
     <main id="main-content" class="handbook-main">
-      <details class="mobile-sidebar-drawer">
+      <details class="mobile-sidebar-drawer" data-pagefind-ignore="all">
         <summary class="mobile-sidebar-drawer__summary">Browse tracks and modules</summary>
         <div class="mobile-sidebar-drawer__body">
           <Sidebar
@@ -39,7 +39,7 @@ const visibleHeadings = headings.filter((h) => h.depth >= 2 && h.depth <= 3);
       </details>
 
       {visibleHeadings.length > 0 && (
-        <details class="mobile-toc-drawer">
+        <details class="mobile-toc-drawer" data-pagefind-ignore="all">
           <summary class="mobile-toc-drawer__summary">On this page</summary>
           <div class="mobile-toc-drawer__body">
             <TableOfContents headings={visibleHeadings} />
@@ -53,7 +53,7 @@ const visibleHeadings = headings.filter((h) => h.depth >= 2 && h.depth <= 3);
     </main>
 
     {visibleHeadings.length > 0 && (
-      <aside class="handbook-toc" aria-label="Table of contents">
+      <aside class="handbook-toc" aria-label="Table of contents" data-pagefind-ignore="all">
         <TableOfContents headings={visibleHeadings} />
       </aside>
     )}

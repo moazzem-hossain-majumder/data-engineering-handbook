@@ -131,11 +131,46 @@ async function main() {
         fullPage: false,
       });
 
+      // Verify build-time Mermaid diagram rendered as inline SVG and FurtherReading items exist
+      const mermaidCount = await page.locator('article svg[id^="mermaid"]').count();
+      if (mermaidCount < 1) {
+        throw new Error('Expected at least 1 build-time rendered Mermaid SVG in lesson article.');
+      }
+      const furtherReadingCount = await page.locator('.further-reading-item a').count();
+      if (furtherReadingCount < 2) {
+        throw new Error(`Expected FurtherReading links, found ${furtherReadingCount}.`);
+      }
+
       // Verify diagram and code block section rendering + TOC scroll highlight
+      await page.locator('article svg[id^="mermaid"]').first().scrollIntoViewIfNeeded();
+      await page.waitForTimeout(200);
+      await page.screenshot({
+        path: path.join(ARTIFACT_DIR, 'm2-mermaid-dark.png'),
+        fullPage: false,
+      });
+
       await page.locator('#worked-example').scrollIntoViewIfNeeded();
       await page.waitForTimeout(200);
       await page.screenshot({
         path: path.join(ARTIFACT_DIR, 'm1-lesson-code-dark.png'),
+        fullPage: false,
+      });
+
+      // Verify Pagefind live search on desktop
+      await page.goto(`${BASE_URL}/credits/`, { waitUntil: 'networkidle' });
+      const creditsLinks = await page.locator('article table tbody tr').count();
+      if (creditsLinks < 16) {
+        throw new Error(`Expected at least 16 credited repos on /credits/, found ${creditsLinks}.`);
+      }
+
+      await page.fill('#site-search-input', 'pipefail');
+      await page.waitForSelector('.search-box__link', { timeout: 8000 });
+      const searchHref = await page.locator('.search-box__link').first().getAttribute('href');
+      if (!searchHref || !searchHref.includes('pipes-and-streams')) {
+        throw new Error(`Expected Pagefind search result for pipes-and-streams, got ${searchHref}`);
+      }
+      await page.screenshot({
+        path: path.join(ARTIFACT_DIR, 'm2-search-desktop.png'),
         fullPage: false,
       });
 

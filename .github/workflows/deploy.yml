@@ -40,8 +40,14 @@ jobs:
       - name: Run linter and formatter checks
         run: pnpm lint
 
+      - name: Validate curriculum content and rules
+        run: pnpm verify:content
+
       - name: Run test suite
         run: pnpm test
+
+      - name: Install Playwright Chromium for Mermaid diagrams
+        run: pnpm exec playwright install --with-deps chromium
 
       - name: Setup GitHub Pages
         uses: actions/configure-pages@v5
