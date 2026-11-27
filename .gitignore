@@ -1,0 +1,32 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Astro build output & generated types
+dist/
+.astro/
+
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# Python / data tooling
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.raw_data_cache/
+
+# Test & coverage artifacts
+coverage/
+playwright-report/
+test-results/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+*.log
+npm-debug.log*
+pnpm-debug.log*

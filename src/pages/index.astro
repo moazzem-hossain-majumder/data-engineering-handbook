@@ -1,0 +1,78 @@
+---
+import { withBase } from '../lib/paths';
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Data Engineering Handbook</title>
+    <meta
+      name="description"
+      content="Open-source curriculum from shell, Git, and SQL to batch, streaming, data modeling, cloud, and system design."
+    />
+    <link rel="icon" type="image/svg+xml" href={withBase('/favicon.svg')} />
+    <style>
+      :root {
+        color-scheme: light dark;
+      }
+      body {
+        margin: 0;
+        padding: 3rem 1.25rem;
+        font-family:
+          system-ui,
+          -apple-system,
+          sans-serif;
+        line-height: 1.6;
+        background: #faf9f5;
+        color: #1a1b1e;
+      }
+      main {
+        max-width: 68ch;
+        margin: 0 auto;
+      }
+      h1 {
+        font-size: 1.75rem;
+        margin: 0 0 0.75rem;
+      }
+      p {
+        margin: 0 0 1rem;
+      }
+      code {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 0.9em;
+      }
+      a {
+        color: #1e5b70;
+      }
+      @media (prefers-color-scheme: dark) {
+        body {
+          background: #15171a;
+          color: #e6e8eb;
+        }
+        a {
+          color: #5fa8c2;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Data Engineering Handbook</h1>
+      <p>
+        Milestone 0 build verification shell. Site configured for{' '}
+        <code>/data-engineering-handbook/</code>.
+      </p>
+      <p>
+        Next milestones add the design system, curriculum map across 5 tracks and 20 modules,
+        in-browser DuckDB SQL and Pyodide Python practice engines, local Docker labs, and capstones.
+      </p>
+      <p>
+        <a href="https://github.com/moazzem-hossain-majumder/data-engineering-handbook">
+          GitHub Repository
+        </a>
+      </p>
+    </main>
+  </body>
+</html>
