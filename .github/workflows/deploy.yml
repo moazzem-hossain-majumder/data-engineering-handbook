@@ -43,9 +43,15 @@ jobs:
       - name: Validate curriculum content and rules
         run: pnpm verify:content
 
+      - name: Setup Python for content verification
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
       - name: Verify SQL and Python problem solutions
         run: |
-          python -m pip install --quiet duckdb pyarrow polars pyyaml
+          python -m pip install --quiet duckdb pandas pyarrow polars pyyaml
           pnpm verify:code
 
       - name: Run test suite
