@@ -47,4 +47,9 @@ export default defineConfig({
   build: {
     assets: '_assets',
   },
+  vite: {
+    optimizeDeps: {
+      exclude: ['@duckdb/duckdb-wasm'],
+    },
+  },
 });

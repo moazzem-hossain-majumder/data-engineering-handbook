@@ -1,0 +1,58 @@
+---
+id: py-quake-polars-filter
+title: Count Deep Significant Earthquakes with Polars LazyFrame
+type: python
+difficulty: intermediate
+module: batch-processing
+tags:
+  - polars
+  - lazy
+  - earthquakes
+datasets:
+  - usgs_earthquakes
+prompt: Implement count_deep_quakes(parquet_path, min_mag, min_depth) using a Polars LazyFrame to count earthquakes meeting both thresholds. In browser Pyodide, load the Arrow table with pyarrow.parquet and call .lazy().
+starterCode: |
+  import polars as pl
+  import pyarrow.parquet as pq
+
+
+  def count_deep_quakes(parquet_path: str, min_mag: float, min_depth: float) -> int:
+      lf = pl.from_arrow(pq.read_table(parquet_path)).lazy()
+      # Filter magnitude >= min_mag and depth_km >= min_depth, then collect count
+      raise NotImplementedError
+hints:
+  - Convert the PyArrow table into a LazyFrame via pl.from_arrow(pq.read_table(parquet_path)).lazy().
+  - Chain .filter((pl.col("magnitude") >= min_mag) & (pl.col("depth_km") >= min_depth)).
+  - Use .select(pl.len()).collect().item() to return a Python int.
+solution: |
+  import polars as pl
+  import pyarrow.parquet as pq
+
+
+  def count_deep_quakes(parquet_path: str, min_mag: float, min_depth: float) -> int:
+      lf = pl.from_arrow(pq.read_table(parquet_path)).lazy()
+      result = (
+          lf.filter((pl.col("magnitude") >= min_mag) & (pl.col("depth_km") >= min_depth))
+          .select(pl.len())
+          .collect()
+      )
+      return int(result.item())
+tests: |
+  import os
+
+  def test_counts_match_thresholds():
+      path = os.path.join(os.environ.get("DATA_DIR", "/data"), "usgs_earthquakes.parquet")
+      all_deep = count_deep_quakes(path, 2.5, 100.0)
+      strong_deep = count_deep_quakes(path, 5.0, 100.0)
+      assert isinstance(all_deep, int)
+      assert all_deep > strong_deep > 0
+
+  def test_impossible_threshold_returns_zero():
+      path = os.path.join(os.environ.get("DATA_DIR", "/data"), "usgs_earthquakes.parquet")
+      assert count_deep_quakes(path, 12.0, 0.0) == 0
+explanation: Pyodide's WebAssembly build of Polars omits Rust's native Parquet scanner, so reading through pyarrow.parquet into pl.from_arrow(...).lazy() lets you run full Polars lazy query plans inside the browser.
+---
+
+Implement `count_deep_quakes(parquet_path: str, min_mag: float, min_depth: float) -> int` using a Polars `LazyFrame`.
+
+Load `/data/usgs_earthquakes.parquet` via `pyarrow.parquet` (`pl.from_arrow(pq.read_table(parquet_path)).lazy()`), filter to rows where `magnitude >= min_mag` and `depth_km >= min_depth`, and return the integer count.

@@ -1,0 +1,48 @@
+---
+id: sys-earthquake-alert-pipeline
+title: Real-Time Seismic Alerting and Historical Catalog Lakehouse
+type: system-design
+difficulty: intermediate
+module: data-engineering-system-design
+tags:
+  - streaming
+  - lakehouse
+  - late-data
+datasets:
+  - usgs_earthquakes
+prompt: Design a pipeline ingesting live earthquake telemetry (1,000 events/sec peak during aftershock swarms) to deliver alerts under 5 seconds for M>=5.0 events while keeping an auditable, deduplicated Iceberg history for seismologists.
+starterCode: |
+  1. Requirements & sizing:
+     - Peak rate: ...
+  2. Ingestion & streaming path:
+     - ...
+  3. Deduplication & late-arriving revisions:
+     - ...
+hints:
+  - Separate the low-latency alerting consumer (<5s SLA) from the micro-batch lakehouse sink (1-5 minute commit cadence) reading from the same Kafka topic.
+  - USGS event records are frequently updated (automatic -> reviewed, revised magnitude). Key Kafka messages by event id and use MERGE INTO (upsert) on the lakehouse table.
+  - Handle late-arriving revisions via event_time partitioning plus watermark state in the alerting window so duplicate alerts are suppressed per event revision.
+solution: |
+  1. Sizing:
+     - 1,000 events/sec * ~1 KB JSON = ~1 MB/sec (~86 GB/day uncompressed, ~15 GB/day ZSTD Parquet).
+  2. Ingestion & Transport:
+     - Edge collectors publish GeoJSON events keyed by USGS `event_id` into Kafka topic `seismic.events.v1` (12 partitions, 7-day retention, Schema Registry Avro/Protobuf).
+  3. Dual Consumers:
+     - Hot path (Apache Flink): keys stream by `event_id`, filters `magnitude >= 5.0`, deduplicates repeated revisions within a 15-minute state TTL so alerts fire once unless magnitude crosses a higher severity band, pushes to alerting webhook (<2s p99).
+     - Lakehouse path (Flink/Spark Iceberg Sink): buffers 2-minute micro-batches, writes ZSTD Parquet partitioned by `day(occurred_at)` into Apache Iceberg using `MERGE INTO` / equality deletes keyed by `event_id` so `status` upgrades (`automatic` -> `reviewed`) overwrite cleanly.
+  4. Reprocessing & Quality:
+     - Dead-letter topic `seismic.events.dlq` captures schema violations without stalling the hot alerting path.
+tradeoffs:
+  - Copy-on-write Iceberg MERGE keeps analytical queries fast on small daily appends, whereas merge-on-read lowers write amplification during intense aftershock revision bursts at the cost of periodic compaction jobs.
+  - Keyed deduplication state in Flink prevents alert storms when stations re-publish corrected depths, while requiring RocksDB checkpointing for crash recovery.
+  - Partitioning the lakehouse by event time (occurred_at) rather than ingestion time keeps seismology queries fast, requiring Iceberg compaction to avoid small files from late updates.
+explanation: Splitting alerting and historical storage onto independent consumer groups over one durable log guarantees <5s alerts even if lakehouse compaction or warehouse queries slow down.
+---
+
+A national geological monitoring agency receives seismic station bulletins and USGS-style updates at up to 1,000 events/second during major aftershock sequences.
+
+Design a system that:
+
+- Fires emergency alerts within 5 seconds when any event reaches `magnitude >= 5.0`.
+- Handles status and magnitude updates (`automatic` -> `reviewed`) cleanly without duplicate historical rows.
+- Retains an auditable lakehouse history queryable by month and region.

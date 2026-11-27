@@ -15,16 +15,24 @@
     "lint": "eslint . && prettier --check .",
     "format": "prettier --write .",
     "test": "vitest run",
-    "verify:content": "node scripts/verify_content.mjs"
+    "verify:content": "node scripts/verify_content.mjs",
+    "verify:code": "python scripts/verify_code_blocks.py"
   },
   "dependencies": {
     "@astrojs/markdown-remark": "^7.3.10",
     "@astrojs/mdx": "^8.1.6",
     "@astrojs/react": "^7.1.9",
+    "@codemirror/lang-python": "^6.2.1",
+    "@codemirror/lang-sql": "^6.10.0",
+    "@codemirror/language": "^6.13.1",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.44.1",
+    "@duckdb/duckdb-wasm": "1.28.0",
     "@fontsource-variable/source-serif-4": "^5.3.1",
     "@fontsource/ibm-plex-sans": "^5.3.0",
     "@fontsource/jetbrains-mono": "^5.3.0",
     "astro": "^7.4.13",
+    "codemirror": "^6.0.2",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },

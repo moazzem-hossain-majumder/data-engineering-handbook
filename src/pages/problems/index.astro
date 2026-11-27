@@ -1,44 +1,56 @@
 ---
+import { getCollection } from 'astro:content';
 import HandbookLayout from '../../layouts/HandbookLayout.astro';
-import { MODULES } from '../../data/curriculum';
-import { withBase } from '../../lib/paths';
+import { ProblemsCatalog, type ProblemCatalogItem } from '../../components/ProblemsCatalog';
+import { ProgressPanel } from '../../components/ProgressPanel';
+import { TOTAL_TARGET_LESSONS, TOTAL_TARGET_PROBLEMS } from '../../data/curriculum';
+import { getAllPublishedLessons } from '../../lib/lessons';
 
-const problemModules = MODULES.filter((m) => m.targetProblems > 0);
+const entries = await getCollection('problems');
+const publishedLessons = await getAllPublishedLessons();
+
+const catalogItems: ProblemCatalogItem[] = entries
+  .map((entry) => ({
+    id: entry.data.id,
+    title: entry.data.title,
+    type: entry.data.type,
+    difficulty: entry.data.difficulty,
+    module: entry.data.module,
+    tags: entry.data.tags,
+    href: `/problems/${entry.data.id}/`,
+  }))
+  .sort((a, b) => a.id.localeCompare(b.id));
 ---
 
 <HandbookLayout title="Practice Problems | Data Engineering Handbook">
-  <article class="prose" data-pagefind-body>
-    <h1>Practice Problems</h1>
-    <p>
-      In-browser practice problems run DuckDB WASM against real public Parquet datasets and Python
-      tests in Pyodide, alongside self-graded data modeling and system design prompts.
-    </p>
-    <p>
-      The interactive problem runners and initial datasets will be added in Milestone 3, followed by
-      module problem sets in Milestones 4 through 7.
-    </p>
-
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>Module</th>
-            <th>Title</th>
-            <th>Planned Problems</th>
-          </tr>
-        </thead>
-        <tbody>
-          {problemModules.map((mod) => (
-            <tr>
-              <td>{String(mod.number).padStart(2, '0')}</td>
-              <td>
-                <a href={withBase(`/tracks/${mod.trackSlug}/#module-${mod.slug}`)}>{mod.title}</a>
-              </td>
-              <td>{mod.targetProblems}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
+  <div class="problems-page" data-pagefind-body>
+    <div class="prose">
+      <h1>Practice Problems</h1>
+      <p>
+        SQL problems execute in browser with DuckDB WASM against real public Parquet files under{' '}
+        <code>/public/data</code>. Python exercises run inside Pyodide with <code>pandas</code> and{' '}
+        <code>polars</code>. Modeling and system design prompts provide progressive hints, reference
+        designs, and self-grading rubrics.
+      </p>
     </div>
-  </article>
+
+    <div class="problems-progress">
+      <ProgressPanel
+        client:load
+        liveLessons={publishedLessons.length}
+        targetLessons={TOTAL_TARGET_LESSONS}
+        liveProblems={catalogItems.length}
+        targetProblems={TOTAL_TARGET_PROBLEMS}
+      />
+    </div>
+
+    <ProblemsCatalog client:load problems={catalogItems} />
+  </div>
 </HandbookLayout>
+
+<style>
+  .problems-progress {
+    max-width: var(--measure-prose);
+    margin: var(--space-4) 0 var(--space-5);
+  }
+</style>

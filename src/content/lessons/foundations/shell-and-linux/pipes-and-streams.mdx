@@ -17,6 +17,7 @@ lastReviewed: '2026-11-27'
 ---
 
 import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
 import { withBase } from '../../../../lib/paths';
 
 ## Why this matters
@@ -102,26 +103,139 @@ Module 1 focuses on terminal mechanics before interactive SQL and Python grading
 
 ## Check yourself
 
-1. **Why does `python extract.py 2>&1 > output.csv` fail to capture tracebacks inside `output.csv`?**
-   - **A.** Python flushes `stderr` asynchronously after the shell exits.
-   - **B.** Redirections evaluate left to right, so `2>&1` copies the terminal descriptor before `>` redirects `stdout` to `output.csv`. _(Correct: descriptor `2` keeps pointing at the original terminal unless `> output.csv` comes first.)_
-   - **C.** File descriptor `2` cannot be redirected to regular files on Linux.
-   - **D.** `2>&1` merges `stdout` into `stderr` instead of the reverse.
-2. **In Bash, what does `set -o pipefail` change about `cmd_a | cmd_b | cmd_c`?**
-   - **A.** It pauses `cmd_b` until `cmd_a` finishes completely on disk.
-   - **B.** It doubles the kernel pipe buffer from 64 KB to 128 KB.
-   - **C.** It returns the rightmost non-zero exit status from any stage instead of returning only `cmd_c`'s exit code. _(Correct: any failing upstream stage propagates as a non-zero pipeline status.)_
-   - **D.** It automatically restarts failed stages once before aborting.
-3. **Why does `awk` handle a 20 GB log file more safely than `readlines()` in Python?**
-   - **A.** `awk` compresses lines in kernel space before reading them.
-   - **B.** `awk` processes one line at a time from `stdin` and discards non-matching records immediately instead of buffering the entire file in RAM. _(Correct: memory scales with aggregated keys, not total file size.)_
-   - **C.** `awk` runs across multiple machines using SSH by default.
-   - **D.** Python cannot read from standard input (`stdin`).
-4. **What happens if you run `sort orders.csv > orders.csv` in Bash?**
-   - **A.** `sort` buffers the file in `/tmp` before opening `orders.csv` for writing.
-   - **B.** The shell truncates `orders.csv` to 0 bytes before `sort` reads its first line, losing the data. _(Correct: output redirection opens and truncates the destination file before executing the command.)_
-   - **C.** Bash blocks the command with a permission error.
-   - **D.** `sort` appends sorted lines to the bottom of `orders.csv`.
+<Quiz
+  client:load
+  quizId="shell-pipes-and-streams"
+  questions={[
+    {
+      id: 'q1-redirection-order',
+      prompt:
+        'Why does python extract.py 2>&1 > output.csv fail to capture tracebacks inside output.csv?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Python flushes stderr asynchronously after the shell exits.',
+          explanation:
+            'Flush timing does not bypass descriptor routing; stderr writes to whichever descriptor fd 2 points to when the process starts.',
+        },
+        {
+          label: 'B',
+          text: 'Redirections evaluate left to right, so 2>&1 copies the terminal descriptor before > redirects stdout to output.csv.',
+          explanation:
+            'Putting > output.csv first updates fd 1 to the file, after which 2>&1 duplicates fd 1 so both streams write to output.csv.',
+        },
+        {
+          label: 'C',
+          text: 'File descriptor 2 cannot be redirected to regular files on Linux.',
+          explanation:
+            'Any open file descriptor can be redirected to a regular file with 2> error.log or 2>&1.',
+        },
+        {
+          label: 'D',
+          text: '2>&1 merges stdout into stderr instead of the reverse.',
+          explanation:
+            '2>&1 redirects fd 2 (stderr) to the current target of fd 1 (stdout), not the other way around.',
+        },
+      ],
+    },
+    {
+      id: 'q2-pipefail',
+      prompt: 'In Bash, what does set -o pipefail change about cmd_a | cmd_b | cmd_c?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'It pauses cmd_b until cmd_a finishes completely on disk.',
+          explanation:
+            'Unix pipes still stream concurrently across bounded kernel buffers; pipefail only changes exit-status reporting.',
+        },
+        {
+          label: 'B',
+          text: 'It doubles the kernel pipe buffer from 64 KB to 128 KB.',
+          explanation:
+            'Kernel pipe buffer capacity is controlled via fcntl F_SETPIPE_SZ, not shell options.',
+        },
+        {
+          label: 'C',
+          text: 'It returns the rightmost non-zero exit status from any stage instead of only the last command.',
+          explanation:
+            'Any upstream stage returning non-zero makes the pipeline status non-zero so silent partial failures abort loudly.',
+        },
+        {
+          label: 'D',
+          text: 'It automatically restarts failed stages once before aborting.',
+          explanation:
+            'Bash never retries pipeline stages automatically; orchestrators or explicit retry loops handle retries.',
+        },
+      ],
+    },
+    {
+      id: 'q3-awk-memory',
+      prompt: 'Why does awk handle a 20 GB log file more safely than readlines() in Python?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'awk compresses lines in kernel space before reading them.',
+          explanation:
+            'awk reads plain uncompressed bytes from stdin; it relies on streaming, not compression.',
+        },
+        {
+          label: 'B',
+          text: 'awk processes one line at a time from stdin and discards non-matching records instead of loading every line into RAM.',
+          explanation:
+            'Memory stays bounded to distinct summary keys rather than growing linearly with total file bytes.',
+        },
+        {
+          label: 'C',
+          text: 'awk runs across multiple machines using SSH by default.',
+          explanation: 'awk executes locally inside a single process on one host.',
+        },
+        {
+          label: 'D',
+          text: 'Python cannot read from standard input (stdin).',
+          explanation:
+            'Python reads streaming stdin via sys.stdin line iteration, though readlines() specifically buffers the whole stream in memory.',
+        },
+      ],
+    },
+    {
+      id: 'q4-clobber',
+      prompt: 'What happens if you run sort orders.csv > orders.csv in Bash?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'sort buffers the file in /tmp before opening orders.csv for writing.',
+          explanation:
+            'The shell opens and truncates the > target before launching sort, so sort opens an already-empty file.',
+        },
+        {
+          label: 'B',
+          text: 'The shell truncates orders.csv to 0 bytes before sort reads its first line, losing the data.',
+          explanation:
+            'Redirections take effect before command execution; always write to a temporary file and mv on success.',
+        },
+        {
+          label: 'C',
+          text: 'Bash blocks the command with a permission error.',
+          explanation:
+            'Unless noclobber is enabled (set -o noclobber), Bash overwrites existing files without warning.',
+        },
+        {
+          label: 'D',
+          text: 'sort appends sorted lines to the bottom of orders.csv.',
+          explanation: 'Single > truncates and overwrites; >> appends.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (redirections evaluate left to right), 2-C (pipefail propagates upstream failures), 3-B (awk streams line by line), 4-B (> truncates before sort reads).</p>
+</noscript>
 
 ## Further reading
 

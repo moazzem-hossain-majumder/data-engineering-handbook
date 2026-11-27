@@ -1,0 +1,198 @@
+---
+import { getCollection, render, type CollectionEntry } from 'astro:content';
+import HandbookLayout from '../../layouts/HandbookLayout.astro';
+import MdxPre from '../../components/MdxPre.astro';
+import { SqlRunner } from '../../components/SqlRunner';
+import { PyRunner } from '../../components/PyRunner';
+import { ModelingExercise } from '../../components/ModelingExercise';
+import { SystemDesignExercise } from '../../components/SystemDesignExercise';
+import { withBase } from '../../lib/paths';
+
+export async function getStaticPaths() {
+  const entries = await getCollection('problems');
+  return entries.map((entry) => ({
+    params: { id: entry.data.id },
+    props: { entry },
+  }));
+}
+
+interface Props {
+  entry: CollectionEntry<'problems'>;
+}
+
+const { entry } = Astro.props;
+const { Content } = await render(entry);
+const d = entry.data;
+
+const datasets: string[] = [...(d.datasets ?? [])];
+if (d.dataset && !datasets.includes(d.dataset)) {
+  datasets.push(d.dataset);
+}
+---
+
+<HandbookLayout
+  title={`${d.title} | Practice | Data Engineering Handbook`}
+  description={d.prompt}
+  activeModuleSlug={d.module}
+>
+  <article
+    class="problem-page"
+    data-pagefind-body
+    data-pagefind-filter={`type:problem`}
+    data-pagefind-meta={`difficulty:${d.difficulty}`}
+  >
+    <header class="problem-header prose">
+      <nav class="problem-breadcrumb" aria-label="Breadcrumb">
+        <a href={withBase('/')}>Curriculum</a>
+        <span aria-hidden="true">/</span>
+        <a href={withBase('/problems/')}>Problems</a>
+        <span aria-hidden="true">/</span>
+        <span>{d.type}</span>
+      </nav>
+
+      <h1>{d.title}</h1>
+
+      <dl class="problem-meta">
+        <div>
+          <dt>Type</dt>
+          <dd>
+            <code>{d.type}</code>
+          </dd>
+        </div>
+        <div>
+          <dt>Difficulty</dt>
+          <dd class="problem-meta__cap">{d.difficulty}</dd>
+        </div>
+        <div>
+          <dt>Module</dt>
+          <dd>{d.module}</dd>
+        </div>
+        <div>
+          <dt>Tags</dt>
+          <dd>{d.tags.join(', ')}</dd>
+        </div>
+      </dl>
+    </header>
+
+    <section class="prose problem-prompt">
+      <Content components={{ pre: MdxPre }} />
+    </section>
+
+    <section class="problem-workspace" data-pagefind-ignore="all">
+      {d.type === 'sql' && (
+        <SqlRunner
+          client:load
+          problemId={d.id}
+          datasets={datasets}
+          starterCode={d.starterCode ?? '-- Write your SQL query here\nSELECT 1;'}
+          hints={d.hints}
+          expectedQuery={d.expectedQuery ?? d.solution}
+          solution={d.solution}
+          explanation={d.explanation}
+          orderByMatters={d.orderByMatters ?? false}
+        />
+      )}
+
+      {d.type === 'python' && (
+        <PyRunner
+          client:load
+          problemId={d.id}
+          datasets={datasets}
+          starterCode={d.starterCode ?? '# Write your Python function here\n'}
+          hints={d.hints}
+          tests={d.tests ?? ''}
+          solution={d.solution}
+          explanation={d.explanation}
+        />
+      )}
+
+      {d.type === 'modeling' && (
+        <ModelingExercise
+          client:load
+          problemId={d.id}
+          starterCode={d.starterCode}
+          hints={d.hints}
+          solution={d.solution}
+          explanation={d.explanation}
+          rubric={d.rubric ?? []}
+        />
+      )}
+
+      {d.type === 'system-design' && (
+        <SystemDesignExercise
+          client:load
+          problemId={d.id}
+          starterCode={d.starterCode}
+          hints={d.hints}
+          solution={d.solution}
+          explanation={d.explanation}
+          tradeoffs={d.tradeoffs ?? []}
+        />
+      )}
+
+      <noscript>
+        <div class="runner-banner runner-banner--info">
+          <strong>JavaScript required for interactive execution:</strong> In-browser DuckDB WASM and
+          Pyodide runners require JavaScript enabled. Starter prompt and solution structure remain
+          available locally via <code>scripts/fetch_data.py</code> and DuckDB CLI.
+        </div>
+      </noscript>
+    </section>
+  </article>
+</HandbookLayout>
+
+<style>
+  .problem-header {
+    padding-bottom: var(--space-4);
+    margin-bottom: var(--space-5);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .problem-breadcrumb {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+    margin-bottom: var(--space-3);
+  }
+
+  .problem-breadcrumb a {
+    color: var(--text-secondary);
+    text-decoration: none;
+  }
+
+  .problem-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-3) var(--space-6);
+    margin: 0;
+    font-size: var(--text-sm);
+  }
+
+  .problem-meta div {
+    display: flex;
+    gap: var(--space-2);
+    align-items: baseline;
+  }
+
+  .problem-meta dt {
+    color: var(--text-muted);
+    font-size: var(--text-xs);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+
+  .problem-meta dd {
+    margin: 0;
+    font-weight: 500;
+  }
+
+  .problem-meta__cap {
+    text-transform: capitalize;
+  }
+
+  .problem-workspace {
+    max-width: 56rem;
+  }
+</style>

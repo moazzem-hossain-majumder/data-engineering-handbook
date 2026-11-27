@@ -188,6 +188,102 @@ async function main() {
         }
       }
 
+      // Verify M3 Problems Catalog filtering and live runners (DuckDB WASM + Pyodide + Quiz)
+      await page.goto(`${BASE_URL}/problems/`, { waitUntil: 'networkidle' });
+      const catalogCount = await page.locator('table tbody tr').count();
+      if (catalogCount < 6) {
+        throw new Error(`Expected >=6 problems in catalog, found ${catalogCount}.`);
+      }
+      await page.selectOption('#filter-type', 'sql');
+      const filteredSqlCount = await page.locator('table tbody tr').count();
+      if (filteredSqlCount < 2) {
+        throw new Error(`Expected >=2 SQL problems after filter, found ${filteredSqlCount}.`);
+      }
+      await page.selectOption('#filter-type', 'all');
+      await page.screenshot({
+        path: path.join(ARTIFACT_DIR, 'm3-problems-catalog.png'),
+        fullPage: false,
+      });
+
+      // Test DuckDB WASM SQL runner: fail diff view first, then passing solution on NYC Yellow Taxi
+      await page.goto(`${BASE_URL}/problems/sql-taxi-borough-tips/`, {
+        waitUntil: 'networkidle',
+      });
+      // First verify wrong query triggers row-diff table
+      await page.locator('.cm-content').click();
+      await page.keyboard.press('Control+A');
+      await page.keyboard.insertText(
+        "SELECT 'Manhattan' AS borough, 1 AS trip_count, 0.0 AS avg_tip;"
+      );
+      await page.click('[data-sql-check]');
+      await page.waitForSelector('.diff-grid', { timeout: 30000 });
+      await page.click('text=Show Solution');
+      const sqlSol = await page.locator('.solution-box pre').textContent();
+      if (!sqlSol) throw new Error('Missing SQL reference solution.');
+      await page.locator('.cm-content').click();
+      await page.keyboard.press('Control+A');
+      await page.keyboard.insertText(sqlSol);
+      await page.click('[data-sql-check]');
+      await page.waitForSelector('.runner-banner--ok', { timeout: 30000 });
+      const sqlSolvedText = await page.locator('.runner-status-pill').textContent();
+      if (sqlSolvedText?.trim() !== 'Solved') {
+        throw new Error(`Expected SQL problem pill to read Solved, got ${sqlSolvedText}`);
+      }
+      await page.screenshot({
+        path: path.join(ARTIFACT_DIR, 'm3-sql-runner.png'),
+        fullPage: false,
+      });
+
+      // Test Pyodide Python runner (pandas + real Parquet passing end-to-end)
+      await page.goto(`${BASE_URL}/problems/py-weather-pandas-summary/`, {
+        waitUntil: 'networkidle',
+      });
+      await page.click('text=Show Solution');
+      const pySol = await page.locator('.solution-box pre').textContent();
+      if (!pySol) throw new Error('Expected reference solution text.');
+      await page.locator('.cm-content').click();
+      await page.keyboard.press('Control+A');
+      await page.keyboard.insertText(pySol);
+      await page.click('[data-py-check]');
+      await page.waitForSelector('.runner-banner--ok', { timeout: 140000 });
+      await page.screenshot({
+        path: path.join(ARTIFACT_DIR, 'm3-py-runner.png'),
+        fullPage: false,
+      });
+
+      // Verify Polars lazy scan runs in Pyodide too
+      await page.goto(`${BASE_URL}/problems/py-quake-polars-filter/`, {
+        waitUntil: 'networkidle',
+      });
+      await page.click('text=Show Solution');
+      const polarsSol = await page.locator('.solution-box pre').textContent();
+      if (!polarsSol) throw new Error('Missing Polars reference solution.');
+      await page.locator('.cm-content').click();
+      await page.keyboard.press('Control+A');
+      await page.keyboard.insertText(polarsSol);
+      await page.click('[data-py-check]');
+      await page.waitForSelector('.runner-banner--ok', { timeout: 140000 });
+
+      // Check modeling & system design pages render rubrics/tradeoffs
+      for (const pRoute of [
+        '/problems/mod-taxi-star-schema/',
+        '/problems/sys-earthquake-alert-pipeline/',
+      ]) {
+        await page.goto(`${BASE_URL}${pRoute}`, { waitUntil: 'networkidle' });
+        await page.click('button:has-text("Reveal Reference")');
+        await page.waitForSelector('.solution-box');
+      }
+
+      // Test interactive Quiz explanations on lesson page
+      await page.goto(`${BASE_URL}/tracks/foundations/shell-and-linux/pipes-and-streams/`, {
+        waitUntil: 'networkidle',
+      });
+      await page.locator('.quiz-option').first().click();
+      const explanationRows = await page.locator('.quiz-explanation-row').count();
+      if (explanationRows !== 4) {
+        throw new Error(`Expected 4 option explanations after quiz click, got ${explanationRows}`);
+      }
+
       // 360px mobile viewport checks (light mode)
       const mobileContext = await browser.newContext({
         viewport: { width: 360, height: 800 },

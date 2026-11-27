@@ -1,0 +1,61 @@
+---
+id: sql-taxi-borough-tips
+title: Average Tip and Trip Count by Pickup Borough
+type: sql
+difficulty: beginner
+module: sql-in-depth
+tags:
+  - joins
+  - aggregation
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+  - nyc_taxi_zones
+prompt: Join nyc_yellow_taxi with nyc_taxi_zones on pickup location ID to return each pickup borough, total trip_count, and avg_tip rounded to 2 decimal places. Exclude NULL boroughs and order by trip_count descending.
+starterCode: |
+  SELECT
+    z.borough,
+    COUNT(*) AS trip_count
+  FROM nyc_yellow_taxi t
+  -- Join nyc_taxi_zones, compute ROUND(AVG(t.tip_amount), 2) AS avg_tip, filter non-null borough
+  GROUP BY z.borough
+  ORDER BY trip_count DESC;
+hints:
+  - Join nyc_yellow_taxi.pu_location_id to nyc_taxi_zones.location_id.
+  - Filter out NULL boroughs with WHERE z.borough IS NOT NULL.
+  - Use COUNT(*) AS trip_count and ROUND(AVG(t.tip_amount), 2) AS avg_tip, then ORDER BY trip_count DESC.
+expectedQuery: |
+  SELECT
+    z.borough,
+    COUNT(*) AS trip_count,
+    ROUND(AVG(t.tip_amount), 2) AS avg_tip
+  FROM nyc_yellow_taxi t
+  JOIN nyc_taxi_zones z
+    ON t.pu_location_id = z.location_id
+  WHERE z.borough IS NOT NULL
+  GROUP BY z.borough
+  ORDER BY trip_count DESC;
+orderByMatters: true
+solution: |
+  SELECT
+    z.borough,
+    COUNT(*) AS trip_count,
+    ROUND(AVG(t.tip_amount), 2) AS avg_tip
+  FROM nyc_yellow_taxi t
+  JOIN nyc_taxi_zones z
+    ON t.pu_location_id = z.location_id
+  WHERE z.borough IS NOT NULL
+  GROUP BY z.borough
+  ORDER BY trip_count DESC;
+explanation: Joining on pu_location_id = location_id maps numeric TLC pickup IDs to human-readable boroughs before aggregating trip volume and mean tip amount.
+---
+
+Write a SQL query joining `nyc_yellow_taxi` and `nyc_taxi_zones` on pickup location (`pu_location_id = location_id`).
+
+Return three columns:
+
+- `borough`
+- `trip_count`
+- `avg_tip` (average `tip_amount`, rounded to 2 decimal places)
+
+Exclude rows where `z.borough IS NULL`, group by `z.borough`, and order by `trip_count` descending.

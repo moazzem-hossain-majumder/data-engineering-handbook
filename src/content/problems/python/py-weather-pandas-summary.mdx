@@ -1,0 +1,68 @@
+---
+id: py-weather-pandas-summary
+title: Summarize City Precipitation and Peak Temperature with Pandas
+type: python
+difficulty: beginner
+module: python-for-data
+tags:
+  - pandas
+  - parquet
+  - aggregation
+datasets:
+  - open_meteo_weather
+prompt: Implement city_weather_summary(parquet_path) using pandas to return a dictionary keyed by city containing total_precip_mm (rounded to 1 decimal) and max_temp_c (rounded to 1 decimal).
+starterCode: |
+  import pandas as pd
+
+
+  def city_weather_summary(parquet_path: str) -> dict[str, dict[str, float]]:
+      df = pd.read_parquet(parquet_path)
+      # Group by city and compute total precipitation and max temperature
+      raise NotImplementedError
+hints:
+  - 'Use df.groupby("city", as_index=False).agg(total_precip_mm=("precip_mm", "sum"), max_temp_c=("temp_max_c", "max")).'
+  - 'Round numeric values with round(float(...), 1).'
+  - 'Return a dictionary mapping each city string to {"total_precip_mm": ..., "max_temp_c": ...}.'
+solution: |
+  import pandas as pd
+
+
+  def city_weather_summary(parquet_path: str) -> dict[str, dict[str, float]]:
+      df = pd.read_parquet(parquet_path)
+      grouped = (
+          df.groupby("city", as_index=False)
+          .agg(
+              total_precip_mm=("precip_mm", "sum"),
+              max_temp_c=("temp_max_c", "max"),
+          )
+      )
+      return {
+          row["city"]: {
+              "total_precip_mm": round(float(row["total_precip_mm"]), 1),
+              "max_temp_c": round(float(row["max_temp_c"]), 1),
+          }
+          for _, row in grouped.iterrows()
+      }
+tests: |
+  import os
+
+  def test_city_keys_present():
+      path = os.path.join(os.environ.get("DATA_DIR", "/data"), "open_meteo_weather.parquet")
+      res = city_weather_summary(path)
+      assert set(res.keys()) == {"New York", "London", "Tokyo", "San Francisco"}
+
+  def test_weather_values_positive_and_valid():
+      path = os.path.join(os.environ.get("DATA_DIR", "/data"), "open_meteo_weather.parquet")
+      res = city_weather_summary(path)
+      for city, metrics in res.items():
+          assert metrics["total_precip_mm"] > 0, f"Expected positive precip for {city}"
+          assert 15.0 < metrics["max_temp_c"] < 50.0, f"Unexpected max temp for {city}"
+explanation: Reading directly from Parquet preserves exact numeric dtypes, allowing pandas groupby aggregations to produce deterministic per-city summaries.
+---
+
+Implement `city_weather_summary(parquet_path: str) -> dict[str, dict[str, float]]` using `pandas`.
+
+Read `/data/open_meteo_weather.parquet` and return a dictionary keyed by `city`, where each value contains:
+
+- `total_precip_mm`: sum of `precip_mm` rounded to 1 decimal place
+- `max_temp_c`: maximum of `temp_max_c` rounded to 1 decimal place

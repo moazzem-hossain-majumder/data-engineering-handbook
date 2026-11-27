@@ -1,0 +1,51 @@
+---
+id: sql-quake-top-regions
+title: Strong Earthquakes Above Magnitude 5.0
+type: sql
+difficulty: beginner
+module: sql-in-depth
+tags:
+  - filtering
+  - ordering
+  - earthquakes
+datasets:
+  - usgs_earthquakes
+prompt: Return the 10 strongest earthquakes (magnitude >= 5.0) from usgs_earthquakes with columns id, place, magnitude, and depth_km, ordered by magnitude descending then id ascending.
+starterCode: |
+  SELECT
+    id,
+    place,
+    magnitude,
+    depth_km
+  FROM usgs_earthquakes
+  -- Filter magnitude >= 5.0 and sort top 10
+  LIMIT 10;
+hints:
+  - Filter rows using WHERE magnitude >= 5.0.
+  - Break magnitude ties deterministically with id ASC.
+  - Limit output to 10 rows.
+expectedQuery: |
+  SELECT
+    id,
+    place,
+    magnitude,
+    depth_km
+  FROM usgs_earthquakes
+  WHERE magnitude >= 5.0
+  ORDER BY magnitude DESC, id ASC
+  LIMIT 10;
+orderByMatters: true
+solution: |
+  SELECT
+    id,
+    place,
+    magnitude,
+    depth_km
+  FROM usgs_earthquakes
+  WHERE magnitude >= 5.0
+  ORDER BY magnitude DESC, id ASC
+  LIMIT 10;
+explanation: Ordering by magnitude DESC alone is non-deterministic on ties; adding id ASC guarantees reproducible top-N ranking across engines.
+---
+
+Query `usgs_earthquakes` for events with `magnitude >= 5.0`. Return `id`, `place`, `magnitude`, and `depth_km` for the top 10 events ordered by `magnitude` descending and `id` ascending.

@@ -1,11 +1,13 @@
 ---
 import HandbookLayout from './HandbookLayout.astro';
 import type { TocHeading } from '../components/TableOfContents.astro';
+import { ProgressBadge } from '../components/ProgressBadge';
 import { withBase } from '../lib/paths';
 
 interface Props {
   title: string;
   description?: string;
+  lessonId?: string;
   trackSlug: string;
   trackTitle: string;
   moduleSlug: string;
@@ -22,6 +24,7 @@ interface Props {
 const {
   title,
   description,
+  lessonId,
   trackSlug,
   trackTitle,
   moduleSlug,
@@ -87,6 +90,11 @@ const {
             <li class="lesson-tags__item">{tag}</li>
           ))}
         </ul>
+      )}
+      {lessonId && (
+        <div class="lesson-progress-action" data-pagefind-ignore="all">
+          <ProgressBadge client:load lessonId={lessonId} />
+        </div>
       )}
     </header>
 
@@ -173,5 +181,9 @@ const {
     border: 1px solid var(--border-subtle);
     border-radius: var(--radius-sm);
     padding: 0.12rem 0.45rem;
+  }
+
+  .lesson-progress-action {
+    margin-top: var(--space-4);
   }
 </style>

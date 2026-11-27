@@ -1,0 +1,83 @@
+---
+id: mod-taxi-star-schema
+title: Dimensional Star Schema for NYC Yellow Taxi Trips
+type: modeling
+difficulty: beginner
+module: data-modeling
+tags:
+  - kimball
+  - star-schema
+  - grain
+datasets:
+  - nyc_yellow_taxi
+  - nyc_taxi_zones
+prompt: Design a Kimball star schema for NYC taxi trip analytics supporting pickup/dropoff borough slicing, payment type breakdowns, and daily revenue rollups. Declare the fact grain, fact table columns, and conformed dimension tables.
+starterCode: |
+  -- Grain statement:
+  -- One row per ...
+
+  -- Fact table:
+  CREATE TABLE fact_taxi_trip (
+    ...
+  );
+
+  -- Dimensions:
+  CREATE TABLE dim_zone (
+    ...
+  );
+hints:
+  - State the exact grain first (one row per completed metered taxi trip).
+  - Use role-playing foreign keys in the fact table pointing twice to dim_zone (pickup_zone_key and dropoff_zone_key).
+  - Separate additive measures (fare_amount, tip_amount, tolls_amount, total_amount, trip_distance) from degenerate or low-cardinality dimensions (payment_type, ratecode, vendor).
+solution: |
+  -- Grain: One row per completed metered NYC yellow taxi trip.
+
+  CREATE TABLE dim_date (
+    date_key INTEGER PRIMARY KEY,        -- YYYYMMDD
+    calendar_date DATE NOT NULL,
+    day_of_week SMALLINT NOT NULL,
+    is_weekend BOOLEAN NOT NULL
+  );
+
+  CREATE TABLE dim_zone (
+    zone_key INTEGER PRIMARY KEY,        -- TLC location_id
+    borough VARCHAR NOT NULL,
+    zone_name VARCHAR NOT NULL,
+    service_zone VARCHAR
+  );
+
+  CREATE TABLE dim_payment_type (
+    payment_type_key INTEGER PRIMARY KEY,
+    payment_label VARCHAR NOT NULL
+  );
+
+  CREATE TABLE fact_taxi_trip (
+    trip_id BIGINT PRIMARY KEY,
+    pickup_date_key INTEGER NOT NULL REFERENCES dim_date(date_key),
+    pickup_zone_key INTEGER NOT NULL REFERENCES dim_zone(zone_key),
+    dropoff_zone_key INTEGER NOT NULL REFERENCES dim_zone(zone_key),
+    payment_type_key INTEGER NOT NULL REFERENCES dim_payment_type(payment_type_key),
+    pickup_at TIMESTAMP NOT NULL,
+    dropoff_at TIMESTAMP NOT NULL,
+    passenger_count INTEGER,
+    trip_distance DOUBLE NOT NULL,
+    fare_amount DOUBLE NOT NULL,
+    tip_amount DOUBLE NOT NULL,
+    tolls_amount DOUBLE NOT NULL,
+    total_amount DOUBLE NOT NULL
+  );
+rubric:
+  - Explicitly declares fact grain as one row per completed trip.
+  - Uses role-playing pickup_zone_key and dropoff_zone_key referencing a single conformed dim_zone table.
+  - Includes a conformed dim_date dimension for calendar slicing without runtime timestamp parsing.
+  - Separates additive trip financial/distance facts from descriptive payment and zone attributes.
+explanation: Keeping a single dim_zone dimension referenced twice (pickup_zone_key and dropoff_zone_key) avoids duplicating zone attributes while supporting origin-destination matrix queries cleanly.
+---
+
+You are building an analytics warehouse on top of `nyc_yellow_taxi` and `nyc_taxi_zones`.
+
+Draft a Kimball star schema that answers:
+
+1. Total revenue and average tip by pickup borough and dropoff borough.
+2. Weekend versus weekday trip distance and fare totals.
+3. Payment method mix over time.

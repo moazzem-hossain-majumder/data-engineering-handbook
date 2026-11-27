@@ -1,5 +1,7 @@
 ---
+import { getCollection } from 'astro:content';
 import BaseLayout from '../layouts/BaseLayout.astro';
+import { ProgressPanel } from '../components/ProgressPanel';
 import {
   TRACKS,
   TOTAL_TARGET_LESSONS,
@@ -10,6 +12,7 @@ import { getAllPublishedLessons, getLessonsForModule } from '../lib/lessons';
 import { withBase } from '../lib/paths';
 
 const publishedLessons = await getAllPublishedLessons();
+const publishedProblems = await getCollection('problems');
 ---
 
 <BaseLayout title="Data Engineering Handbook">
@@ -23,24 +26,13 @@ const publishedLessons = await getAllPublishedLessons();
             infrastructure, and system design.
           </p>
         </div>
-        <div class="progress-summary" aria-label="Curriculum progress summary">
-          <div class="progress-summary__row">
-            <span class="progress-summary__label">Lessons</span>
-            <span class="progress-summary__value" data-progress-lessons>
-              {publishedLessons.length} live · {TOTAL_TARGET_LESSONS} planned
-            </span>
-          </div>
-          <div class="progress-summary__row">
-            <span class="progress-summary__label">Problems</span>
-            <span class="progress-summary__value" data-progress-problems>
-              0 / {TOTAL_TARGET_PROBLEMS} solved
-            </span>
-          </div>
-          <div class="progress-summary__row">
-            <span class="progress-summary__label">Engines</span>
-            <span class="progress-summary__value">DuckDB WASM · Pyodide · Docker</span>
-          </div>
-        </div>
+        <ProgressPanel
+          client:load
+          liveLessons={publishedLessons.length}
+          targetLessons={TOTAL_TARGET_LESSONS}
+          liveProblems={publishedProblems.length}
+          targetProblems={TOTAL_TARGET_PROBLEMS}
+        />
       </div>
 
       <nav class="track-jump" aria-label="Jump to track">

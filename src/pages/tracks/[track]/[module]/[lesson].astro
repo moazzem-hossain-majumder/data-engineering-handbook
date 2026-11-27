@@ -32,6 +32,7 @@ const moduleMeta = MODULES.find((m) => m.slug === entry.data.module);
 <LessonLayout
   title={entry.data.title}
   description={entry.data.description}
+  lessonId={entry.id}
   trackSlug={entry.data.track}
   trackTitle={trackMeta?.title ?? entry.data.track}
   moduleSlug={entry.data.module}
