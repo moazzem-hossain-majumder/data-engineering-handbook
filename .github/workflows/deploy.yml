@@ -48,10 +48,11 @@ jobs:
         with:
           python-version: '3.12'
           cache: 'pip'
+          cache-dependency-path: scripts/requirements.txt
 
       - name: Verify SQL and Python problem solutions
         run: |
-          python -m pip install --quiet duckdb pandas pyarrow polars pyyaml
+          python -m pip install --quiet -r scripts/requirements.txt
           pnpm verify:code
 
       - name: Run test suite
