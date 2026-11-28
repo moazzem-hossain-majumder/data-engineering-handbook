@@ -1,0 +1,269 @@
+---
+title: OLTP vs. OLAP Storage Engines
+description: Understand why row-oriented transactional databases optimize single-record ACID mutations while columnar analytical engines dominate wide scans and aggregations.
+track: storage-and-modeling
+module: databases
+moduleNumber: 5
+order: 1
+difficulty: beginner
+estimatedMinutes: 15
+prerequisites:
+  - sql-in-depth
+tags:
+  - oltp
+  - olap
+  - row-store
+  - columnar
+  - architecture
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+An analytics dashboard runs `SELECT contract_type, AVG(monthly_charges) FROM telco_customer_churn GROUP BY contract_type` directly against the production PostgreSQL primary that serves customer checkout traffic. Within seconds, full-table page scans evict hot index blocks from PostgreSQL's shared buffer pool, disk I/O saturates, and customer order inserts stall behind analytical locks. Understanding the physical divide between Online Transaction Processing (OLTP) and Online Analytical Processing (OLAP) explains why production teams isolate transactional primaries from analytical warehouses and lakehouse engines.
+
+## Core idea
+
+OLTP and OLAP engines optimize opposite access patterns by laying out the exact same logical table differently on disk and in memory.
+
+- **Row-oriented OLTP storage (PostgreSQL, MySQL, SQLite):** packs every column of a single row contiguously inside fixed-size heap pages (typically 8 KB in PostgreSQL). Fetching or updating one customer invoice (`WHERE invoice_id = 5`) requires reading or writing a single page via a B-tree index seek. Normalized Third Normal Form (3NF) schemas keep writes compact and prevent update anomalies across customers, orders, and line items.
+- **Column-oriented OLAP storage (DuckDB, ClickHouse, Snowflake, Parquet):** stores all values of a single column contiguously across batches of rows (row groups or stripes). An aggregation touching 3 columns out of 50 skips reading the other 47 columns entirely, packs homogenous values into CPU SIMD vector registers, and achieves dramatic compression using dictionary encoding and run-length encoding (RLE).
+
+```mermaid
+flowchart LR
+  App["Checkout App (Point Writes)"] -->|"Read/Write 1 row (8 KB page)"| OLTP["OLTP Row Store (3NF Heap + B-Tree)"]
+  OLTP -->|"CDC / Batch Extract"| OLAP["OLAP Columnar Store (Column Chunks)"]
+  BI["Analytics Query (Scan 3 of 50 cols)"] -->|"Vectorized Column Scan"| OLAP
+```
+
+A useful mental test separates the two workloads along four axes:
+
+1. **Cardinality touched per query:** OLTP queries touch 1 to 100 rows using primary or foreign keys; OLAP queries scan millions to billions of rows to compute sums, cohorts, and percentiles.
+2. **Write pattern:** OLTP handles thousands of concurrent single-row `INSERT`, `UPDATE`, and `DELETE` transactions per second with strict ACID guarantees; OLAP prefers large immutable bulk appends or micro-batches so column compression and min-max statistics stay effective.
+3. **Schema shape:** OLTP favors normalized 3NF tables (`retail_customers`, `retail_orders`, `retail_order_items`) so an address update edits one row rather than thousands of order lines; OLAP favors wider star schemas or denormalized tables that minimize multi-table random-seek joins.
+4. **Concurrency and latency SLA:** OLTP targets sub-10 ms tail latency at high user concurrency; OLAP tolerates hundreds of milliseconds to seconds per analytical query at lower concurrency.
+
+Hybrid Transactional/Analytical Processing (HTAP) engines try to bridge both worlds with dual row-buffer and columnar-delta tiers, yet even when engines overlap, operational teams still isolate analytical workloads onto read replicas or dedicated warehouses so long scans never compete with checkout latency.
+
+## Worked example
+
+Consider two queries over the retail and telco datasets. First, an OLTP-style point verification inspects five invoices by primary key (`retail_orders` joined to `retail_order_items`) to confirm normalized line sums match each order header:
+
+```sql
+SELECT
+  o.invoice_id,
+  o.customer_id,
+  CAST(o.total AS DECIMAL(10, 2)) AS header_total,
+  CAST(SUM(oi.unit_price * oi.quantity) AS DECIMAL(10, 2)) AS lines_total,
+  COUNT(*) AS line_count
+FROM retail_orders o
+JOIN retail_order_items oi ON o.invoice_id = oi.invoice_id
+WHERE o.invoice_id BETWEEN 1 AND 5
+GROUP BY o.invoice_id, o.customer_id, o.total
+ORDER BY o.invoice_id;
+```
+
+DuckDB executes the join and returns exact line-to-header verification for those five transactions:
+
+```text
+invoice_id | customer_id | header_total | lines_total | line_count
+-----------+-------------+--------------+-------------+-----------
+         1 |           2 | 1.98         | 1.98        |          2
+         2 |           4 | 3.96         | 3.96        |          4
+         3 |           8 | 5.94         | 5.94        |          6
+         4 |          14 | 8.91         | 8.91        |          9
+         5 |          23 | 13.86        | 13.86       |         14
+```
+
+Now contrast that targeted lookup with an OLAP cohort aggregation over all 7,043 rows in `telco_customer_churn`. The query needs only 3 of the table's 14 columns (`contract_type`, `churned`, `monthly_charges`):
+
+```sql
+SELECT
+  contract_type,
+  COUNT(*) AS customers,
+  SUM(CASE WHEN churned THEN 1 ELSE 0 END) AS churned_count,
+  ROUND(100.0 * AVG(CASE WHEN churned THEN 1.0 ELSE 0.0 END), 1) AS churn_pct,
+  ROUND(AVG(monthly_charges), 2) AS avg_monthly_usd
+FROM telco_customer_churn
+GROUP BY contract_type
+ORDER BY churn_pct DESC;
+```
+
+Verified output across the full customer cohort:
+
+```text
+contract_type  | customers | churned_count | churn_pct | avg_monthly_usd
+---------------+-----------+---------------+-----------+----------------
+Month-to-month |      3875 |          1655 |      42.7 |            66.4
+One year       |      1473 |           166 |      11.3 |           65.05
+Two year       |      1695 |            48 |       2.8 |           60.77
+```
+
+In a row store, evaluating the second query pulls all 14 columns off disk for every row inside every 8 KB page even though 11 columns (`gender`, `payment_method`, `partner`, and others) are completely unused. In a columnar engine such as DuckDB reading `telco_customer_churn.parquet`, projection pushdown fetches only the 3 required column chunks and aggregates tight memory vectors in one pass.
+
+## Common mistakes
+
+- **Running BI dashboards directly on an OLTP primary:** Symptom: buffer cache hit ratios collapse and checkout `UPDATE` queries time out whenever analysts refresh heavy `GROUP BY` charts. Fix: route analytical queries to a dedicated OLAP warehouse or at minimum an isolated read replica.
+- **Issuing single-row `INSERT` or `UPDATE` loops into a columnar OLAP store:** Symptom: appending 500 individual rows one transaction at a time creates 500 tiny unmerged column files or blocks, tanking scan throughput. Fix: stage frequent point mutations in OLTP or a message queue and batch-load or stream via CDC micro-batches.
+- **Using `SELECT *` on wide columnar tables during exploration:** Symptom: reading every column destroys columnar projection savings and saturates network bandwidth. Fix: project only the columns your query actually needs.
+- **Over-normalizing analytical fact tables into deep snowflaked 3NF chains:** Symptom: every dashboard requires seven multi-million-row joins before computing a metric. Fix: keep OLTP normalized for write integrity, then transform into dimensional star schemas inside the warehouse.
+
+## Practice
+
+Apply row-level integrity checks, compare point lookups against columnar scans, and practice 3NF OLTP modeling:
+
+- <a href={withBase('/problems/sql-61-retail-oltp-invoice-line-check/')}>Audit Retail OLTP Invoice Totals Against Line Items</a>: verify header `total` consistency across normalized `retail_orders`
+  and `retail_order_items`.
+- <a href={withBase('/problems/sql-62-telco-point-lookup-vs-olap-scan/')}>Compare Telco Point Lookups with Cohort Scans</a>: contrast selective account filtering against full-table columnar churn
+  aggregation.
+- <a href={withBase('/problems/mod-01-oltp-retail-3nf/')}>Design a 3NF OLTP Schema for Retail Orders</a>: separate entities cleanly to eliminate update and insertion anomalies.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="db-oltp-vs-olap"
+  questions={[
+    {
+      id: 'q1-row-vs-column-io',
+      prompt: 'Why does reading 3 columns out of 60 across 50 million rows run much faster on a columnar engine than a row store?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Columnar stores skip ACID transaction logs for all reads.',
+          explanation: 'Skipping unused columns on disk, not omitting transaction logs, drives the I/O reduction.',
+        },
+        {
+          label: 'B',
+          text: 'Columnar layouts store each column separately, so projection pushdown skips reading the 57 unused columns from disk.',
+          explanation: 'Row stores must load entire pages containing all 60 attributes to inspect any 3 fields.',
+        },
+        {
+          label: 'C',
+          text: 'Row stores cannot execute GROUP BY queries in SQL.',
+          explanation: 'Row stores support GROUP BY, though full-table scans read far more bytes.',
+        },
+        {
+          label: 'D',
+          text: 'Columnar engines keep B-tree pointers on every single cell.',
+          explanation: 'Columnar engines rely on contiguous vectors and zone maps rather than per-cell B-tree pointers.',
+        },
+      ],
+    },
+    {
+      id: 'q2-oltp-single-row-update',
+      prompt: 'Why is a row-oriented OLTP database better suited than Parquet or a pure columnar store for updating one customer address?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'A B-tree index locates the single 8 KB heap page containing all attributes of that customer row for fast atomic modification.',
+          explanation: 'Columnar files scatter one row across dozens of separate column blocks and often require rewriting immutable row groups.',
+        },
+        {
+          label: 'B',
+          text: 'Row stores forbid primary keys so updates require no validation.',
+          explanation: 'OLTP databases enforce primary and foreign keys actively on every write.',
+        },
+        {
+          label: 'C',
+          text: 'Columnar stores cannot store string addresses.',
+          explanation: 'Columnar formats compress strings efficiently, especially with dictionary encoding.',
+        },
+        {
+          label: 'D',
+          text: 'Row stores always hold the entire database inside CPU L1 cache.',
+          explanation: 'OLTP engines rely on shared buffer pools in RAM backed by disk pages.',
+        },
+      ],
+    },
+    {
+      id: 'q3-buffer-pool-eviction',
+      prompt: 'What operational failure happens first when an analyst runs heavy SELECT * full-table scans on a production OLTP primary?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'PostgreSQL automatically converts heap tables into Parquet files.',
+          explanation: 'PostgreSQL never converts storage formats automatically during a query.',
+        },
+        {
+          label: 'B',
+          text: 'Foreign keys silently drop from child tables.',
+          explanation: 'Schema constraints remain intact under read pressure.',
+        },
+        {
+          label: 'C',
+          text: 'Sequential scan pages flood the shared buffer pool, evicting hot transactional indexes and slowing live writes.',
+          explanation: 'Although PostgreSQL uses ring buffers for large sequential scans, heavy analytical queries still thrash disk I/O and CPU.',
+        },
+        {
+          label: 'D',
+          text: 'Primary key auto-increments reset to 1.',
+          explanation: 'Sequence generators are unaffected by concurrent SELECT queries.',
+        },
+      ],
+    },
+    {
+      id: 'q4-single-row-olap-inserts',
+      prompt: 'What goes wrong if an ingestion script sends 10,000 individual single-row INSERT statements directly into a columnar warehouse?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'SQL refuses INSERT statements without a JOIN clause.',
+          explanation: 'Single-row INSERT syntax is valid SQL, just poorly matched to columnar storage.',
+        },
+        {
+          label: 'B',
+          text: 'The warehouse converts columns back into 3NF automatically.',
+          explanation: 'Warehouses preserve the declared table schema.',
+        },
+        {
+          label: 'C',
+          text: 'Dictionary encoding deletes duplicate strings.',
+          explanation: 'Dictionary encoding preserves exact distinct values without deleting rows.',
+        },
+        {
+          label: 'D',
+          text: 'Tiny micro-partitions or column files proliferate, causing metadata overhead and ruining compression ratios.',
+          explanation: 'Batching writes or streaming into staged micro-batches lets columnar engines build large, well-compressed blocks.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (columnar projection skips unused columns), 2-A (row stores update one 8 KB page atomically), 3-C (heavy scans evict
+    hot OLTP buffers and saturate I/O), 4-D (single-row inserts fragment columnar blocks and hurt compression).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'CMU 15-445: Database Systems Storage Models (Row vs. Columnar)',
+      url: 'https://15445.courses.cs.cmu.edu/',
+      note: 'University lecture notes comparing N-ary Storage Model (NSM) against Decomposition Storage Model (DSM).',
+    },
+    {
+      title: 'DuckDB Documentation: Why DuckDB (Columnar Vectorized Execution)',
+      url: 'https://duckdb.org/docs/stable/why_duckdb.html',
+      note: 'Explains vectorized columnar execution and why analytical OLAP scans differ from row-by-row OLTP engines.',
+    },
+    {
+      title: 'DataTalksClub/data-engineering-zoomcamp',
+      url: 'https://github.com/DataTalksClub/data-engineering-zoomcamp',
+      note: 'Open-source curriculum contrasting Postgres OLTP ingestion with analytical warehouse storage.',
+    },
+  ]}
+/>

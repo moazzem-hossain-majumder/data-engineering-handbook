@@ -1,0 +1,105 @@
+---
+id: sql-94-wikimedia-medallion-gold-rank-rollups
+title: Medallion Silver Filter and Gold Top-10 Ranking
+type: sql
+difficulty: intermediate
+module: warehouses-and-lakehouses
+tags:
+  - medallion
+  - window-functions
+  - wikimedia
+datasets:
+  - wikimedia_pageviews
+prompt: "Build a two-stage Medallion pipeline over wikimedia_pageviews: in Silver, exclude utility and namespace pages where page_title IN ('Main_Page', '-') or page_title LIKE 'Special:%' or page_title LIKE 'File:%' or page_title LIKE 'Wikipedia:%' or page_title LIKE 'Portal:%'. In Gold, rank remaining articles within each project by views DESC, page_title ASC using ROW_NUMBER() and keep the top 10 per project. Return project, page_rank, page_title, and views, ordered by project ASC, page_rank ASC."
+starterCode: |
+  WITH silver_pages AS (
+    SELECT project, page_title, views
+    FROM wikimedia_pageviews
+    WHERE page_title NOT IN ('Main_Page', '-')
+    -- Exclude Special:%, File:%, Wikipedia:%, and Portal:% prefixes
+  )
+  SELECT
+    project,
+    page_title,
+    views
+  FROM silver_pages
+  -- Add ROW_NUMBER() OVER (PARTITION BY project ORDER BY views DESC, page_title ASC) AS page_rank and keep top 10
+  ;
+hints:
+  - "Filter NOT LIKE 'Special:%' AND page_title NOT LIKE 'File:%' AND page_title NOT LIKE 'Wikipedia:%' AND page_title NOT LIKE 'Portal:%' in silver_pages."
+  - 'Compute ROW_NUMBER() OVER (PARTITION BY project ORDER BY views DESC, page_title ASC) AS page_rank in a Gold CTE (or QUALIFY).'
+  - 'Filter page_rank <= 10 and order by project ASC, page_rank ASC.'
+expectedQuery: |
+  WITH silver_pages AS (
+    SELECT
+      project,
+      page_title,
+      views
+    FROM wikimedia_pageviews
+    WHERE page_title NOT IN ('Main_Page', '-')
+      AND page_title NOT LIKE 'Special:%'
+      AND page_title NOT LIKE 'File:%'
+      AND page_title NOT LIKE 'Wikipedia:%'
+      AND page_title NOT LIKE 'Portal:%'
+  ),
+  gold_ranked AS (
+    SELECT
+      project,
+      ROW_NUMBER() OVER (
+        PARTITION BY project
+        ORDER BY views DESC, page_title ASC
+      ) AS page_rank,
+      page_title,
+      views
+    FROM silver_pages
+  )
+  SELECT
+    project,
+    page_rank,
+    page_title,
+    views
+  FROM gold_ranked
+  WHERE page_rank <= 10
+  ORDER BY project ASC, page_rank ASC;
+orderByMatters: true
+solution: |
+  WITH silver_pages AS (
+    SELECT
+      project,
+      page_title,
+      views
+    FROM wikimedia_pageviews
+    WHERE page_title NOT IN ('Main_Page', '-')
+      AND page_title NOT LIKE 'Special:%'
+      AND page_title NOT LIKE 'File:%'
+      AND page_title NOT LIKE 'Wikipedia:%'
+      AND page_title NOT LIKE 'Portal:%'
+  ),
+  gold_ranked AS (
+    SELECT
+      project,
+      ROW_NUMBER() OVER (
+        PARTITION BY project
+        ORDER BY views DESC, page_title ASC
+      ) AS page_rank,
+      page_title,
+      views
+    FROM silver_pages
+  )
+  SELECT
+    project,
+    page_rank,
+    page_title,
+    views
+  FROM gold_ranked
+  WHERE page_rank <= 10
+  ORDER BY project ASC, page_rank ASC;
+explanation: Separating Silver namespace filtering from Gold top-N window ranking keeps business exclusion rules reusable across every downstream Gold leaderboard.
+---
+
+Medallion pipelines isolate domain-specific cleanup in Silver so Gold leaderboards consume clean, content-only entities.
+
+1. **Silver CTE**: Exclude `page_title IN ('Main_Page', '-')` as well as `Special:%`, `File:%`, `Wikipedia:%`, and `Portal:%`.
+2. **Gold Ranking**: Assign `page_rank = ROW_NUMBER() OVER (PARTITION BY project ORDER BY views DESC, page_title ASC)` and keep `page_rank <= 10`.
+
+Return `project`, `page_rank`, `page_title`, and `views`, ordered by `project ASC, page_rank ASC`.

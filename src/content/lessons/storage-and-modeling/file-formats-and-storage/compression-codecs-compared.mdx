@@ -1,0 +1,278 @@
+---
+title: Compression Codecs Compared
+description: Trade off compression ratio, CPU decompression throughput, and file splittability across Snappy, LZ4, Zstandard (Zstd), and Gzip in data pipelines.
+track: storage-and-modeling
+module: file-formats-and-storage
+moduleNumber: 6
+order: 4
+difficulty: intermediate
+estimatedMinutes: 15
+prerequisites:
+  - parquet-and-orc-columnar-internals
+tags:
+  - compression
+  - zstd
+  - snappy
+  - lz4
+  - gzip
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+An ingestion job uploads 40 GB of `.csv.gz` logs as a single Gzipped object to save S3 costs. Next morning, a 32-core Spark cluster opens that file, assigns 31 executors to sit completely idle, and crawls through all 40 GB on a single CPU thread because `.gz` streams are **unsplittable**. Meanwhile, switching blindly between Snappy and Zstandard across Parquet tables can swing storage bills and read throughput by 30% to 50%. Choosing the right codec balances disk/network bytes against CPU decode speed and parallel splittability.
+
+## Core idea
+
+Compression in data pipelines happens at two very different layers:
+
+1. **Whole-file compression (`file.csv.gz`, `file.json.zst`):** wraps an entire text stream in one continuous compressed stream. Standard **Gzip** (`DEFLATE`) offers zero random-access frame boundaries, so a single `.csv.gz` file cannot be split across parallel Spark or DuckDB workers. By contrast, **Bzip2** (slow CPU) or container formats that compress independent blocks/row-groups (Avro blocks, Parquet data pages) remain fully **splittable**.
+2. **Page-level / block-level compression inside Parquet and ORC:** compresses each ~1 MB data page independently _after_ columnar dictionary and RLE encoding have already eliminated huge redundancy. Because every row group and page carries independent byte offsets in the footer, **even Parquet files compressed with Gzip remain splittable across row groups!**
+
+Compare the four workhorse codecs used across modern data stacks:
+
+| Codec                | Compression Ratio  | Decompression Speed        | Typical Role                                             |
+| :------------------- | :----------------- | :------------------------- | :------------------------------------------------------- |
+| **LZ4**              | Low-Moderate       | Ultra-fast (GB/s/core)     | Hot shuffle buffers, ephemeral caches, low-CPU streaming |
+| **Snappy**           | Moderate           | Very fast                  | Legacy Spark/Parquet default; fast decode, larger files  |
+| **Zstd (Zstandard)** | High (levels 1-22) | Near-Snappy speed          | Modern lakehouse default (DuckDB, Iceberg, Delta Lake)   |
+| **Gzip**             | High on text       | Slow (3x-5x slower decode) | Cold archive text dumps or legacy HTTP API exports       |
+
+```mermaid
+flowchart LR
+  Raw["Column Page (1 MB Dictionary + RLE)"] -->|"Low CPU / Hot Shuffle"| LZ4["LZ4 / Snappy (Larger file, fast decode)"]
+  Raw -->|"Balanced Modern Default"| Zstd["Zstd Level 3 (Small file + fast decode)"]
+  Raw -->|"Legacy Cold Text Archive"| Gzip["Gzip (Smallest text, slow CPU)"]
+```
+
+Notice the golden rule for cloud object storage: **CPU decompression with Zstd level 3 is usually cheaper and faster overall than waiting on extra S3 network I/O from uncompressed or Snappy pages.** However, avoid pushing Zstd levels above 9 for frequent write jobs: compression CPU spikes exponentially at levels 15 to 22 for minimal extra byte savings.
+
+## Worked example
+
+First, benchmark all five Parquet compression options (`NONE`, `SNAPPY`, `LZ4`, `GZIP`, `ZSTD`) directly on the 25,000 rows in `public/data/wikimedia_pageviews.parquet` inside a temporary directory:
+
+```python
+import os
+import tempfile
+import pyarrow.parquet as pq
+
+data_dir = os.environ.get("DATA_DIR", "public/data")
+table = pq.read_table(os.path.join(data_dir, "wikimedia_pageviews.parquet"))
+
+with tempfile.TemporaryDirectory() as tmp:
+    sizes = {}
+    for codec in ["NONE", "SNAPPY", "LZ4", "GZIP", "ZSTD"]:
+        out_path = os.path.join(tmp, f"wm_{codec}.parquet")
+        pq.write_table(table, out_path, compression=codec)
+        sizes[codec] = os.path.getsize(out_path)
+
+    base = sizes["NONE"]
+    for codec, sz in sizes.items():
+        print(f"{codec:6s} | bytes={sz:7d} | ratio={base / sz:.2f}x")
+```
+
+Running against `public/data/wikimedia_pageviews.parquet` produces exact file byte counts and compression ratios:
+
+```text
+NONE   | bytes= 441572 | ratio=1.00x
+SNAPPY | bytes= 337449 | ratio=1.31x
+LZ4    | bytes= 355806 | ratio=1.24x
+GZIP   | bytes= 234133 | ratio=1.89x
+ZSTD   | bytes= 257721 | ratio=1.71x
+```
+
+Look closely at `NONE` (`441,572` bytes) vs `SNAPPY` (`337,449` bytes) vs `ZSTD` (`257,721` bytes): Zstd saves **23.6% more storage and network bandwidth than Snappy** (`79.7 KB` saved per 25k rows) while decoding far faster than Gzip (`234,133` bytes). Notice too that `NONE` is already small only because `wikimedia_pageviews.parquet` benefits from Parquet dictionary and RLE encoding first; uncompressed CSV/NDJSON of the same rows would be megabytes larger.
+
+Second, remember that compression wins depend heavily on payload entropy. In `retail_tracks`, pre-compressed audio and video files behave totally differently from tabular metadata:
+
+```sql
+SELECT
+  media_type,
+  COUNT(*) AS tracks,
+  ROUND(SUM(bytes) / 1048576.0, 1) AS total_mib,
+  ROUND(AVG(bytes) / 1048576.0, 2) AS avg_mib
+FROM retail_tracks
+GROUP BY media_type
+ORDER BY total_mib DESC;
+```
+
+DuckDB prints the exact payload distribution across media formats:
+
+```text
+media_type                  | tracks | total_mib | avg_mib
+----------------------------+--------+-----------+--------
+Protected MPEG-4 video file |    214 |   85817.0 |  401.01
+MPEG audio file             |   3034 |   24971.7 |    8.23
+Protected AAC audio file    |    237 |    1054.1 |    4.45
+Purchased AAC audio file    |      7 |      58.5 |    8.35
+AAC audio file              |     11 |      47.0 |    4.27
+```
+
+Already-compressed media (`MPEG-4`, `AAC`, `MP3`) or encrypted binary blobs resist Zstd/Gzip compression (`~1.01x`), whereas structured metadata (`track_name`, `genre_name`, `page_title`) compresses cleanly (`1.7x` to `8x`).
+
+## Common mistakes
+
+- **Landing giant single `.csv.gz` or `.json.gz` files into a data lake:** Symptom: a 32-node Spark or Trino cluster spends 45 minutes scanning a single 25 GB `.csv.gz` on 1 single executor core because Gzip streams cannot split mid-file. Fix: chunk raw exports into multiple 256 MB files (`part-000.ndjson.gz` .. `part-099.ndjson.gz`) or convert directly to Zstd Parquet.
+- **Compressing high-throughput Kafka or Parquet streams with Zstd level 19+:** Symptom: write-stage CPU saturates at 100% and ingestion latency spikes 10x while saving only 2% extra disk space over level 3. Fix: keep Zstd at default level `3` (or `1` for ultra-low-latency streaming).
+- **Double-compressing already-compressed media or encrypted blobs:** Symptom: burning CPU trying to `gzip` JPEG images, MP4 videos, or Parquet files (`events.parquet.gz`) achieves zero space savings while breaking direct footer seeks in Parquet! Fix: never wrap `.parquet` files inside an outer `.gz` archive; let Parquet compress column pages internally.
+- **Evaluating codec choice solely on write size without measuring read CPU:** Symptom: switching a CPU-bound dashboard workload from Snappy to high-level Gzip halves storage costs yet doubles query latency and compute-cluster billing. Fix: benchmark end-to-end query cost (storage + compute seconds) with Zstd vs Snappy.
+
+## Practice
+
+Benchmark compression codecs directly in Python, audit media payload sizes, and inspect Parquet metadata:
+
+- <a href={withBase('/problems/py-30-compression-codec-benchmark/')}>Benchmark Parquet Compression Codecs Across Real Data</a>: compare byte ratios and read latencies across `NONE`, `SNAPPY`, `LZ4`,
+  `GZIP`, and `ZSTD`.
+- <a href={withBase('/problems/sql-72-retail-track-byte-footprint-by-media/')}>Analyze Retail Track Byte Footprint by Media Format</a>: compute total and average payload megabytes across
+  `retail_tracks`.
+- <a href={withBase('/problems/py-29-parquet-row-group-inspector/')}>Inspect Parquet Row Groups and Column Metadata</a>: verify page-level codec tags inside existing Parquet files.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="fmt-compression-codecs"
+  questions={[
+    {
+      id: 'q1-gzip-splittability',
+      prompt: 'Why does a single 30 GB orders.csv.gz file block parallel distributed scanning across 16 Spark executors?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Spark cannot read CSV headers.',
+          explanation: 'Spark reads CSV headers cleanly when files are splittable or sharded.',
+        },
+        {
+          label: 'B',
+          text: 'Standard Gzip streams lack independent seek boundaries, forcing one single worker to decompress sequentially from byte 0.',
+          explanation: 'Split large raw exports into multiple sharded parts or store them as page-compressed Parquet.',
+        },
+        {
+          label: 'C',
+          text: 'Gzip removes all commas from CSV rows.',
+          explanation: 'Gzip is completely lossless.',
+        },
+        {
+          label: 'D',
+          text: 'S3 blocks parallel GETs on .gz keys.',
+          explanation: "The bottleneck is Gzip's sequential decompression stream, not S3 GET limits.",
+        },
+      ],
+    },
+    {
+      id: 'q2-zstd-vs-snappy',
+      prompt: 'Why have modern analytical engines (DuckDB, Iceberg, Delta Lake) shifted default Parquet compression from Snappy to Zstd?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Snappy requires a paid commercial license.',
+          explanation: 'Snappy is open-source BSD-licensed.',
+        },
+        {
+          label: 'B',
+          text: 'Snappy cannot compress string columns.',
+          explanation: 'Snappy handles strings, just at lower compression ratios.',
+        },
+        {
+          label: 'C',
+          text: 'Zstd achieves near-Gzip compression ratios (often 25-35% smaller than Snappy) while maintaining fast decompression speeds close to Snappy.',
+          explanation: 'Smaller files save both cloud object storage and S3 network transfer time during scans.',
+        },
+        {
+          label: 'D',
+          text: 'Zstd skips reading the Parquet footer.',
+          explanation: 'Parquet files still rely on the footer regardless of page codec.',
+        },
+      ],
+    },
+    {
+      id: 'q3-double-compression-trap',
+      prompt: 'What goes wrong if an archival script runs gzip events.parquet to produce events.parquet.gz?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'It wastes CPU recompressing already-compressed bytes and destroys Parquet footer seeking and column pruning.',
+          explanation: 'Query engines can no longer issue byte-range seeks to the footer or projected column chunks.',
+        },
+        {
+          label: 'B',
+          text: 'It shrinks the Parquet file another 10x automatically.',
+          explanation: 'Already-compressed pages have high entropy and scarcely shrink further.',
+        },
+        {
+          label: 'C',
+          text: 'It converts Parquet into ORC.',
+          explanation: 'Outer Gzip simply wraps raw bytes in an opaque stream.',
+        },
+        {
+          label: 'D',
+          text: 'It repairs corrupted row groups.',
+          explanation: 'Gzip only compresses bytes; it cannot repair invalid data.',
+        },
+      ],
+    },
+    {
+      id: 'q4-zstd-level-tuning',
+      prompt: 'Why should pipeline writers normally configure Zstd at level 1-3 rather than level 22?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Level 22 produces lossy approximations of floating-point numbers.',
+          explanation: 'Zstd is lossless at every compression level.',
+        },
+        {
+          label: 'B',
+          text: 'Parquet readers reject Zstd levels above 5.',
+          explanation: 'Decompressors read any Zstd level transparently; the bottleneck is write CPU.',
+        },
+        {
+          label: 'C',
+          text: 'Level 22 disables column pruning.',
+          explanation: 'Compression level has no effect on footer column offsets.',
+        },
+        {
+          label: 'D',
+          text: 'Extreme levels burn orders of magnitude more write CPU and memory for minimal extra byte savings.',
+          explanation: 'Level 3 hits the sweet spot between fast ingestion and strong compression.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (single .gz files are unsplittable), 2-C (Zstd pairs Gzip-like ratios with fast decode), 3-A (wrapping .parquet in
+    .gz breaks footer byte-range seeks), 4-D (level 22 burns massive write CPU for tiny gains).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'facebook/zstd (Zstandard Compression Benchmarks and Docs)',
+      url: 'https://github.com/facebook/zstd',
+      note: 'Reference repository detailing Zstd level tradeoffs, decompression throughput, and framing format.',
+    },
+    {
+      title: 'Apache Arrow PyArrow Parquet Compression Documentation',
+      url: 'https://arrow.apache.org/docs/python/parquet.html',
+      note: 'Documents configuring Snappy, Zstd, Gzip, LZ4, and compression_level per column in PyArrow.',
+    },
+    {
+      title: 'DataTalksClub/data-engineering-zoomcamp',
+      url: 'https://github.com/DataTalksClub/data-engineering-zoomcamp',
+      note: 'Practical data lake modules covering Parquet conversion and storage optimization.',
+    },
+  ]}
+/>

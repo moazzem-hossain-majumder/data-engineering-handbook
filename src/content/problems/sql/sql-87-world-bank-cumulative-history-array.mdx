@@ -1,0 +1,96 @@
+---
+id: sql-87-world-bank-cumulative-history-array
+title: Cumulative History String Compaction per Country
+type: sql
+difficulty: advanced
+module: data-modeling
+tags:
+  - cumulative-table
+  - string-agg
+  - world-bank
+datasets:
+  - world_bank_indicators
+prompt: "Compact multi-year internet penetration rows in world_bank_indicators for region = 'South Asia' down to one cumulative summary row per country. Return country_code, country_name, reported_years (COUNT(internet_users_pct)), earliest_internet_pct (ROUND(ARG_MIN(internet_users_pct, year) FILTER (WHERE internet_users_pct IS NOT NULL), 2)), latest_internet_pct (ROUND(ARG_MAX(internet_users_pct, year) FILTER (WHERE internet_users_pct IS NOT NULL), 2)), net_gain_pp (ROUND(latest_internet_pct - earliest_internet_pct, 2)), and internet_history (STRING_AGG(CAST(year AS VARCHAR) || ':' || CAST(ROUND(internet_users_pct, 1) AS VARCHAR), ' | ' ORDER BY year ASC) FILTER (WHERE internet_users_pct IS NOT NULL)), ordered by country_code ASC."
+starterCode: |
+  SELECT
+    country_code,
+    country_name,
+    COUNT(internet_users_pct) AS reported_years
+  FROM world_bank_indicators
+  WHERE region = 'South Asia'
+  -- Add earliest_internet_pct, latest_internet_pct, net_gain_pp, and STRING_AGG internet_history
+  GROUP BY country_code, country_name
+  ORDER BY country_code ASC;
+hints:
+  - 'Use ARG_MIN(internet_users_pct, year) FILTER (WHERE internet_users_pct IS NOT NULL) and ARG_MAX(...) for earliest and latest non-null rates.'
+  - "Format each non-null year inside STRING_AGG as CAST(year AS VARCHAR) || ':' || CAST(ROUND(internet_users_pct, 1) AS VARCHAR) with ' | ' separator and ORDER BY year ASC."
+  - 'Wrap the aggregate query in a CTE if you want to reference earliest_internet_pct and latest_internet_pct cleanly to compute net_gain_pp.'
+expectedQuery: |
+  WITH summary AS (
+    SELECT
+      country_code,
+      country_name,
+      COUNT(internet_users_pct) AS reported_years,
+      ROUND(ARG_MIN(internet_users_pct, year) FILTER (WHERE internet_users_pct IS NOT NULL), 2) AS earliest_internet_pct,
+      ROUND(ARG_MAX(internet_users_pct, year) FILTER (WHERE internet_users_pct IS NOT NULL), 2) AS latest_internet_pct,
+      STRING_AGG(
+        CAST(year AS VARCHAR) || ':' || CAST(ROUND(internet_users_pct, 1) AS VARCHAR),
+        ' | ' ORDER BY year ASC
+      ) FILTER (WHERE internet_users_pct IS NOT NULL) AS internet_history
+    FROM world_bank_indicators
+    WHERE region = 'South Asia'
+    GROUP BY country_code, country_name
+  )
+  SELECT
+    country_code,
+    country_name,
+    reported_years,
+    earliest_internet_pct,
+    latest_internet_pct,
+    ROUND(latest_internet_pct - earliest_internet_pct, 2) AS net_gain_pp,
+    internet_history
+  FROM summary
+  ORDER BY country_code ASC;
+orderByMatters: true
+solution: |
+  WITH summary AS (
+    SELECT
+      country_code,
+      country_name,
+      COUNT(internet_users_pct) AS reported_years,
+      ROUND(ARG_MIN(internet_users_pct, year) FILTER (WHERE internet_users_pct IS NOT NULL), 2) AS earliest_internet_pct,
+      ROUND(ARG_MAX(internet_users_pct, year) FILTER (WHERE internet_users_pct IS NOT NULL), 2) AS latest_internet_pct,
+      STRING_AGG(
+        CAST(year AS VARCHAR) || ':' || CAST(ROUND(internet_users_pct, 1) AS VARCHAR),
+        ' | ' ORDER BY year ASC
+      ) FILTER (WHERE internet_users_pct IS NOT NULL) AS internet_history
+    FROM world_bank_indicators
+    WHERE region = 'South Asia'
+    GROUP BY country_code, country_name
+  )
+  SELECT
+    country_code,
+    country_name,
+    reported_years,
+    earliest_internet_pct,
+    latest_internet_pct,
+    ROUND(latest_internet_pct - earliest_internet_pct, 2) AS net_gain_pp,
+    internet_history
+  FROM summary
+  ORDER BY country_code ASC;
+explanation: Cumulative history tables fold multi-year longitudinal facts into one entity row containing ordered historical timelines and scalar summary metrics, enabling single-lookup growth queries without multi-year self-joins.
+---
+
+Cumulative table design compacts a multi-year time series into one row per entity holding both latest summary metrics and an ordered chronological history.
+
+For `region = 'South Asia'` in `world_bank_indicators`, aggregate per `(country_code, country_name)` to return:
+
+- `country_code`
+- `country_name`
+- `reported_years`: `COUNT(internet_users_pct)`
+- `earliest_internet_pct`: `ROUND(ARG_MIN(internet_users_pct, year) FILTER (WHERE internet_users_pct IS NOT NULL), 2)`
+- `latest_internet_pct`: `ROUND(ARG_MAX(internet_users_pct, year) FILTER (WHERE internet_users_pct IS NOT NULL), 2)`
+- `net_gain_pp`: `ROUND(latest_internet_pct - earliest_internet_pct, 2)`
+- `internet_history`: `STRING_AGG(CAST(year AS VARCHAR) || ':' || CAST(ROUND(internet_users_pct, 1) AS VARCHAR), ' | ' ORDER BY year ASC) FILTER (WHERE internet_users_pct IS NOT NULL)`
+
+Order by `country_code ASC`.

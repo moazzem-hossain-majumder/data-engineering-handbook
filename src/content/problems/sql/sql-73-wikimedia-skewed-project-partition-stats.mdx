@@ -1,0 +1,70 @@
+---
+id: sql-73-wikimedia-skewed-project-partition-stats
+title: Skewed Project Partition Distribution Audit
+type: sql
+difficulty: intermediate
+module: file-formats-and-storage
+tags:
+  - partitioning
+  - data-skew
+  - quantiles
+  - wikimedia
+datasets:
+  - wikimedia_pageviews
+prompt: 'Audit partition skew across project values (en vs en.m) in wikimedia_pageviews. Return project, row_count, row_share_pct (ROUND(100.0 * COUNT(*) / SUM(COUNT(*)) OVER (), 2)), total_views, views_share_pct (ROUND(100.0 * SUM(views) / SUM(SUM(views)) OVER (), 2)), p50_views (ROUND(PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY views), 2)), p95_views (ROUND(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY views), 2)), and max_views, ordered by row_count DESC, project ASC.'
+starterCode: |
+  SELECT
+    project,
+    COUNT(*) AS row_count,
+    SUM(views) AS total_views
+  FROM wikimedia_pageviews
+  -- Add window-over-aggregate share percentages plus p50_views, p95_views, and max_views
+  GROUP BY project;
+hints:
+  - 'Use SUM(COUNT(*)) OVER () as the denominator for row_share_pct and SUM(SUM(views)) OVER () for views_share_pct.'
+  - 'Compute p50_views and p95_views with PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY views) and PERCENTILE_CONT(0.95) ...'
+  - 'Order by row_count DESC, project ASC.'
+expectedQuery: |
+  SELECT
+    project,
+    COUNT(*) AS row_count,
+    ROUND(100.0 * COUNT(*) / SUM(COUNT(*)) OVER (), 2) AS row_share_pct,
+    SUM(views) AS total_views,
+    ROUND(100.0 * SUM(views) / SUM(SUM(views)) OVER (), 2) AS views_share_pct,
+    ROUND(PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY views), 2) AS p50_views,
+    ROUND(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY views), 2) AS p95_views,
+    MAX(views) AS max_views
+  FROM wikimedia_pageviews
+  GROUP BY project
+  ORDER BY row_count DESC, project ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    project,
+    COUNT(*) AS row_count,
+    ROUND(100.0 * COUNT(*) / SUM(COUNT(*)) OVER (), 2) AS row_share_pct,
+    SUM(views) AS total_views,
+    ROUND(100.0 * SUM(views) / SUM(SUM(views)) OVER (), 2) AS views_share_pct,
+    ROUND(PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY views), 2) AS p50_views,
+    ROUND(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY views), 2) AS p95_views,
+    MAX(views) AS max_views
+  FROM wikimedia_pageviews
+  GROUP BY project
+  ORDER BY row_count DESC, project ASC;
+explanation: Partitioning purely on a skewed key like project creates unbalanced Parquet files where en.m holds more than 71% of rows while long-tail traffic spikes push max_views orders of magnitude past p95.
+---
+
+Before choosing a Hive-style partition column, inspect both row-count skew and value skew across candidate keys. In `wikimedia_pageviews`, mobile traffic (`en.m`) dominates row volume while a few pages dominate total views.
+
+Aggregate `wikimedia_pageviews` by `project` and return:
+
+- `project`
+- `row_count`
+- `row_share_pct`: `ROUND(100.0 * COUNT(*) / SUM(COUNT(*)) OVER (), 2)`
+- `total_views`
+- `views_share_pct`: `ROUND(100.0 * SUM(views) / SUM(SUM(views)) OVER (), 2)`
+- `p50_views`: `ROUND(PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY views), 2)`
+- `p95_views`: `ROUND(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY views), 2)`
+- `max_views`: `MAX(views)`
+
+Order by `row_count DESC, project ASC`.

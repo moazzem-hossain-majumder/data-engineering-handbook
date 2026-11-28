@@ -1,0 +1,92 @@
+---
+id: mod-18-snowflake-clustering-micro-partitions
+title: Snowflake Micro-Partition Clustering Keys for Taxi Telemetry
+type: modeling
+difficulty: advanced
+module: warehouses-and-lakehouses
+tags:
+  - snowflake
+  - clustering-keys
+  - micro-partitions
+  - pruning
+datasets:
+  - nyc_yellow_taxi
+  - nyc_taxi_zones
+prompt: 'Design an optimal Snowflake clustering key order (CLUSTER BY (CAST(pickup_at AS DATE), pu_location_id)) for multi-billion-row nyc_yellow_taxi telemetry and explain the cardinality versus micro-partition pruning tradeoffs.'
+starterCode: |
+  CREATE TABLE analytics.fact_taxi_trips (
+    ...
+  )
+  CLUSTER BY ( ... );
+
+  -- 1. Explain why raw pickup_at TIMESTAMP must be truncated to DATE:
+  -- 2. Explain why DATE precedes pu_location_id (and not vice versa):
+  -- 3. Diagnostic command & query-writing rules for micro-partition pruning:
+hints:
+  - 'Raw TIMESTAMP pickup_at has ~86,400 distinct seconds per day; clustering on raw timestamps leaves too many distinct key values for Automatic Clustering to group tightly.'
+  - 'Put the lower-cardinality range filter key CAST(pickup_at AS DATE) (~365 values/year) first, followed by pu_location_id (~265 NYC TLC zones) so each day-zone slice occupies contiguous 16 MB micro-partitions.'
+  - 'Verify overlap depth with SYSTEM$CLUSTERING_INFORMATION and avoid wrapping pickup_at in non-monotonic expressions at query time so min/max micro-partition metadata prunes files cleanly.'
+solution: |
+  CREATE TABLE analytics.fact_taxi_trips (
+    trip_sk NUMBER(38, 0) AUTOINCREMENT,
+    vendor_id INTEGER NOT NULL,
+    pickup_at TIMESTAMP_NTZ NOT NULL,
+    dropoff_at TIMESTAMP_NTZ NOT NULL,
+    passenger_count INTEGER,
+    trip_distance FLOAT NOT NULL,
+    ratecode_id INTEGER,
+    pu_location_id INTEGER NOT NULL,
+    do_location_id INTEGER NOT NULL,
+    payment_type INTEGER NOT NULL,
+    fare_amount NUMBER(10, 2) NOT NULL,
+    tip_amount NUMBER(10, 2) NOT NULL,
+    tolls_amount NUMBER(10, 2) NOT NULL,
+    total_amount NUMBER(10, 2) NOT NULL
+  )
+  CLUSTER BY (CAST(pickup_at AS DATE), pu_location_id);
+
+  -- Diagnostic Check (target: low average_overlaps and average_depth near 1-3):
+  SELECT SYSTEM$CLUSTERING_INFORMATION(
+    'analytics.fact_taxi_trips',
+    '(CAST(pickup_at AS DATE), pu_location_id)'
+  );
+
+  -- Optimal Pruning Query Pattern:
+  SELECT
+    z.borough,
+    z.zone,
+    COUNT(*) AS trip_count,
+    ROUND(SUM(t.total_amount), 2) AS total_revenue
+  FROM analytics.fact_taxi_trips t
+  JOIN analytics.dim_taxi_zones z
+    ON t.pu_location_id = z.location_id
+  WHERE t.pickup_at >= TIMESTAMP_NTZ '2024-01-15 00:00:00'
+    AND t.pickup_at <  TIMESTAMP_NTZ '2024-01-16 00:00:00'
+    AND t.pu_location_id IN (132, 138, 161) -- JFK, LaGuardia, Midtown Center
+  GROUP BY z.borough, z.zone;
+
+  -- Key Ordering & Cardinality Tradeoff Notes:
+  -- 1. Truncating pickup_at -> DATE:
+  --    Raw pickup_at has second/millisecond granularity (~86,400+ values/day).
+  --    Truncating to DATE lowers cardinality to ~365/year, allowing millions of rows per day
+  --    to pack cleanly into sequential 16 MB micro-partitions without thrashing Automatic Clustering credits.
+  -- 2. Why DATE precedes pu_location_id:
+  --    Nearly all analytics queries filter by recent date ranges first, then slice by pickup zone/borough.
+  --    With ~265 zones inside each day, Snowflake prunes 99%+ of historical dates immediately,
+  --    then prunes within the target day down to only the micro-partitions holding zones 132, 138, 161.
+  --    Reversing the order (pu_location_id, DATE) scatters each day across 265 zone ranges,
+  --    hurting date-only fleet queries when individual zones span many micro-partitions.
+  -- 3. Ingestion Alignment Note:
+  --    If upstream files arrive sorted by pickup_at, micro-partitions already have tight date ranges;
+  --    adding CLUSTER BY primarily fixes late-arriving vendor files and co-locates pu_location_id within days.
+rubric:
+  - 'Specifies CLUSTER BY (CAST(pickup_at AS DATE), pu_location_id) with DATE truncated from raw TIMESTAMP.'
+  - 'Explains why raw timestamp cardinality (~86,400 values/day) causes excessive re-clustering cost and poor second-key co-location.'
+  - 'Justifies leading with DATE before pu_location_id based on query selectivity and ~265 TLC zone cardinality.'
+  - 'References SYSTEM$CLUSTERING_INFORMATION overlap depth monitoring and sargable WHERE predicates preserving micro-partition pruning.'
+explanation: 'Micro-partitioned warehouses like Snowflake organize data into immutable ~16 MB compressed micro-partitions tracking min/max column metadata. Choosing a low-to-medium cardinality leading expression like CAST(pickup_at AS DATE) followed by pu_location_id maximizes pruning efficiency across date-range and borough/zone queries while keeping Automatic Clustering background re-sort credits controlled.'
+---
+
+At 5 billion rows of `nyc_yellow_taxi` telemetry enriched with `nyc_taxi_zones`, dashboards slicing recent days and specific pickup zones (`pu_location_id`) are scanning thousands of 16 MB micro-partitions per query.
+
+Design the Snowflake table DDL and `CLUSTER BY` key order, explain why `pickup_at` must be truncated before clustering, and justify why `CAST(pickup_at AS DATE)` precedes `pu_location_id`.

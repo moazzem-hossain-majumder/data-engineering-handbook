@@ -1,0 +1,102 @@
+---
+id: mod-06-scd-type2-customer-tier
+title: SCD Type 2 Customer Dimension for Telco Subscriptions
+type: modeling
+difficulty: intermediate
+module: data-modeling
+tags:
+  - scd-type-2
+  - dimensions
+  - surrogate-keys
+  - history
+dataset: telco_customer_churn
+prompt: 'Design an SCD Type 2 customer dimension for telco_customer_churn tracking changes in contract_type, internet_service, and payment_method using surrogate keys, validity timestamps, is_current flags, and an attribute change hash.'
+starterCode: |
+  CREATE TABLE dim_telco_customer (
+    customer_sk BIGINT PRIMARY KEY,
+    customer_id VARCHAR NOT NULL,
+    ...
+  );
+
+  -- Incremental Type 2 merge / update-and-insert logic:
+hints:
+  - 'Separate slowly changing Type 2 attributes (contract_type, internet_service, payment_method) from Type 1 attributes or include a deterministic SHA-256 attr_hash over the tracked columns.'
+  - 'Include effective_from, effective_to (set to 9999-12-31 for active rows), and is_current BOOLEAN, enforced by a unique partial index where is_current = TRUE.'
+  - 'Show the two-step SCD2 update pattern: expire changed active rows (set effective_to = batch_ts, is_current = FALSE) and insert new current versions for changed or newly arrived customers.'
+solution: |
+  CREATE TABLE dim_telco_customer (
+    customer_sk BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    customer_id VARCHAR(32) NOT NULL,
+    gender VARCHAR(16) NOT NULL,
+    senior_citizen BOOLEAN NOT NULL,
+    partner BOOLEAN NOT NULL,
+    dependents BOOLEAN NOT NULL,
+    phone_service BOOLEAN NOT NULL,
+    paperless_billing BOOLEAN NOT NULL,
+    -- Tracked SCD Type 2 attributes:
+    contract_type VARCHAR(32) NOT NULL,
+    internet_service VARCHAR(32) NOT NULL,
+    payment_method VARCHAR(64) NOT NULL,
+    -- Change detection & Type 2 validity metadata:
+    attr_hash CHAR(64) NOT NULL,
+    effective_from TIMESTAMP NOT NULL,
+    effective_to TIMESTAMP NOT NULL DEFAULT TIMESTAMP '9999-12-31 23:59:59',
+    is_current BOOLEAN NOT NULL DEFAULT TRUE,
+    CHECK (effective_from < effective_to)
+  );
+
+  -- Enforce at most one active version per natural key:
+  CREATE UNIQUE INDEX ux_dim_telco_customer_current
+    ON dim_telco_customer (customer_id)
+    WHERE is_current = TRUE;
+
+  -- Incremental Load Pattern (batch_ts = run timestamp):
+  -- Step 1: Close out active rows whose tracked Type 2 hash changed
+  UPDATE dim_telco_customer tgt
+  SET
+    effective_to = src.batch_ts,
+    is_current = FALSE
+  FROM stg_telco_customers src
+  WHERE tgt.customer_id = src.customer_id
+    AND tgt.is_current = TRUE
+    AND tgt.attr_hash <> SHA256(
+      CONCAT_WS('|', src.contract_type, src.internet_service, src.payment_method)
+    );
+
+  -- Step 2: Insert new versions for newly created customers or changed attributes
+  INSERT INTO dim_telco_customer (
+    customer_id, gender, senior_citizen, partner, dependents,
+    phone_service, paperless_billing,
+    contract_type, internet_service, payment_method,
+    attr_hash, effective_from, effective_to, is_current
+  )
+  SELECT
+    src.customer_id, src.gender, src.senior_citizen, src.partner, src.dependents,
+    src.phone_service, src.paperless_billing,
+    src.contract_type, src.internet_service, src.payment_method,
+    SHA256(CONCAT_WS('|', src.contract_type, src.internet_service, src.payment_method)),
+    src.batch_ts,
+    TIMESTAMP '9999-12-31 23:59:59',
+    TRUE
+  FROM stg_telco_customers src
+  LEFT JOIN dim_telco_customer cur
+    ON src.customer_id = cur.customer_id
+    AND cur.is_current = TRUE
+  WHERE cur.customer_id IS NULL;
+
+  -- Point-in-time fact join:
+  -- JOIN dim_telco_customer d
+  --   ON f.customer_id = d.customer_id
+  --  AND f.billing_ts >= d.effective_from
+  --  AND f.billing_ts <  d.effective_to
+rubric:
+  - 'Assigns a surrogate key (customer_sk) separate from the natural key (customer_id) so historical versions stay distinct.'
+  - 'Computes a deterministic hash diff (attr_hash) over contract_type, internet_service, and payment_method.'
+  - 'Tracks effective_from, effective_to, and is_current with a uniqueness constraint preventing multiple active rows per customer_id.'
+  - 'Provides a valid close-and-insert (expire then append) incremental update pattern and half-open [effective_from, effective_to) join logic.'
+explanation: 'Using an attribute hash turns multi-column NULL-safe comparisons into one equality check, while half-open intervals [effective_from, effective_to) guarantee every historical billing timestamp maps deterministically to exactly one customer version without gaps or double matches.'
+---
+
+Retention teams analyzing `telco_customer_churn` need to know not only a subscriber's current plan, but what `contract_type`, `internet_service`, and `payment_method` were active during past billing cycles before churn occurred.
+
+Design an SCD Type 2 customer dimension and the incremental SQL load pattern to expire changed records and insert new versions safely.

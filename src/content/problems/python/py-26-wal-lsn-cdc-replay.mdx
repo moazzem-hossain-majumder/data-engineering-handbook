@@ -1,0 +1,117 @@
+---
+id: py-26-wal-lsn-cdc-replay
+title: Replay WAL CDC Entries Idempotently in LSN Order
+type: python
+difficulty: intermediate
+module: databases
+tags:
+  - wal
+  - cdc
+  - idempotency
+  - databases
+prompt: Implement replay_wal(entries, initial_state=None) to deduplicate and sort write-ahead log CDC entries by LSN and apply inserts, updates, and deletes idempotently.
+starterCode: |
+  def replay_wal(
+      entries: list[dict],
+      initial_state: dict[str, dict] | None = None,
+  ) -> dict[str, dict]:
+      # Validate entries, deduplicate by lsn, sort by lsn, and apply insert/update/delete ops
+      raise NotImplementedError
+hints:
+  - 'Validate that lsn is an int (not bool), pk is a non-empty str, op is in {"insert", "update", "delete"}, and after is a dict for insert/update.'
+  - 'Deduplicate entries by lsn (raising ValueError if the same lsn appears with conflicting payloads) before sorting ascending by lsn.'
+  - 'Copy initial_state rows with dict(row) so caller state is preserved, and use state.pop(pk, None) for deletes so replayed deletes stay idempotent.'
+solution: |
+  def replay_wal(
+      entries: list[dict],
+      initial_state: dict[str, dict] | None = None,
+  ) -> dict[str, dict]:
+      state: dict[str, dict] = {
+          str(pk): dict(row) for pk, row in (initial_state or {}).items()
+      }
+
+      by_lsn: dict[int, tuple[str, str, dict | None]] = {}
+      for entry in entries:
+          lsn = entry.get("lsn")
+          op = entry.get("op")
+          pk = entry.get("pk")
+          after = entry.get("after")
+
+          if isinstance(lsn, bool) or not isinstance(lsn, int):
+              raise ValueError(f"Invalid lsn: {lsn!r}")
+          if op not in {"insert", "update", "delete"}:
+              raise ValueError(f"Unsupported WAL op: {op!r}")
+          if not isinstance(pk, str) or not pk:
+              raise ValueError(f"Invalid primary key: {pk!r}")
+          if op in {"insert", "update"} and not isinstance(after, dict):
+              raise ValueError(f"WAL {op} entry at lsn={lsn} requires a dict 'after' payload")
+          if op == "delete" and after is not None and not isinstance(after, dict):
+              raise ValueError(f"Invalid 'after' payload on delete at lsn={lsn}")
+
+          normalized_after = dict(after) if isinstance(after, dict) else None
+          canonical = (op, pk, normalized_after)
+          if lsn in by_lsn and by_lsn[lsn] != canonical:
+              raise ValueError(f"Conflicting WAL entries for lsn={lsn}")
+          by_lsn[lsn] = canonical
+
+      for lsn in sorted(by_lsn):
+          op, pk, after = by_lsn[lsn]
+          if op in {"insert", "update"}:
+              assert after is not None
+              state[pk] = dict(after)
+          else:
+              state.pop(pk, None)
+
+      return state
+tests: |
+  def test_out_of_order_and_duplicate_wal_replay():
+      entries = [
+          {"lsn": 103, "op": "update", "pk": "u1", "after": {"name": "Ada", "tier": "pro"}},
+          {"lsn": 101, "op": "insert", "pk": "u1", "after": {"name": "Ada", "tier": "free"}},
+          {"lsn": 102, "op": "insert", "pk": "u2", "after": {"name": "Bob", "tier": "free"}},
+          {"lsn": 103, "op": "update", "pk": "u1", "after": {"name": "Ada", "tier": "pro"}},
+          {"lsn": 104, "op": "delete", "pk": "u2", "after": None},
+          {"lsn": 101, "op": "insert", "pk": "u1", "after": {"name": "Ada", "tier": "free"}},
+      ]
+      result = replay_wal(entries)
+      assert result == {"u1": {"name": "Ada", "tier": "pro"}}
+
+  def test_replay_over_initial_state_and_reinsert():
+      base = {"u1": {"status": "active"}, "u2": {"status": "active"}}
+      entries = [
+          {"lsn": 205, "op": "insert", "pk": "u1", "after": {"status": "restored"}},
+          {"lsn": 201, "op": "delete", "pk": "u1", "after": None},
+          {"lsn": 202, "op": "delete", "pk": "u2", "after": None},
+          {"lsn": 202, "op": "delete", "pk": "u2", "after": None},
+      ]
+      result = replay_wal(entries, initial_state=base)
+      assert result == {"u1": {"status": "restored"}}
+      assert base["u1"] == {"status": "active"}
+
+  def test_invalid_wal_entry_raises_value_error():
+      for bad in [
+          [{"lsn": 1, "op": "merge", "pk": "u1", "after": {}}],
+          [{"lsn": 1, "op": "insert", "pk": "u1", "after": None}],
+          [
+              {"lsn": 10, "op": "insert", "pk": "u1", "after": {"v": 1}},
+              {"lsn": 10, "op": "insert", "pk": "u1", "after": {"v": 2}},
+          ],
+      ]:
+          raised = False
+          try:
+              replay_wal(bad)
+          except ValueError:
+              raised = True
+          assert raised
+explanation: Sorting WAL records by monotonic LSN and deduplicating repeated log sequence numbers guarantees that at-least-once CDC consumers converge to the exact database state without mutating prior snapshots.
+---
+
+Implement `replay_wal(entries: list[dict], initial_state: dict[str, dict] | None = None) -> dict[str, dict]`.
+
+Requirements:
+
+- Each entry has keys `"lsn"` (`int`, excluding `bool`), `"op"` (`"insert"`, `"update"`, or `"delete"`), `"pk"` (non-empty `str`), and `"after"` (`dict` for `"insert"`/`"update"`, `None` or `dict` for `"delete"`). Raise `ValueError` for invalid fields.
+- Deduplicate entries sharing the same `"lsn"`; if two entries share an `"lsn"` with different `(op, pk, after)`, raise `ValueError`.
+- Sort deduplicated entries ascending by `"lsn"`.
+- Starting from a copy of `initial_state` (do not mutate the caller's dictionary), apply `"insert"` and `"update"` by writing a copy of `"after"` to `state[pk]`, and apply `"delete"` with `state.pop(pk, None)`.
+- Return the final `dict[str, dict]` mapping primary keys to row dictionaries.

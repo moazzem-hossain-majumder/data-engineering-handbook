@@ -1,0 +1,265 @@
+---
+title: Medallion Architecture (Bronze, Silver, Gold)
+description: Structure lakehouse pipelines into Bronze raw ingestion, Silver cleansed entities, and Gold business marts with schema contracts and idempotent replay.
+track: storage-and-modeling
+module: warehouses-and-lakehouses
+moduleNumber: 8
+order: 2
+difficulty: beginner
+estimatedMinutes: 20
+prerequisites:
+  - cloud-warehouse-architectures
+tags:
+  - medallion
+  - bronze-silver-gold
+  - data-quality
+  - replayability
+  - quarantine
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+A midnight JSON ingestion job crashes halfway because an upstream API changed `total_charges` from numeric text to an empty string on 11 new customers. If your pipeline writes straight from raw API drops into executive Gold tables without preserving raw payloads, you either corrupt production dashboards or permanently lose the original records when a transformation bug is discovered three weeks later. Medallion architecture prevents both failures by separating raw capture, data cleansing, and business aggregation into explicit zones.
+
+## Core idea
+
+Medallion architecture organizes data progression across three disciplined boundaries:
+
+1. **Bronze (Raw Landing):** Immutable, append-only mirror of source extracts in raw or minimally parsed form, enriched only with ingestion metadata (`_ingested_at`, `_source_file`, `_batch_id`). Bronze never drops invalid rows or applies business logic, making **full historical replay** deterministic whenever downstream SQL rules change.
+2. **Silver (Cleansed and Conformed):** Deduplicated, strongly typed, and conformed entity tables (`silver_orders`, `silver_telco_customers`). Silver enforces explicit **schema contracts**, casts strings to native timestamps and decimals, repairs or routes broken records to a **quarantine / dead-letter table**, and establishes primary-key uniqueness.
+3. **Gold (Curated Business Marts):** Dimensional star schemas, OBT serving views, and pre-aggregated KPI tables (`gold_contract_churn`, `gold_artist_royalties`) built strictly from Silver tables for BI tools, ML feature pipelines, and external data products.
+
+```mermaid
+flowchart LR
+  Src["APIs / CDC / CSVs"] -->|"Append-only + _ingested_at"| Bronze["Bronze (Raw Immutable Archive)"]
+  Bronze -->|"Deduplicate, type-cast, contract checks"| Silver["Silver (Conformed Clean Entities)"]
+  Bronze -.->|"Failing rows"| DLQ["Silver Quarantine Table"]
+  Silver -->|"Star joins & business KPIs"| Gold["Gold (Curated Marts & Metrics)"]
+```
+
+**Avoiding Bronze-to-Gold spaghetti:** Never let BI dashboards query Bronze tables directly, and never let five different Gold models each re-parse raw Bronze JSON independently. Every Gold metric should read strictly from Silver so business fixes (like repairing `NULL total_charges`) apply once and propagate consistently everywhere.
+
+**Idempotent replay and schema contracts:** Silver pipelines stay deterministic by combining immutable Bronze inputs with idempotent write strategies: **partition overwrite** (`INSERT OVERWRITE` per event date), **`DELETE + INSERT`** scoped by batch window, or keyed **`MERGE`** upserts on entity primary keys. At the Bronze-to-Silver boundary, enforce explicit schema contracts specifying expected column types, nullability guarantees, and allowed enum values. When an upstream vendor ships an unexpected breaking type change, failing or quarantining early at Silver protects downstream Gold SLA dashboards from silent corruption.
+
+## Worked example
+
+In `telco_customer_churn`, customers with `tenure_months = 0` arrived in the original CSV with blank `TotalCharges` strings, which ingestion turned into SQL `NULL` (`11` rows out of `7,043`). Let's walk a Bronze -> Silver -> Gold pipeline in DuckDB that preserves raw rows in Bronze, repairs/flags those `NULL` values cleanly in Silver, and emits contract-level Gold revenue and churn KPIs:
+
+```sql
+WITH bronze_telco AS (
+  SELECT
+    customer_id,
+    contract_type,
+    tenure_months,
+    monthly_charges,
+    total_charges,
+    churned
+  FROM telco_customer_churn
+),
+silver_telco AS (
+  SELECT
+    customer_id,
+    contract_type,
+    tenure_months,
+    monthly_charges,
+    COALESCE(total_charges, ROUND(monthly_charges * tenure_months, 2)) AS total_charges_cleansed,
+    total_charges IS NULL AS was_null_total_charges,
+    churned
+  FROM bronze_telco
+)
+SELECT
+  contract_type,
+  COUNT(*) AS customers,
+  COUNT(*) FILTER (WHERE was_null_total_charges) AS quarantined_or_repaired_nulls,
+  ROUND(SUM(total_charges_cleansed), 2) AS gold_lifetime_revenue,
+  ROUND(100.0 * AVG(CASE WHEN churned THEN 1.0 ELSE 0.0 END), 1) AS gold_churn_pct
+FROM silver_telco
+GROUP BY contract_type
+ORDER BY gold_lifetime_revenue DESC;
+```
+
+DuckDB output:
+
+```text
+contract_type  | customers | quarantined_or_repaired_nulls | gold_lifetime_revenue | gold_churn_pct
+---------------+-----------+-------------------------------+-----------------------+---------------
+Two year       |      1695 |                            10 |            6283253.70 |            2.8
+Month-to-month |      3875 |                             0 |            5305861.50 |           42.7
+One year       |      1473 |                             1 |            4467053.50 |           11.3
+```
+
+Notice how `was_null_total_charges` records lineage on the exact `11` zero-tenure records (`10` on Two year contracts, `1` on One year contracts) inside Silver without hiding them from downstream audits, while Gold calculates clean lifetime revenue with zero `NULL` poison.
+
+Key lines explained:
+
+- `bronze_telco`: keeps raw ingested columns untouched (`total_charges` stays `NULL`) so changing repair rules tomorrow requires zero re-fetching from upstream APIs.
+- `COALESCE(total_charges, ROUND(monthly_charges * tenure_months, 2))`: enforces a clean Silver contract where new zero-month subscribers (`tenure_months = 0`) default deterministically to `0.00` instead of `NULL`.
+- `was_null_total_charges` boolean audit column: lets data quality alerts track raw upstream null rates over time without dropping valid customer rows.
+
+## Common mistakes
+
+- **Skipping Bronze and overwriting raw files in place during transformation:** Symptom: a subtle bug in Silver currency conversion wipes out original source amounts, forcing panic calls to vendors for historical re-exports. Fix: store raw Bronze payloads in append-only partitions with `_ingested_at` and keep transformations non-destructive.
+- **Querying Bronze directly from Gold dashboards ("Bronze-to-Gold spaghetti"):** Symptom: three dashboards each copy-paste different `COALESCE` and deduplication filters over raw `github_events` JSON, producing three conflicting daily active contributor numbers. Fix: enforce strict DAG layering (`Bronze -> Silver -> Gold`) so deduplication and null handling happen once in Silver.
+- **Dropping invalid rows silently in Silver without quarantine tracking:** Symptom: 14,321 `github_events` rows have `NULL org_login` (personal repositories); filtering `WHERE org_login IS NOT NULL` silently deletes 71% of GitHub activity from downstream metrics. Fix: distinguish expected optional attributes (keep with `COALESCE` or nullable flag) from genuine schema violations (route to a monitored quarantine table).
+- **Treating Bronze, Silver, and Gold as rigid 1-to-1 table copies:** Symptom: duplicating every table three times unchanged (`bronze_x -> silver_x -> gold_x`) triples storage and latency for zero value. Fix: combine or conform entities in Silver and reshape into dimensional star marts or aggregates in Gold.
+
+## Practice
+
+Build Bronze quarantine gates, Silver cleansing contracts, and Gold analytical marts across these exercises:
+
+- <a href={withBase('/problems/mod-16-medallion-github-layers/')}>Design a Medallion Architecture for GitHub Events</a>: specify Bronze capture metadata, Silver deduplication, and Gold marts.
+- <a href={withBase('/problems/sql-91-github-bronze-quarantine-null-orgs/')}>Audit and Route Null Organizations in GitHub Bronze Events</a>: separate organization events from personal-repo events
+  cleanly.
+- <a href={withBase('/problems/sql-92-telco-silver-cleansed-total-charges/')}>Cleanse Silver Telco Customer Charges in DuckDB</a>: repair blank total charges deterministically and attach audit flags.
+- <a href={withBase('/problems/sql-102-retail-medallion-artist-royalty-gold/')}>Compute Gold Artist Royalty Rollups from Retail Silver</a>: aggregate track sales into Gold artist payout metrics.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="lakehouse-medallion-arch"
+  questions={[
+    {
+      id: 'q1-bronze-immutability',
+      prompt: 'Why should Bronze tables stay append-only with zero business filtering or destructive transformations?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Parquet files forbid DELETE statements.',
+          explanation: 'Lakehouse formats support deletes; immutability is an architectural replay guarantee.',
+        },
+        {
+          label: 'B',
+          text: 'Preserving raw payloads enables deterministic backfill and replay whenever Silver cleansing logic is updated or fixed.',
+          explanation: 'Keeping the unmodified raw source record avoids re-calling external APIs when transformation rules evolve.',
+        },
+        {
+          label: 'C',
+          text: 'BI dashboards query Bronze tables fastest.',
+          explanation: 'Gold tables serve BI dashboards; Bronze stores raw historical landings.',
+        },
+        {
+          label: 'D',
+          text: 'Bronze tables never contain timestamps.',
+          explanation: 'Bronze enriches records with ingestion metadata such as _ingested_at.',
+        },
+      ],
+    },
+    {
+      id: 'q2-silver-responsibility',
+      prompt: 'Which set of responsibilities belongs strictly in the Silver layer?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Deduplication, strict type casting, schema contract validation, and entity-level conformance.',
+          explanation: 'Silver produces clean, trustworthy entity records shared across all downstream Gold marts.',
+        },
+        {
+          label: 'B',
+          text: 'Executive quarterly revenue pivot dashboards.',
+          explanation: 'Business-specific KPI rollups and star marts belong in Gold.',
+        },
+        {
+          label: 'C',
+          text: 'Saving unmodified raw HTTP response bodies.',
+          explanation: 'Raw unmodified landing belongs in Bronze.',
+        },
+        {
+          label: 'D',
+          text: 'Granting BI users ad-hoc write permissions to source APIs.',
+          explanation: 'Silver exposes read-only conformed datasets produced by pipelines.',
+        },
+      ],
+    },
+    {
+      id: 'q3-spaghetti-risk',
+      prompt: 'What problem defines the "Bronze-to-Gold spaghetti" anti-pattern?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Using too many SQL CTEs inside a single model.',
+          explanation: 'CTEs inside one clean model improve readability rather than creating layer violations.',
+        },
+        {
+          label: 'B',
+          text: 'Storing Silver tables in Zstd Parquet.',
+          explanation: 'Zstd Parquet is standard best practice for Silver storage.',
+        },
+        {
+          label: 'C',
+          text: 'Multiple Gold marts reading straight from raw Bronze and duplicating inconsistent cleaning and deduplication rules.',
+          explanation: 'Skipping Silver causes metric drift across dashboards and wastes compute re-parsing raw payloads.',
+        },
+        {
+          label: 'D',
+          text: 'Splitting Silver into customers and orders.',
+          explanation: 'Separating distinct entities in Silver is good design.',
+        },
+      ],
+    },
+    {
+      id: 'q4-quarantine-pattern',
+      prompt: 'When a batch contains 50 malformed rows out of 1,000,000 Bronze records, what should a Silver pipeline do instead of silently dropping them?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Replace every field with random numbers.',
+          explanation: 'Corrupting data silently destroys trust.',
+        },
+        {
+          label: 'B',
+          text: 'Delete the entire Bronze partition.',
+          explanation: 'Deleting Bronze destroys replayability for the 999,950 valid rows.',
+        },
+        {
+          label: 'C',
+          text: 'Turn off schema validation completely.',
+          explanation: 'Disabling checks pushes corrupt records into Gold dashboards.',
+        },
+        {
+          label: 'D',
+          text: 'Route failing records to a quarantine table with failure reasons and alert thresholds while promoting valid rows.',
+          explanation: 'Quarantining keeps valid data flowing while exposing exact root causes for replay once fixed.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (Bronze immutability enables deterministic replay), 2-A (Silver handles deduplication, casting, and contracts), 3-C
+    (Bronze-to-Gold spaghetti duplicates cleaning across marts), 4-D (quarantine failing records with audit reasons).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Databricks Glossary: Medallion Architecture',
+      url: 'https://www.databricks.com/glossary/medallion-architecture',
+      note: 'Overview of Bronze, Silver, and Gold responsibilities, incremental streaming, and quality gates.',
+    },
+    {
+      title: 'dbt Labs: Staging, Intermediate, and Marts Guide',
+      url: 'https://docs.getdbt.com/best-practices/how-we-structure/1-guide-overview',
+      note: 'How analytics engineering maps Bronze/Silver/Gold boundaries onto staging and mart layers.',
+    },
+    {
+      title: 'DataTalksClub/data-engineering-zoomcamp',
+      url: 'https://github.com/DataTalksClub/data-engineering-zoomcamp',
+      note: 'End-to-end open curriculum implementing raw cloud storage zones feeding warehouse marts.',
+    },
+  ]}
+/>

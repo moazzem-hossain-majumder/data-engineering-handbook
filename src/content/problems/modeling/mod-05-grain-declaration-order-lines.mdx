@@ -1,0 +1,99 @@
+---
+id: mod-05-grain-declaration-order-lines
+title: Fact Grain Declaration and Measure Additivity
+type: modeling
+difficulty: beginner
+module: data-modeling
+tags:
+  - kimball
+  - grain
+  - additivity
+  - fact-tables
+datasets:
+  - retail_orders
+  - retail_order_items
+prompt: 'Contrast header-grain versus line-item-grain fact tables for retail orders, prevent header fan-out double-counting, and classify order measures into additive, semi-additive, and non-additive categories.'
+starterCode: |
+  -- 1. Compare Header Grain vs Line-Item Grain DDL:
+  CREATE TABLE fact_order_header (
+    ...
+  );
+
+  CREATE TABLE fact_order_line (
+    ...
+  );
+
+  -- 2. Measure Additivity Classification:
+  -- Additive: ...
+  -- Semi-additive: ...
+  -- Non-additive: ...
+
+  -- 3. Safe Aggregation Rule for Non-Additive Ratios:
+  SELECT ...
+hints:
+  - 'Never store invoice header total directly on every row of fact_order_line without clearly documenting it as non-additive across lines, because SUM(invoice_total) over multi-line orders inflates revenue.'
+  - 'Line-level quantity and extended_line_amount (unit_price * quantity) are fully additive across customer, track, geography, and date dimensions.'
+  - 'Rates and unit prices (unit_price, average_order_value, discount_pct) are non-additive; store their additive numerator and denominator and divide only after summing.'
+solution: |
+  -- 1. Header Grain vs Line-Item Grain Fact Tables
+  -- =====================================================
+  -- Grain: One row per invoice header (retail_orders)
+  CREATE TABLE fact_order_header (
+    invoice_id BIGINT PRIMARY KEY,
+    invoice_date_key INTEGER NOT NULL REFERENCES dim_date(date_key),
+    customer_sk BIGINT NOT NULL REFERENCES dim_customer(customer_sk),
+    billing_country_key INTEGER NOT NULL REFERENCES dim_store_country(country_key),
+    line_item_count INTEGER NOT NULL,
+    invoice_total_amount NUMERIC(12, 2) NOT NULL
+  );
+
+  -- Grain: One row per invoice line item (retail_order_items)
+  CREATE TABLE fact_order_line (
+    invoice_line_id BIGINT PRIMARY KEY,
+    invoice_id BIGINT NOT NULL,               -- degenerate dimension
+    invoice_date_key INTEGER NOT NULL REFERENCES dim_date(date_key),
+    customer_sk BIGINT NOT NULL REFERENCES dim_customer(customer_sk),
+    track_sk BIGINT NOT NULL REFERENCES dim_track(track_sk),
+    billing_country_key INTEGER NOT NULL REFERENCES dim_store_country(country_key),
+    quantity BIGINT NOT NULL,
+    unit_price NUMERIC(10, 2) NOT NULL,       -- non-additive attribute/measure
+    extended_line_amount NUMERIC(12, 2) NOT NULL -- unit_price * quantity (additive)
+  );
+
+  -- 2. Additivity Classification
+  -- =====================================================
+  -- Additive (SUM across ALL dimensions):
+  --   - fact_order_line.quantity
+  --   - fact_order_line.extended_line_amount
+  --   - fact_order_header.invoice_total_amount (ONLY when queried from fact_order_header)
+  --   - fact_order_header.line_item_count
+  --
+  -- Semi-additive (SUM across non-time dimensions, AVG/LAST_VALUE across time):
+  --   - customer_credit_balance_eod (if tracked daily; cannot SUM across calendar days)
+  --
+  -- Non-additive (NEVER SUM; recompute from additive components or take AVG/MIN/MAX):
+  --   - fact_order_line.unit_price
+  --   - average_order_value (AOV = SUM(extended_line_amount) / COUNT(DISTINCT invoice_id))
+  --   - average_unit_price  (SUM(extended_line_amount) / SUM(quantity))
+
+  -- 3. Safe Ratio Calculation Query (Avoids Fan-Out and Mean-of-Means Errors)
+  SELECT
+    d.year_month,
+    SUM(f.extended_line_amount) AS net_revenue,
+    SUM(f.quantity) AS units_sold,
+    ROUND(SUM(f.extended_line_amount) / NULLIF(SUM(f.quantity), 0), 2) AS weighted_avg_unit_price,
+    ROUND(SUM(f.extended_line_amount) / NULLIF(COUNT(DISTINCT f.invoice_id), 0), 2) AS avg_order_value
+  FROM fact_order_line f
+  JOIN dim_date d ON f.invoice_date_key = d.date_key
+  GROUP BY d.year_month;
+rubric:
+  - 'Clearly distinguishes header grain (one row per invoice_id) from line-item grain (one row per invoice_line_id).'
+  - 'Prevents header-to-line fan-out by keeping invoice_total_amount out of additive aggregations on fact_order_line.'
+  - 'Correctly classifies quantity and extended_line_amount as additive, point-in-time balances as semi-additive, and unit_price/ratios as non-additive.'
+  - 'Computes non-additive ratios (weighted unit price, AOV) by summing numerators and denominators before dividing.'
+explanation: 'Mixing header and line-item measures in a single table is a common dimensional modeling bug that silently multiplies invoice totals by line counts. Storing extended_line_amount at line grain keeps sums additive across every slice, while aggregating numerators and denominators separately preserves mathematically valid ratios.'
+---
+
+Analysts frequently join `retail_orders` and `retail_order_items` together in ad-hoc SQL and run `SUM(total)`, inadvertently double- or triple-counting every multi-track invoice.
+
+Design a clean separation between header-grain and line-item-grain facts, then classify every measure as **additive**, **semi-additive**, or **non-additive** with safe SQL aggregation rules.

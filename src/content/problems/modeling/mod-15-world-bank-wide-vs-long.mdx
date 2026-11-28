@@ -1,0 +1,100 @@
+---
+id: mod-15-world-bank-wide-vs-long
+title: Long EAV Indicator Model vs Wide Country Metrics Mart
+type: modeling
+difficulty: intermediate
+module: data-modeling
+tags:
+  - wide-vs-long
+  - eav
+  - sparse-metrics
+  - world-bank
+dataset: world_bank_indicators
+prompt: 'Compare a normalized long EAV indicator schema (country_key, year, indicator_id, value) against a wide country-year mart (country_key, year, gdp_usd, population, internet_users_pct) for mixed-sparsity macroeconomic indicators.'
+starterCode: |
+  -- Model A: Long / EAV Schema (high flexibility, mixed sparsity)
+  CREATE TABLE dim_country (...);
+  CREATE TABLE dim_indicator (...);
+  CREATE TABLE fact_country_indicator_long (...);
+
+  -- Model B: Wide Country-Year Mart (core KPI columns)
+  CREATE TABLE mart_country_year_wide (...);
+
+  -- Query comparison for computing GDP per capita & internet penetration:
+hints:
+  - 'In Model A (Long/EAV), each metric observation sits in its own row keyed by (country_key, year, indicator_id), avoiding wide sparse NULLs and DDL migrations when adding new indicators.'
+  - 'Computing ratios across indicators (gdp_usd / population) in Model A requires conditional aggregation (MAX(CASE WHEN indicator_code = ...)) or self-joins, and enforces a single generic DOUBLE column.'
+  - 'In Model B (Wide), cross-metric arithmetic and BI plotting are trivial, at the cost of ALTER TABLE schema churn and sparse NULL columns if expanded to hundreds of intermittent indicators.'
+solution: |
+  -- Shared Conformed Country Dimension
+  CREATE TABLE dim_country (
+    country_key INTEGER PRIMARY KEY,
+    country_code CHAR(3) NOT NULL UNIQUE,
+    country_name VARCHAR(120) NOT NULL,
+    region VARCHAR(100) NOT NULL,
+    income_group VARCHAR(64) NOT NULL
+  );
+
+  -- ============================================================
+  -- Model A: Long / EAV Indicator Schema (Best for 100-1,500+ Sparse Indicators)
+  -- ============================================================
+  CREATE TABLE dim_indicator (
+    indicator_id INTEGER PRIMARY KEY,
+    indicator_code VARCHAR(64) NOT NULL UNIQUE, -- e.g. 'NY.GDP.MKTP.CD', 'SP.POP.TOTL'
+    indicator_name VARCHAR(250) NOT NULL,
+    unit_label VARCHAR(64) NOT NULL,            -- 'USD', 'persons', 'percent'
+    value_scale VARCHAR(32) NOT NULL            -- 'currency', 'count', 'ratio'
+  );
+
+  CREATE TABLE fact_country_indicator_long (
+    country_key INTEGER NOT NULL REFERENCES dim_country(country_key),
+    year SMALLINT NOT NULL,
+    indicator_id INTEGER NOT NULL REFERENCES dim_indicator(indicator_id),
+    metric_value DOUBLE PRECISION NOT NULL,     -- absent observations omitted rather than NULL
+    PRIMARY KEY (country_key, year, indicator_id)
+  );
+
+  -- Cross-indicator computation in Long/EAV requires pivoting:
+  SELECT
+    c.country_code,
+    f.year,
+    MAX(CASE WHEN i.indicator_code = 'NY.GDP.MKTP.CD' THEN f.metric_value END) /
+      NULLIF(MAX(CASE WHEN i.indicator_code = 'SP.POP.TOTL' THEN f.metric_value END), 0) AS gdp_per_capita_usd,
+    MAX(CASE WHEN i.indicator_code = 'IT.NET.USER.ZS' THEN f.metric_value END) AS internet_users_pct
+  FROM fact_country_indicator_long f
+  JOIN dim_country c ON f.country_key = c.country_key
+  JOIN dim_indicator i ON f.indicator_id = i.indicator_id
+  WHERE i.indicator_code IN ('NY.GDP.MKTP.CD', 'SP.POP.TOTL', 'IT.NET.USER.ZS')
+  GROUP BY c.country_code, f.year;
+
+  -- ============================================================
+  -- Model B: Wide Country-Year Mart (Best for 3-20 Dense Core KPIs)
+  -- ============================================================
+  CREATE TABLE mart_country_year_wide (
+    country_key INTEGER NOT NULL REFERENCES dim_country(country_key),
+    year SMALLINT NOT NULL,
+    gdp_usd DOUBLE PRECISION,                   -- nullable
+    population BIGINT,                          -- exact integer type preserved!
+    internet_users_pct DOUBLE PRECISION,        -- nullable
+    PRIMARY KEY (country_key, year)
+  );
+
+  -- Cross-indicator computation in Wide Mart is direct:
+  SELECT
+    c.country_code,
+    m.year,
+    m.gdp_usd / NULLIF(CAST(m.population AS DOUBLE PRECISION), 0) AS gdp_per_capita_usd,
+    m.internet_users_pct
+  FROM mart_country_year_wide m
+  JOIN dim_country c ON m.country_key = c.country_key;
+rubric:
+  - 'Defines both the normalized long EAV schema (dim_country, dim_indicator, fact_country_indicator_long) and the wide country-year mart.'
+  - 'Shows how cross-indicator ratios require pivoting/self-joins in Long/EAV versus direct column arithmetic in Wide.'
+  - 'Highlights mixed-sparsity storage and zero-DDL extensibility advantages of Long/EAV for catalogs with hundreds of intermittent metrics.'
+  - 'Highlights strict per-column typing (BIGINT population vs DOUBLE gdp_usd) and BI simplicity of the Wide mart.'
+explanation: 'In practice, macroeconomic warehouses combine both patterns: raw ingestion stores hundreds of sparse survey metrics in a Long/EAV core table to prevent constant ALTER TABLE migrations and wasted NULL space, while curated downstream Gold marts pivot the 5 to 20 dense core KPIs (gdp_usd, population, internet_users_pct) into a typed Wide table for BI and correlation workflows.'
+---
+
+The `world_bank_indicators` dataset tracks `gdp_usd`, `population`, and `internet_users_pct` per `(country_code, year)`. While those three metrics are fairly dense, the full World Bank catalog publishes over 1,400 indicators where many countries only report values every 3 to 5 years.
+
+Compare a normalized long EAV schema `(country_key, year, indicator_id, value)` against a wide indicator mart `(country_key, year, gdp_usd, population, internet_users_pct)`, including SQL query differences and mixed-sparsity tradeoffs.

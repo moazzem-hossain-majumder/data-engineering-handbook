@@ -1,0 +1,117 @@
+---
+id: py-32-small-file-compaction-planner
+title: Bin-Pack Small Storage Objects into Compaction Batches
+type: python
+difficulty: intermediate
+module: file-formats-and-storage
+tags:
+  - compaction
+  - small-files
+  - object-storage
+  - bin-packing
+prompt: Implement plan_compaction_batches(objects, target_bytes) using deterministic First-Fit Decreasing bin-packing to group small objects into compaction batches without splitting any file.
+starterCode: |
+  def plan_compaction_batches(
+      objects: list[tuple[str, int]],
+      target_bytes: int,
+  ) -> list[dict[str, object]]:
+      # Sort objects by (-size, key) and apply First-Fit Decreasing into target_bytes batches
+      raise NotImplementedError
+hints:
+  - 'Validate target_bytes >= 1 and ensure each object has a non-empty string key and non-negative integer size (reject bool).'
+  - 'Sort objects deterministically with key=lambda item: (-item[1], item[0]) before packing.'
+  - 'For each (key, size), scan existing batches in creation order for the first batch where batch_bytes + size <= target_bytes; otherwise open a new batch.'
+solution: |
+  def plan_compaction_batches(
+      objects: list[tuple[str, int]],
+      target_bytes: int,
+  ) -> list[dict[str, object]]:
+      if isinstance(target_bytes, bool) or not isinstance(target_bytes, int) or target_bytes < 1:
+          raise ValueError(f"target_bytes must be a positive integer, got {target_bytes!r}")
+
+      validated: list[tuple[str, int]] = []
+      for key, size in objects:
+          if not isinstance(key, str) or not key:
+              raise ValueError(f"Invalid object key: {key!r}")
+          if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+              raise ValueError(f"Invalid byte size for {key!r}: {size!r}")
+          validated.append((key, size))
+
+      ordered = sorted(validated, key=lambda item: (-item[1], item[0]))
+      batches: list[dict[str, object]] = []
+
+      for key, size in ordered:
+          placed = False
+          for batch in batches:
+              if int(batch["total_bytes"]) + size <= target_bytes:
+                  files = batch["files"]
+                  assert isinstance(files, list)
+                  files.append(key)
+                  batch["total_bytes"] = int(batch["total_bytes"]) + size
+                  batch["file_count"] = len(files)
+                  placed = True
+                  break
+          if not placed:
+              batches.append(
+                  {
+                      "batch_id": len(batches) + 1,
+                      "files": [key],
+                      "file_count": 1,
+                      "total_bytes": size,
+                  }
+              )
+
+      return batches
+tests: |
+  def test_first_fit_decreasing_packs_small_objects_deterministically():
+      objs = [
+          ("part-2.parquet", 30),
+          ("part-0.parquet", 60),
+          ("part-3.parquet", 40),
+          ("part-1.parquet", 70),
+      ]
+      plan = plan_compaction_batches(objs, target_bytes=100)
+      assert plan == [
+          {"batch_id": 1, "files": ["part-1.parquet", "part-2.parquet"], "file_count": 2, "total_bytes": 100},
+          {"batch_id": 2, "files": ["part-0.parquet", "part-3.parquet"], "file_count": 2, "total_bytes": 100},
+      ]
+
+
+  def test_oversized_object_and_empty_input_handled_cleanly():
+      assert plan_compaction_batches([], target_bytes=1024) == []
+
+      plan = plan_compaction_batches(
+          [("huge.parquet", 250), ("a.parquet", 40), ("b.parquet", 50)],
+          target_bytes=100,
+      )
+      assert plan == [
+          {"batch_id": 1, "files": ["huge.parquet"], "file_count": 1, "total_bytes": 250},
+          {"batch_id": 2, "files": ["b.parquet", "a.parquet"], "file_count": 2, "total_bytes": 90},
+      ]
+
+
+  def test_invalid_inputs_raise_value_error():
+      for objs, target in [([("a.parquet", 10)], 0), ([("a.parquet", -1)], 100), ([("", 10)], 100)]:
+          raised = False
+          try:
+              plan_compaction_batches(objs, target)
+          except ValueError:
+              raised = True
+          assert raised
+explanation: First-Fit Decreasing bin-packing merges scattered small files toward target object sizes without splitting files, minimizing S3/GCS listing overhead and Parquet reader open calls.
+---
+
+Implement `plan_compaction_batches(objects: list[tuple[str, int]], target_bytes: int) -> list[dict[str, object]]`.
+
+Requirements:
+
+- Validate `target_bytes >= 1` (`int`, excluding `bool`), non-empty `str` keys, and non-negative `int` byte sizes (excluding `bool`), raising `ValueError` otherwise.
+- Sort objects deterministically by `(-size, key)`.
+- Apply **First-Fit Decreasing** without splitting objects:
+  - Place each `(key, size)` into the first existing batch where `batch_total_bytes + size <= target_bytes`.
+  - If no existing batch has room (including when `size > target_bytes`), start a new batch.
+- Return a list of batch summary dicts in batch creation order:
+  - `"batch_id"`: 1-based `int`
+  - `"files"`: `list[str]` of keys in insertion order
+  - `"file_count"`: `int`
+  - `"total_bytes"`: `int`

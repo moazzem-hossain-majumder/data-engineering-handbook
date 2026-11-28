@@ -19,6 +19,14 @@ DATASETS = [
     "nyc_taxi_zones",
     "usgs_earthquakes",
     "open_meteo_weather",
+    "github_events",
+    "wikimedia_pageviews",
+    "world_bank_indicators",
+    "telco_customer_churn",
+    "retail_customers",
+    "retail_orders",
+    "retail_order_items",
+    "retail_tracks",
 ]
 
 
@@ -121,18 +129,35 @@ def verify_lesson_worked_examples() -> tuple[int, int]:
     """Execute runnable SQL and Python blocks in lesson Worked example sections."""
     sql_blocks = 0
     py_blocks = 0
-    con = duckdb.connect()
-    try:
-        register_duckdb_views(con, DATASETS)
-        for lp in sorted(LESSONS_DIR.rglob("*.mdx")):
-            txt = lp.read_text(encoding="utf-8")
-            m = re.search(
-                r"## Worked example\r?\n([\s\S]*?)\r?\n## Common mistakes", txt
-            )
-            if not m:
-                continue
-            blocks = re.findall(r"```(\w+)\r?\n([\s\S]*?)\r?\n```", m.group(1))
-            if lp.parent.name == "sql-in-depth":
+    os.environ["DATA_DIR"] = str(DATA_DIR)
+    target_sql_modules = {
+        "sql-in-depth",
+        "databases",
+        "data-modeling",
+        "warehouses-and-lakehouses",
+        "file-formats-and-storage",
+    }
+    target_py_modules = {
+        "python-for-data",
+        "file-formats-and-storage",
+        "databases",
+        "data-modeling",
+        "warehouses-and-lakehouses",
+    }
+
+    for lp in sorted(LESSONS_DIR.rglob("*.mdx")):
+        txt = lp.read_text(encoding="utf-8")
+        m = re.search(
+            r"## Worked example\r?\n([\s\S]*?)\r?\n## Common mistakes", txt
+        )
+        if not m:
+            continue
+        blocks = re.findall(r"```(\w+)\r?\n([\s\S]*?)\r?\n```", m.group(1))
+        mod = lp.parent.name
+        if mod in target_sql_modules:
+            con = duckdb.connect()
+            try:
+                register_duckdb_views(con, DATASETS)
                 for lang, code in blocks:
                     if lang == "sql":
                         rows = con.execute(code).fetchall()
@@ -141,14 +166,15 @@ def verify_lesson_worked_examples() -> tuple[int, int]:
                                 f"{lp}: worked example SQL block returned 0 rows"
                             )
                         sql_blocks += 1
-            elif lp.parent.name == "python-for-data":
-                for lang, code in blocks:
-                    if lang == "python":
-                        ns: dict = {"__name__": "__main__"}
-                        exec(compile(code, lp.name, "exec"), ns, ns)
-                        py_blocks += 1
-    finally:
-        con.close()
+            finally:
+                con.close()
+        if mod in target_py_modules:
+            for lang, code in blocks:
+                if lang == "python":
+                    ns: dict = {"__name__": "__main__"}
+                    exec(compile(code, lp.name, "exec"), ns, ns)
+                    py_blocks += 1
+
     return sql_blocks, py_blocks
 
 

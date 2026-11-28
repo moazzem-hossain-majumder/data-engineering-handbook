@@ -1,0 +1,71 @@
+---
+id: sql-76-taxi-parquet-zone-map-range-filtering
+title: Daily Parquet Zone-Map Min/Max Profile on Taxi Trips
+type: sql
+difficulty: advanced
+module: file-formats-and-storage
+tags:
+  - parquet
+  - zone-maps
+  - data-skipping
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+prompt: 'Compute daily Parquet zone-map min/max bounds on nyc_yellow_taxi grouped by pickup_date (CAST(pickup_at AS DATE)) for high-volume days with COUNT(*) >= 1200. Return pickup_date, trip_count, min_distance, max_distance, min_total_amount, max_total_amount, and p99_total_amount (ROUND(PERCENTILE_CONT(0.99) WITHIN GROUP (ORDER BY total_amount), 2)), ordered by pickup_date ASC.'
+starterCode: |
+  SELECT
+    CAST(pickup_at AS DATE) AS pickup_date,
+    COUNT(*) AS trip_count,
+    MIN(trip_distance) AS min_distance,
+    MAX(trip_distance) AS max_distance
+  FROM nyc_yellow_taxi
+  -- Add min_total_amount, max_total_amount, p99_total_amount, and HAVING COUNT(*) >= 1200
+  GROUP BY pickup_date
+  ORDER BY pickup_date ASC;
+hints:
+  - 'Group by CAST(pickup_at AS DATE) AS pickup_date and filter HAVING COUNT(*) >= 1200.'
+  - 'Compute MIN(total_amount), MAX(total_amount), and ROUND(PERCENTILE_CONT(0.99) WITHIN GROUP (ORDER BY total_amount), 2) AS p99_total_amount.'
+  - 'Order chronologically by pickup_date ASC.'
+expectedQuery: |
+  SELECT
+    CAST(pickup_at AS DATE) AS pickup_date,
+    COUNT(*) AS trip_count,
+    MIN(trip_distance) AS min_distance,
+    MAX(trip_distance) AS max_distance,
+    MIN(total_amount) AS min_total_amount,
+    MAX(total_amount) AS max_total_amount,
+    ROUND(PERCENTILE_CONT(0.99) WITHIN GROUP (ORDER BY total_amount), 2) AS p99_total_amount
+  FROM nyc_yellow_taxi
+  GROUP BY pickup_date
+  HAVING COUNT(*) >= 1200
+  ORDER BY pickup_date ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    CAST(pickup_at AS DATE) AS pickup_date,
+    COUNT(*) AS trip_count,
+    MIN(trip_distance) AS min_distance,
+    MAX(trip_distance) AS max_distance,
+    MIN(total_amount) AS min_total_amount,
+    MAX(total_amount) AS max_total_amount,
+    ROUND(PERCENTILE_CONT(0.99) WITHIN GROUP (ORDER BY total_amount), 2) AS p99_total_amount
+  FROM nyc_yellow_taxi
+  GROUP BY pickup_date
+  HAVING COUNT(*) >= 1200
+  ORDER BY pickup_date ASC;
+explanation: Parquet stores min/max statistics (zone maps) per row group; inspecting how outlier max values stretch a row group's range compared to p99 explains why outlier records can limit predicate pushdown unless files are sorted or clustered.
+---
+
+Parquet row groups track per-column `min` and `max` statistics (zone maps) in file footers so engines skip blocks whose range cannot satisfy a `WHERE` filter. When extreme outliers inflate `MAX(total_amount)` far above `p99_total_amount`, unsorted row groups lose data-skipping efficiency.
+
+Group `nyc_yellow_taxi` by `pickup_date = CAST(pickup_at AS DATE)` for days with `COUNT(*) >= 1200` and return:
+
+- `pickup_date`
+- `trip_count`
+- `min_distance`
+- `max_distance`
+- `min_total_amount`
+- `max_total_amount`
+- `p99_total_amount`: `ROUND(PERCENTILE_CONT(0.99) WITHIN GROUP (ORDER BY total_amount), 2)`
+
+Order by `pickup_date ASC`.

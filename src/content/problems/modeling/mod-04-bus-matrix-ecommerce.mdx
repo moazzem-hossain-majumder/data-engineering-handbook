@@ -1,0 +1,73 @@
+---
+id: mod-04-bus-matrix-ecommerce
+title: Enterprise Bus Matrix for Digital Store Processes
+type: modeling
+difficulty: beginner
+module: data-modeling
+tags:
+  - kimball
+  - bus-matrix
+  - conformed-dimensions
+  - architecture
+datasets:
+  - retail_customers
+  - retail_orders
+  - retail_order_items
+  - retail_tracks
+prompt: 'Author a Kimball Enterprise Bus Matrix linking four digital store business processes (Orders, Order Line Items, Support Interactions, and Refund Adjustments) to conformed dimensions (dim_date, dim_customer, dim_track, dim_store_country) with explicit grain declarations.'
+starterCode: |
+  -- Kimball Enterprise Bus Matrix
+  -- Mark valid dimensional relationships with X and non-applicable dimensions with -
+
+  Business Process     | Grain                        | dim_date | dim_customer | dim_track | dim_store_country
+  ---------------------+------------------------------+----------+--------------+-----------+------------------
+  Orders               | ...                          |          |              |           |
+  Order Line Items     | ...                          |          |              |           |
+  Support Interactions | ...                          |          |              |           |
+  Refund Adjustments   | ...                          |          |              |           |
+
+  -- Conformed Dimension Contracts:
+  -- 1. dim_date: ...
+  -- 2. dim_customer: ...
+hints:
+  - 'Orders sit at the invoice header grain, so dim_track does not apply directly (an invoice contains many tracks); mark dim_track only on processes at track/line grain.'
+  - 'Refund Adjustments occur against specific invoice lines or tracks when customers return digital items, linking all four conformed dimensions.'
+  - 'Support Interactions map cleanly to dim_date, dim_customer, and dim_store_country (via customer or ticket origin), while dim_track is omitted unless tickets require a single track association.'
+solution: |
+  -- Kimball Enterprise Bus Matrix (Chinook Digital Store)
+  -- ===================================================================================
+  Business Process     | Declared Fact Grain               | dim_date | dim_customer | dim_track | dim_store_country
+  ---------------------+-----------------------------------+----------+--------------+-----------+------------------
+  Orders               | One row per invoice header        | X        | X            | -         | X
+  Order Line Items     | One row per invoice line item     | X        | X            | X         | X
+  Support Interactions | One row per customer ticket event | X        | X            | -         | X
+  Refund Adjustments   | One row per refunded line credit  | X        | X            | X         | X
+
+  -- Conformed Dimension Key Contracts:
+  --   dim_date          : date_key (INTEGER YYYYMMDD), calendar_date, year, quarter, month, is_weekend
+  --   dim_customer      : customer_sk (BIGINT surrogate), customer_id (natural), full_name, support_rep_id
+  --   dim_track         : track_sk (BIGINT surrogate), track_id (natural), album_title, artist_name, genre_name
+  --   dim_store_country : country_key (INTEGER surrogate), country_name, iso_country_code, sales_region
+
+  -- Cross-Process Drill-Across Example:
+  --   Revenue vs Refund Rate vs Support Ticket Volume by country and month can be joined safely
+  --   on conformed (dim_date.year_month, dim_store_country.country_key) using separate subqueries
+  --   aggregated to the shared conformed grain before joining.
+rubric:
+  - 'Declares an explicit, unambiguous grain for each of the four business processes.'
+  - 'Excludes dim_track from header-grain Orders (avoiding false many-to-many attribution at invoice header level).'
+  - 'Links Order Line Items and Refund Adjustments to all four conformed dimensions including dim_track.'
+  - 'Specifies shared conformed dimension key contracts (dim_date, dim_customer, dim_track, dim_store_country) enabling drill-across queries.'
+explanation: 'The Kimball Bus Matrix serves as the architectural blueprint before writing DDL: it aligns business processes around shared conformed dimensions so independent fact tables can drill across safely. Omitting dim_track from header-grain Orders prevents teams from inventing arbitrary primary-track heuristics that corrupt catalog analytics.'
+---
+
+You are planning the dimensional warehouse for a digital music retailer built around `retail_customers`, `retail_orders`, `retail_order_items`, and `retail_tracks`.
+
+Stakeholders need consistent reporting across four core processes:
+
+1. **Orders**: Invoice headers (`invoice_id`, `invoice_at`, `billing_country`, `total`).
+2. **Order Line Items**: Individual purchased tracks (`invoice_line_id`, `track_id`, `unit_price`, `quantity`).
+3. **Support Interactions**: Customer service contacts handled by assigned `support_rep_id` agents.
+4. **Refund Adjustments**: Post-purchase line-item credits issued back to customers.
+
+Draft the Kimball Enterprise Bus Matrix mapping these four processes to `dim_date`, `dim_customer`, `dim_track`, and `dim_store_country`, declaring each process's exact grain.

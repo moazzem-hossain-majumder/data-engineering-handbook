@@ -1,0 +1,125 @@
+---
+id: mod-14-one-big-table-vs-star-churn
+title: One Big Table vs Star Schema for Telco Churn Analytics
+type: modeling
+difficulty: intermediate
+module: data-modeling
+tags:
+  - obt
+  - star-schema
+  - denormalization
+  - telco-churn
+  - tradeoffs
+dataset: telco_customer_churn
+prompt: 'Design both a wide One Big Table (OBT) analytics mart and a normalized Kimball star schema for telco_customer_churn, documenting exact column, join, storage, and update tradeoffs.'
+starterCode: |
+  -- Design A: One Big Table (OBT) Churn Feature & Analytics Mart
+  CREATE TABLE mart_telco_churn_obt (
+    ...
+  );
+
+  -- Design B: Normalized Star Schema
+  CREATE TABLE dim_subscriber (...);
+  CREATE TABLE dim_service_bundle (...);
+  CREATE TABLE dim_billing_profile (...);
+  CREATE TABLE fact_subscriber_monthly (...);
+
+  -- Tradeoff Summary (Joins, Updates, Storage, Governance):
+hints:
+  - 'In OBT, flatten subscriber demographics, service flags, contract_type, payment_method, tenure_months, monthly_charges, total_charges, and churned into one table with precomputed ML features like service_count.'
+  - 'In the Star Schema, separate fact_subscriber_monthly (grain: subscriber-month with additive monthly_charges and churned flag) from conformed dim_subscriber, dim_service_bundle, and dim_billing_profile.'
+  - 'Contrast join-free BI/ML query speed in OBT against update amplification and multi-fact drill-across limitations when attributes or plan labels change across historical months.'
+solution: |
+  -- ============================================================
+  -- Design A: One Big Table (OBT) Mart
+  -- Grain: One row per (snapshot_month, customer_id)
+  -- ============================================================
+  CREATE TABLE mart_telco_churn_obt (
+    snapshot_month DATE NOT NULL,
+    customer_id VARCHAR(32) NOT NULL,
+    -- Flattened subscriber demographics:
+    gender VARCHAR(16) NOT NULL,
+    senior_citizen BOOLEAN NOT NULL,
+    partner BOOLEAN NOT NULL,
+    dependents BOOLEAN NOT NULL,
+    -- Flattened service bundle attributes:
+    phone_service BOOLEAN NOT NULL,
+    internet_service VARCHAR(32) NOT NULL,
+    -- Flattened billing profile attributes:
+    contract_type VARCHAR(32) NOT NULL,
+    paperless_billing BOOLEAN NOT NULL,
+    payment_method VARCHAR(64) NOT NULL,
+    -- Measures & engineered ML features:
+    tenure_months BIGINT NOT NULL,
+    monthly_charges NUMERIC(10, 2) NOT NULL,
+    total_charges NUMERIC(12, 2),
+    churned BOOLEAN NOT NULL,
+    avg_effective_monthly_charge NUMERIC(10, 2),
+    PRIMARY KEY (snapshot_month, customer_id)
+  );
+
+  -- ============================================================
+  -- Design B: Normalized Star Schema
+  -- ============================================================
+  CREATE TABLE dim_subscriber (
+    subscriber_sk BIGINT PRIMARY KEY,
+    customer_id VARCHAR(32) NOT NULL UNIQUE,
+    gender VARCHAR(16) NOT NULL,
+    senior_citizen BOOLEAN NOT NULL,
+    partner BOOLEAN NOT NULL,
+    dependents BOOLEAN NOT NULL
+  );
+
+  CREATE TABLE dim_service_bundle (
+    service_bundle_sk INTEGER PRIMARY KEY,
+    phone_service BOOLEAN NOT NULL,
+    internet_service VARCHAR(32) NOT NULL,
+    UNIQUE (phone_service, internet_service)
+  );
+
+  CREATE TABLE dim_billing_profile (
+    billing_profile_sk INTEGER PRIMARY KEY,
+    contract_type VARCHAR(32) NOT NULL,
+    paperless_billing BOOLEAN NOT NULL,
+    payment_method VARCHAR(64) NOT NULL,
+    UNIQUE (contract_type, paperless_billing, payment_method)
+  );
+
+  CREATE TABLE fact_subscriber_monthly (
+    snapshot_month_key INTEGER NOT NULL REFERENCES dim_date(date_key),
+    subscriber_sk BIGINT NOT NULL REFERENCES dim_subscriber(subscriber_sk),
+    service_bundle_sk INTEGER NOT NULL REFERENCES dim_service_bundle(service_bundle_sk),
+    billing_profile_sk INTEGER NOT NULL REFERENCES dim_billing_profile(billing_profile_sk),
+    tenure_months BIGINT NOT NULL,
+    monthly_charges NUMERIC(10, 2) NOT NULL,
+    total_charges NUMERIC(12, 2),
+    churned BOOLEAN NOT NULL,
+    PRIMARY KEY (snapshot_month_key, subscriber_sk)
+  );
+
+  -- ============================================================
+  -- Architectural Tradeoffs
+  -- ============================================================
+  -- 1. Query Speed & Joins:
+  --    OBT eliminates all runtime joins (ideal for BI tools, DuckDB, and ML training exports).
+  --    Star schema incurs small dimension hash joins but allows independent filtering on tiny dims.
+  -- 2. Updates & Backfills:
+  --    Renaming 'Fiber optic' -> 'Fiber 1G' updates 1 row in dim_service_bundle (Star),
+  --    versus rewriting millions of historical rows across partitions in OBT.
+  -- 3. Storage & Columnar Compression:
+  --    Columnar formats (Parquet, Snowflake, BigQuery) dictionary-encode repeated OBT strings cheaply,
+  --    narrowing raw storage gaps, though wide OBT rows still hurt row-oriented caches.
+  -- 4. Multi-Fact Conformance:
+  --    Star schema shares dim_subscriber cleanly across billing, support tickets, and network outage facts;
+  --    OBT duplicates subscriber definitions per table and risks metric drift across marts.
+rubric:
+  - 'Provides a complete wide OBT schema flattening all telco_customer_churn dimensions and measures.'
+  - 'Provides a normalized star schema splitting fact_subscriber_monthly from conformed subscriber, service, and billing dimensions.'
+  - 'Documents join performance and ML/BI ergonomics advantages of OBT on columnar storage.'
+  - 'Documents update amplification, dimension conformance, and multi-fact governance advantages of the star schema.'
+explanation: 'Modern columnar warehouses compress repeated strings in an OBT aggressively via dictionary encoding, making join-free OBT marts very fast for single-subject BI dashboards and ML training sets. However, Star schemas remain superior when shared dimensions (like dim_subscriber) must conform consistently across multiple independent fact tables or when dimension attributes undergo frequent Type 1 restatements.'
+---
+
+Data science and BI teams working on `telco_customer_churn` are debating whether to expose downstream analytics as a single wide **One Big Table (OBT)** or a normalized **Kimball Star Schema**.
+
+Write the DDL for both designs using the columns in `telco_customer_churn`, and document the concrete tradeoffs across joins, updates, columnar storage, and multi-fact governance.

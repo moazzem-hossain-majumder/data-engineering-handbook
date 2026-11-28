@@ -1,0 +1,145 @@
+---
+id: py-36-iceberg-snapshot-manifest-diff
+title: Diff Iceberg Snapshot Manifests for Lineage and Row Delta
+type: python
+difficulty: intermediate
+module: warehouses-and-lakehouses
+tags:
+  - iceberg
+  - snapshots
+  - manifests
+  - lakehouse
+prompt: Implement diff_iceberg_manifests(parent_entries, current_entries) to compare manifest entries across two Iceberg snapshots and return added/deleted/existing files and net row count deltas.
+starterCode: |
+  def diff_iceberg_manifests(
+      parent_entries: list[dict[str, object]],
+      current_entries: list[dict[str, object]],
+  ) -> dict[str, object]:
+      # Resolve active files (ADDED/EXISTING) in parent vs current manifests and compute row deltas
+      raise NotImplementedError
+hints:
+  - 'Normalize each entry status with str(entry["status"]).strip().upper(); allow only "ADDED", "EXISTING", or "DELETED".'
+  - 'Active files in a snapshot are entries with status in {"ADDED", "EXISTING"}; entries marked "DELETED" represent tombstones removed from that snapshot.'
+  - 'Compute added_files = sorted(curr_active - parent_active), deleted_files = sorted(parent_active - curr_active), and net_row_delta = sum(curr_active.values()) - sum(parent_active.values()).'
+solution: |
+  def _collect_active_files(entries: list[dict[str, object]]) -> dict[str, int]:
+      active: dict[str, int] = {}
+      seen_paths: set[str] = set()
+      for entry in entries:
+          path = entry.get("file_path")
+          count = entry.get("record_count")
+          raw_status = entry.get("status")
+
+          if not isinstance(path, str) or not path:
+              raise ValueError(f"Invalid manifest file_path: {path!r}")
+          if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+              raise ValueError(f"Invalid record_count for {path!r}: {count!r}")
+          status = str(raw_status).strip().upper()
+          if status not in {"ADDED", "EXISTING", "DELETED"}:
+              raise ValueError(f"Unsupported Iceberg manifest status {raw_status!r}")
+          if path in seen_paths:
+              raise ValueError(f"Duplicate manifest entry for file_path {path!r}")
+          seen_paths.add(path)
+
+          if status in {"ADDED", "EXISTING"}:
+              active[path] = count
+      return active
+
+
+  def diff_iceberg_manifests(
+      parent_entries: list[dict[str, object]],
+      current_entries: list[dict[str, object]],
+  ) -> dict[str, object]:
+      parent_active = _collect_active_files(parent_entries)
+      current_active = _collect_active_files(current_entries)
+
+      added_files = sorted(p for p in current_active if p not in parent_active)
+      deleted_files = sorted(p for p in parent_active if p not in current_active)
+      existing_files = sorted(p for p in current_active if p in parent_active)
+
+      added_rows = sum(current_active[p] for p in added_files)
+      deleted_rows = sum(parent_active[p] for p in deleted_files)
+      current_total_rows = sum(current_active.values())
+      net_row_delta = current_total_rows - sum(parent_active.values())
+
+      return {
+          "added_files": added_files,
+          "deleted_files": deleted_files,
+          "existing_files": existing_files,
+          "added_rows": added_rows,
+          "deleted_rows": deleted_rows,
+          "net_row_delta": net_row_delta,
+          "current_total_rows": current_total_rows,
+      }
+tests: |
+  def test_computes_added_deleted_and_net_row_delta():
+      parent = [
+          {"file_path": "data/p0.parquet", "record_count": 1000, "status": "ADDED"},
+          {"file_path": "data/p1.parquet", "record_count": 500, "status": "EXISTING"},
+          {"file_path": "data/old.parquet", "record_count": 200, "status": "DELETED"},
+      ]
+      current = [
+          {"file_path": "data/p0.parquet", "record_count": 1000, "status": "existing"},
+          {"file_path": "data/p1.parquet", "record_count": 500, "status": "DELETED"},
+          {"file_path": "data/p2.parquet", "record_count": 750, "status": "added"},
+      ]
+      diff = diff_iceberg_manifests(parent, current)
+      assert diff == {
+          "added_files": ["data/p2.parquet"],
+          "deleted_files": ["data/p1.parquet"],
+          "existing_files": ["data/p0.parquet"],
+          "added_rows": 750,
+          "deleted_rows": 500,
+          "net_row_delta": 250,
+          "current_total_rows": 1750,
+      }
+
+
+  def test_compaction_rewrite_replaces_files_with_zero_row_delta():
+      parent = [
+          {"file_path": "data/s1.parquet", "record_count": 100, "status": "ADDED"},
+          {"file_path": "data/s2.parquet", "record_count": 150, "status": "ADDED"},
+      ]
+      current = [
+          {"file_path": "data/s1.parquet", "record_count": 100, "status": "DELETED"},
+          {"file_path": "data/s2.parquet", "record_count": 150, "status": "DELETED"},
+          {"file_path": "data/compacted.parquet", "record_count": 250, "status": "ADDED"},
+      ]
+      diff = diff_iceberg_manifests(parent, current)
+      assert diff["added_files"] == ["data/compacted.parquet"]
+      assert diff["deleted_files"] == ["data/s1.parquet", "data/s2.parquet"]
+      assert diff["net_row_delta"] == 0
+      assert diff["current_total_rows"] == 250
+
+
+  def test_invalid_status_or_duplicate_path_raises_value_error():
+      for bad in [
+          [{"file_path": "a.parquet", "record_count": 10, "status": "UNKNOWN"}],
+          [
+              {"file_path": "a.parquet", "record_count": 10, "status": "ADDED"},
+              {"file_path": "a.parquet", "record_count": 10, "status": "DELETED"},
+          ],
+      ]:
+          raised = False
+          try:
+              diff_iceberg_manifests(bad, [])
+          except ValueError:
+              raised = True
+          assert raised
+explanation: Separating active manifest entries (ADDED/EXISTING) from DELETED tombstones at each snapshot reveals exact data-file churn and distinguishes data appends from zero-row-delta file compactions.
+---
+
+Implement `diff_iceberg_manifests(parent_entries: list[dict[str, object]], current_entries: list[dict[str, object]]) -> dict[str, object]`.
+
+Requirements:
+
+- Validate each manifest entry has non-empty string `"file_path"`, non-negative `int` `"record_count"` (excluding `bool`), and `"status"` in `{"ADDED", "EXISTING", "DELETED"}` (case-insensitive). Reject duplicate `"file_path"` entries within the same manifest list with `ValueError`.
+- Resolve active files for each snapshot as entries whose normalized status is `"ADDED"` or `"EXISTING"` (`"DELETED"` entries are tombstones and already inactive).
+- Compare `parent_active` against `current_active` and return:
+  - `"added_files"`: sorted `list[str]` in `current_active` only
+  - `"deleted_files"`: sorted `list[str]` in `parent_active` only
+  - `"existing_files"`: sorted `list[str]` in both
+  - `"added_rows"`: total `record_count` across `added_files`
+  - `"deleted_rows"`: total `record_count` across `deleted_files`
+  - `"net_row_delta"`: `current_total_rows - sum(parent_active.values())`
+  - `"current_total_rows"`: total `record_count` across `current_active`

@@ -1,0 +1,149 @@
+---
+id: sql-63-retail-fk-orphan-and-cardinality-audit
+title: Foreign-Key Orphan and Cardinality Audit
+type: sql
+difficulty: beginner
+module: databases
+tags:
+  - foreign-keys
+  - data-quality
+  - retail
+datasets:
+  - retail_orders
+  - retail_customers
+  - retail_order_items
+  - retail_tracks
+prompt: 'Audit referential integrity across the three foreign-key edges in the retail schema (orders_to_customers, items_to_orders, items_to_tracks) using UNION ALL. For each edge return check_name, child_rows (total rows in the child table), orphan_rows (child rows whose FK has no matching parent), and unmatched_parent_rows (parent rows with zero matching child rows), ordered by check_name ASC.'
+starterCode: |
+  SELECT
+    'orders_to_customers' AS check_name,
+    (SELECT COUNT(*) FROM retail_orders) AS child_rows
+  -- Add orphan_rows, unmatched_parent_rows, and UNION ALL checks for items_to_orders and items_to_tracks
+  ;
+hints:
+  - 'For orphan_rows on orders_to_customers, count rows in retail_orders where NOT EXISTS (SELECT 1 FROM retail_customers c WHERE c.customer_id = o.customer_id).'
+  - 'For unmatched_parent_rows on items_to_tracks, count rows in retail_tracks where NOT EXISTS (SELECT 1 FROM retail_order_items oi WHERE oi.track_id = t.track_id).'
+  - 'Combine all three checks with UNION ALL and order the final output by check_name ASC.'
+expectedQuery: |
+  SELECT
+    'items_to_orders' AS check_name,
+    (SELECT COUNT(*) FROM retail_order_items) AS child_rows,
+    (
+      SELECT COUNT(*)
+      FROM retail_order_items oi
+      WHERE NOT EXISTS (
+        SELECT 1 FROM retail_orders o WHERE o.invoice_id = oi.invoice_id
+      )
+    ) AS orphan_rows,
+    (
+      SELECT COUNT(*)
+      FROM retail_orders o
+      WHERE NOT EXISTS (
+        SELECT 1 FROM retail_order_items oi WHERE oi.invoice_id = o.invoice_id
+      )
+    ) AS unmatched_parent_rows
+  UNION ALL
+  SELECT
+    'items_to_tracks' AS check_name,
+    (SELECT COUNT(*) FROM retail_order_items) AS child_rows,
+    (
+      SELECT COUNT(*)
+      FROM retail_order_items oi
+      WHERE NOT EXISTS (
+        SELECT 1 FROM retail_tracks t WHERE t.track_id = oi.track_id
+      )
+    ) AS orphan_rows,
+    (
+      SELECT COUNT(*)
+      FROM retail_tracks t
+      WHERE NOT EXISTS (
+        SELECT 1 FROM retail_order_items oi WHERE oi.track_id = t.track_id
+      )
+    ) AS unmatched_parent_rows
+  UNION ALL
+  SELECT
+    'orders_to_customers' AS check_name,
+    (SELECT COUNT(*) FROM retail_orders) AS child_rows,
+    (
+      SELECT COUNT(*)
+      FROM retail_orders o
+      WHERE NOT EXISTS (
+        SELECT 1 FROM retail_customers c WHERE c.customer_id = o.customer_id
+      )
+    ) AS orphan_rows,
+    (
+      SELECT COUNT(*)
+      FROM retail_customers c
+      WHERE NOT EXISTS (
+        SELECT 1 FROM retail_orders o WHERE o.customer_id = c.customer_id
+      )
+    ) AS unmatched_parent_rows
+  ORDER BY check_name ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    'items_to_orders' AS check_name,
+    (SELECT COUNT(*) FROM retail_order_items) AS child_rows,
+    (
+      SELECT COUNT(*)
+      FROM retail_order_items oi
+      WHERE NOT EXISTS (
+        SELECT 1 FROM retail_orders o WHERE o.invoice_id = oi.invoice_id
+      )
+    ) AS orphan_rows,
+    (
+      SELECT COUNT(*)
+      FROM retail_orders o
+      WHERE NOT EXISTS (
+        SELECT 1 FROM retail_order_items oi WHERE oi.invoice_id = o.invoice_id
+      )
+    ) AS unmatched_parent_rows
+  UNION ALL
+  SELECT
+    'items_to_tracks' AS check_name,
+    (SELECT COUNT(*) FROM retail_order_items) AS child_rows,
+    (
+      SELECT COUNT(*)
+      FROM retail_order_items oi
+      WHERE NOT EXISTS (
+        SELECT 1 FROM retail_tracks t WHERE t.track_id = oi.track_id
+      )
+    ) AS orphan_rows,
+    (
+      SELECT COUNT(*)
+      FROM retail_tracks t
+      WHERE NOT EXISTS (
+        SELECT 1 FROM retail_order_items oi WHERE oi.track_id = t.track_id
+      )
+    ) AS unmatched_parent_rows
+  UNION ALL
+  SELECT
+    'orders_to_customers' AS check_name,
+    (SELECT COUNT(*) FROM retail_orders) AS child_rows,
+    (
+      SELECT COUNT(*)
+      FROM retail_orders o
+      WHERE NOT EXISTS (
+        SELECT 1 FROM retail_customers c WHERE c.customer_id = o.customer_id
+      )
+    ) AS orphan_rows,
+    (
+      SELECT COUNT(*)
+      FROM retail_customers c
+      WHERE NOT EXISTS (
+        SELECT 1 FROM retail_orders o WHERE o.customer_id = c.customer_id
+      )
+    ) AS unmatched_parent_rows
+  ORDER BY check_name ASC;
+explanation: Analytical warehouses often omit enforced foreign keys for load speed, so pipeline tests use NOT EXISTS anti-joins to confirm zero orphan children and measure unused parent catalog rows.
+---
+
+Cloud analytical warehouses rarely enforce foreign-key constraints at write time, shifting referential integrity checks into post-load SQL audits.
+
+Audit the three foreign-key edges across `retail_customers`, `retail_orders`, `retail_order_items`, and `retail_tracks`:
+
+- `items_to_orders`: `retail_order_items.invoice_id -> retail_orders.invoice_id`
+- `items_to_tracks`: `retail_order_items.track_id -> retail_tracks.track_id`
+- `orders_to_customers`: `retail_orders.customer_id -> retail_customers.customer_id`
+
+Return `check_name`, `child_rows`, `orphan_rows`, and `unmatched_parent_rows` for all three edges using `UNION ALL`, ordered by `check_name ASC`.

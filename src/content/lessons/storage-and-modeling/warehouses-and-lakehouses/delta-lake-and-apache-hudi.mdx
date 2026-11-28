@@ -1,0 +1,300 @@
+---
+title: Delta Lake and Apache Hudi Internals
+description: Understand Delta Lake _delta_log JSON commits and checkpoints alongside Apache Hudi Copy-on-Write vs Merge-on-Read timelines and compaction.
+track: storage-and-modeling
+module: warehouses-and-lakehouses
+moduleNumber: 8
+order: 4
+difficulty: advanced
+estimatedMinutes: 20
+prerequisites:
+  - apache-iceberg-internals
+tags:
+  - delta-lake
+  - apache-hudi
+  - delta-log
+  - copy-on-write
+  - merge-on-read
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Apache Iceberg is not the only open ACID table format running over cloud Parquet storage. Databricks and Spark teams rely heavily on **Delta Lake**, while high-throughput CDC streaming teams often choose **Apache Hudi**. Interviewers and architecture reviews expect you to explain how Delta's sequential `_delta_log` differs from Iceberg's metadata tree, and why Hudi splits writes into **Copy-on-Write (CoW)** vs. **Merge-on-Read (MoR)** storage layouts.
+
+## Core idea
+
+### Delta Lake: `_delta_log` and Checkpoints
+
+Delta Lake records every table mutation as an ordered JSON commit inside `_delta_log/` (`00000000000000000000.json`, `00000000000000000001.json`, ...). Each commit contains atomic actions: `add` (new Parquet path + min/max stats), `remove` (tombstone path + deletion timestamp), `metaData`, and `protocol`.
+
+- **Checkpointing:** Every 10 commits (by default), Delta writes a compacted Parquet checkpoint (`000000...0010.checkpoint.parquet`) plus a `_last_checkpoint` JSON hint so readers jump straight to commit 10 and replay only commit 11 onward instead of parsing thousands of tiny JSON files.
+- **Optimistic Concurrency Control (OCC):** Two concurrent writers try to claim version `N + 1` via atomic cloud conditional put (or coordination service). One succeeds; the second checks whether the conflicting commit touched overlapping read predicates (`protocol`, `add/remove` in the same partition) and retries or fails cleanly.
+
+### Apache Hudi: Timeline, CoW, and MoR
+
+Apache Hudi maintains a chronological `.hoodie/` **timeline** transitioning every write through `requested -> inflight -> completed` instants, indexed natively by record keys (`Bloom` or `Bucket` indexes) for fast CDC upserts:
+
+| Format Mode                  | Write Path Behavior                                          | Read Path Behavior                                                                      | Best Fit                           |
+| :--------------------------- | :----------------------------------------------------------- | :-------------------------------------------------------------------------------------- | :--------------------------------- |
+| **Hudi Copy-on-Write (CoW)** | Rewrites whole affected Parquet files on every update/delete | Fast pure-Parquet read with zero log merging                                            | Batch updates, read-heavy BI       |
+| **Hudi Merge-on-Read (MoR)** | Appends tiny Avro delta log files beside base Parquet        | Readers merge base Parquet + Avro delta logs on the fly until **async compaction** runs | Minute-level streaming CDC upserts |
+
+```mermaid
+flowchart LR
+  Write["CDC Upsert Batch"] --> CoW["CoW: Rewrite affected base Parquet synchronously"]
+  Write --> MoR["MoR: Append Avro delta log fast"]
+  MoR -->|"Async Compaction"| Base["Merged Base Parquet"]
+  Delta["Delta Commit N+1"] --> Log["_delta_log/0000N+1.json (add/remove) + 10-commit Parquet checkpoint"]
+```
+
+## Worked example
+
+First, let's execute an idempotent Delta-style `MERGE` aggregation pattern in DuckDB SQL: merging December 2025 `retail_orders` + `retail_order_items` into an existing `target_daily_kpi` snapshot updates matching `(2025-12-04, USA)` rows from stale values while inserting new days and keeping untouched partitions intact:
+
+```sql
+WITH target_daily_kpi AS (
+  SELECT CAST('2025-12-04' AS DATE) AS order_date, 'USA' AS country, 1 AS orders, 1.98 AS revenue
+  UNION ALL
+  SELECT CAST('2025-11-29' AS DATE) AS order_date, 'Canada' AS country, 2 AS orders, 15.84 AS revenue
+),
+incoming_batch AS (
+  SELECT
+    CAST(o.invoice_at AS DATE) AS order_date,
+    o.billing_country AS country,
+    COUNT(DISTINCT o.invoice_id) AS orders,
+    ROUND(SUM(oi.unit_price * oi.quantity), 2) AS revenue
+  FROM retail_orders o
+  JOIN retail_order_items oi ON o.invoice_id = oi.invoice_id
+  WHERE o.invoice_at >= TIMESTAMP '2025-12-01'
+  GROUP BY 1, 2
+),
+merged_snapshot AS (
+  SELECT
+    COALESCE(b.order_date, t.order_date) AS order_date,
+    COALESCE(b.country, t.country) AS country,
+    COALESCE(b.orders, t.orders) AS orders,
+    COALESCE(b.revenue, t.revenue) AS revenue,
+    CASE
+      WHEN t.order_date IS NULL THEN 'INSERT'
+      WHEN b.order_date IS NOT NULL THEN 'UPDATE'
+      ELSE 'KEEP'
+    END AS merge_action
+  FROM target_daily_kpi t
+  FULL OUTER JOIN incoming_batch b
+    ON t.order_date = b.order_date AND t.country = b.country
+)
+SELECT * FROM merged_snapshot ORDER BY order_date, country;
+```
+
+DuckDB output:
+
+```text
+order_date | country  | orders | revenue | merge_action
+-----------+----------+--------+---------+-------------
+2025-11-29 | Canada   |      2 |   15.84 | KEEP
+2025-12-04 | USA      |      2 |    3.96 | UPDATE
+2025-12-05 | USA      |      1 |    3.96 | INSERT
+2025-12-06 | Canada   |      1 |    5.94 | INSERT
+2025-12-09 | Portugal |      1 |    8.91 | INSERT
+2025-12-14 | Finland  |      1 |   13.86 | INSERT
+2025-12-22 | India    |      1 |    1.99 | INSERT
+```
+
+Second, let's replay three simulated `_delta_log` JSON commit logs in Python to reconstruct the exact active file list at commit 2:
+
+```python
+delta_log = [
+    {"version": 0, "actions": [{"add": "part-000.parquet"}, {"add": "part-001.parquet"}]},
+    {"version": 1, "actions": [{"remove": "part-000.parquet"}, {"add": "part-002.parquet"}]},
+    {"version": 2, "actions": [{"add": "part-003.parquet"}]},
+]
+
+active_files: set[str] = set()
+for commit in delta_log:
+    for action in commit["actions"]:
+        if "add" in action:
+            active_files.add(action["add"])
+        if "remove" in action:
+            active_files.discard(action["remove"])
+
+print("active_at_v2:", sorted(active_files))
+```
+
+Python output:
+
+```text
+active_at_v2: ['part-001.parquet', 'part-002.parquet', 'part-003.parquet']
+```
+
+Key mechanics explained:
+
+- `COALESCE(b.orders, t.orders)` inside `FULL OUTER JOIN`: mirrors Delta `MERGE INTO ... WHEN MATCHED THEN UPDATE ... WHEN NOT MATCHED THEN INSERT` so re-running the identical December batch produces the exact same `UPDATE`/`INSERT` output every time.
+- `_delta_log` state reconstruction: replaying `add` and `remove` actions yields the deterministic file snapshot without scanning storage folders.
+- Notice `part-000.parquet` remains physically on disk after version 1 (`remove` is strictly logical metadata) until `VACUUM` sweeps expired tombstones.
+
+## Common mistakes
+
+- **Running Hudi Merge-on-Read without scheduling async compaction:** Symptom: thousands of small Avro delta logs pile up beside base Parquet files, causing BI queries to crawl as readers merge deltas on every scan. Fix: configure scheduled async compaction (or switch to Copy-on-Write if read latency beats write speed).
+- **Performing `MERGE INTO` without a partition filter on a 10 TB Delta table:** Symptom: Delta scans the entire 10 TB target table to check if any historical row matches today's 50,000 incoming updates. Fix: include static or dynamic partition bounds (`AND target.order_date >= CURRENT_DATE - 7`) in the `MERGE ON` predicate, or enable **Deletion Vectors** (Delta Lake 2.3+) to mark deleted rows with lightweight bitmaps instead of rewriting whole files.
+- **Sharing a single S3 bucket across concurrent Delta writers without multi-cluster commit locking:** Symptom: S3 lacks native multi-object atomic rename, so two independent Spark/Polars processes blindly overwrite `000005.json` and corrupt the log. Fix: use Delta's DynamoDB / Unity Catalog / conditional-put log store when writing concurrently on S3.
+- **Disabling Delta checkpoints (`checkpointInterval` set too high):** Symptom: querying a table after 25,000 streaming commits takes minutes just parsing 25,000 sequential JSON files before touching a single Parquet row. Fix: keep frequent Parquet checkpoints (every 10 commits by default) intact.
+
+## Practice
+
+Build idempotent `MERGE` upserts and inspect lakehouse transaction logs across these SQL and Python problems:
+
+- <a href={withBase('/problems/sql-97-retail-delta-merge-idempotent-agg/')}>Implement Idempotent Daily Retail Merge Logic in DuckDB</a>: combine incremental batches with existing snapshots without
+  duplicating totals.
+- <a href={withBase('/problems/py-36-iceberg-snapshot-manifest-diff/')}>Diff Apache Iceberg Snapshot Manifests in Python</a>: compare snapshot file tracking across table commits.
+- <a href={withBase('/problems/py-37-delta-log-vacuum-retention/')}>Compute Safe Delta Lake VACUUM Candidates in Python</a>: parse `_delta_log` `add` and `remove` actions against retention cutoffs.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="lakehouse-delta-hudi"
+  questions={[
+    {
+      id: 'q1-delta-checkpoints',
+      prompt: 'Why does Delta Lake periodically write Parquet checkpoint files inside _delta_log/?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'To store row-level user passwords.',
+          explanation: 'Checkpoints store table metadata and active file lists, not credentials.',
+        },
+        {
+          label: 'B',
+          text: 'So readers jump straight to the latest checkpoint state instead of replaying thousands of sequential JSON commit files from version 0.',
+          explanation: 'Compacting file actions into a Parquet checkpoint keeps metadata planning fast even after tens of thousands of commits.',
+        },
+        {
+          label: 'C',
+          text: 'To automatically delete all older Parquet data files.',
+          explanation: 'Old data files stay until VACUUM removes unreferenced files.',
+        },
+        {
+          label: 'D',
+          text: 'To convert Delta tables into Hudi Avro logs.',
+          explanation: 'Checkpoints stay strictly inside Delta _delta_log format.',
+        },
+      ],
+    },
+    {
+      id: 'q2-hudi-cow-vs-mor',
+      prompt: 'When does Apache Hudi Merge-on-Read (MoR) outperform Copy-on-Write (CoW)?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'High-frequency streaming CDC upserts where rewriting entire base Parquet files on every micro-batch would create severe write amplification.',
+          explanation: 'MoR appends lightweight Avro delta logs fast and defers expensive Parquet rewrites to asynchronous compaction.',
+        },
+        {
+          label: 'B',
+          text: 'Append-only annual batch snapshots with zero updates.',
+          explanation: 'Append-only data has no update amplification; CoW or Iceberg is simpler.',
+        },
+        {
+          label: 'C',
+          text: 'When you want zero compaction jobs ever.',
+          explanation: 'MoR specifically depends on scheduled async compaction to keep read merging bounded.',
+        },
+        {
+          label: 'D',
+          text: 'When readers forbid Avro log merging.',
+          explanation: 'MoR readers merge base Parquet + Avro deltas on the fly.',
+        },
+      ],
+    },
+    {
+      id: 'q3-delta-remove-semantics',
+      prompt: 'When a Delta Lake DELETE or MERGE commit writes a remove action for part-000.parquet into 000001.json, what happens immediately?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'part-000.parquet is permanently erased from S3 within milliseconds.',
+          explanation: 'Immediate deletion would break concurrent readers and time travel.',
+        },
+        {
+          label: 'B',
+          text: 'Version 0 becomes unreadable forever.',
+          explanation: 'Version 0 remains readable via time travel while part-000.parquet stays on disk.',
+        },
+        {
+          label: 'C',
+          text: 'Current readers skip part-000.parquet logically while the file remains physically on object storage for time travel until VACUUM sweeps it.',
+          explanation: 'Logical tombstones give atomic isolation and time travel without blocking active queries.',
+        },
+        {
+          label: 'D',
+          text: 'Delta rewrites every other partition in the table.',
+          explanation: 'Only modified files receive remove/add metadata entries.',
+        },
+      ],
+    },
+    {
+      id: 'q4-merge-partition-filter',
+      prompt: 'How can you prevent a Delta MERGE statement from scanning every historical partition of a multi-terabyte table?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Drop all primary keys from the source.',
+          explanation: 'Dropping keys hurts match selectivity.',
+        },
+        {
+          label: 'B',
+          text: 'Replace MERGE with SELECT *.',
+          explanation: 'SELECT * still reads all columns.',
+        },
+        {
+          label: 'C',
+          text: 'Disable checkpoint files.',
+          explanation: 'Disabling checkpoints slows metadata resolution.',
+        },
+        {
+          label: 'D',
+          text: 'Add explicit target partition predicates (such as date range bounds) inside the MERGE ON condition.',
+          explanation: 'Partition predicates prune untouched historical directories before scanning rows for matches.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (checkpoints avoid replaying every JSON commit), 2-A (MoR lowers streaming CDC write amplification), 3-C (remove is
+    logical until VACUUM runs), 4-D (partition filters prune MERGE scans).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'delta-io/delta: Delta Transaction Log Protocol',
+      url: 'https://github.com/delta-io/delta/blob/master/PROTOCOL.md',
+      note: 'Specification for _delta_log JSON actions, checkpoints, deletion vectors, and optimistic concurrency.',
+    },
+    {
+      title: 'apache/hudi: Table Types (Copy-on-Write vs. Merge-on-Read)',
+      url: 'https://hudi.apache.org/docs/table_types/',
+      note: 'Official Hudi documentation comparing CoW and MoR storage layouts, timelines, and compaction.',
+    },
+    {
+      title: 'data-engineering-community/data-engineering-wiki: Lakehouse Table Formats',
+      url: 'https://github.com/data-engineering-community/data-engineering-wiki',
+      note: 'Practical architectural comparison of Iceberg, Delta Lake, and Apache Hudi.',
+    },
+  ]}
+/>

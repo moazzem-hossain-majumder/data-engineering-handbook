@@ -1,0 +1,184 @@
+---
+id: py-34-scd2-dataframe-merge
+title: Merge Slowly Changing Dimension Type 2 Snapshots in Pandas
+type: python
+difficulty: intermediate
+module: data-modeling
+tags:
+  - scd2
+  - pandas
+  - dimensional-modeling
+  - data-modeling
+prompt: Implement apply_scd2_merge(dim_df, incoming_records, key_col, attr_cols) in pandas to close modified active rows, append new Type 2 versions, insert brand-new keys, and leave unchanged and historical rows intact.
+starterCode: |
+  import pandas as pd
+
+
+  def apply_scd2_merge(
+      dim_df: pd.DataFrame,
+      incoming_records: list[dict[str, object]],
+      key_col: str,
+      attr_cols: list[str],
+  ) -> pd.DataFrame:
+      # Preserve closed history, expire changed current rows (valid_to, is_current=False), and add new versions
+      raise NotImplementedError
+hints:
+  - 'Separate dim_df into historical rows (is_current == False) and current active rows (is_current == True) keyed by key_col.'
+  - 'Compare tracked attr_cols values (treating NaN/None as equal with pd.isna) between current row and incoming record.'
+  - 'When attributes changed, set valid_to = rec["as_of_date"] and is_current = False on the old row, then append a new row with valid_from = rec["as_of_date"], valid_to = None, is_current = True.'
+solution: |
+  import pandas as pd
+
+
+  def _vals_equal(a: object, b: object) -> bool:
+      if pd.isna(a) and pd.isna(b):
+          return True
+      if pd.isna(a) or pd.isna(b):
+          return False
+      return a == b
+
+
+  def apply_scd2_merge(
+      dim_df: pd.DataFrame,
+      incoming_records: list[dict[str, object]],
+      key_col: str,
+      attr_cols: list[str],
+  ) -> pd.DataFrame:
+      cols = [key_col, *attr_cols, "valid_from", "valid_to", "is_current"]
+
+      incoming_by_key: dict[object, dict[str, object]] = {}
+      for rec in incoming_records:
+          key = rec[key_col]
+          if key in incoming_by_key:
+              raise ValueError(f"Duplicate incoming key: {key!r}")
+          if "as_of_date" not in rec:
+              raise ValueError(f"Incoming record for {key!r} missing 'as_of_date'")
+          incoming_by_key[key] = rec
+
+      output_rows: list[dict[str, object]] = []
+      current_by_key: dict[object, dict[str, object]] = {}
+
+      for row in dim_df.to_dict(orient="records"):
+          norm_row = {col: row[col] for col in cols}
+          norm_row["is_current"] = bool(norm_row["is_current"])
+          if norm_row["is_current"]:
+              key = norm_row[key_col]
+              if key in current_by_key:
+                  raise ValueError(f"Multiple active SCD2 rows for key {key!r}")
+              current_by_key[key] = norm_row
+          else:
+              output_rows.append(norm_row)
+
+      for key, cur_row in current_by_key.items():
+          if key not in incoming_by_key:
+              output_rows.append(cur_row)
+              continue
+
+          rec = incoming_by_key[key]
+          changed = any(
+              not _vals_equal(cur_row[col], rec.get(col))
+              for col in attr_cols
+          )
+          if not changed:
+              output_rows.append(cur_row)
+          else:
+              as_of = str(rec["as_of_date"])
+              closed_row = dict(cur_row)
+              closed_row["valid_to"] = as_of
+              closed_row["is_current"] = False
+              output_rows.append(closed_row)
+
+              new_row = {col: rec.get(col) for col in attr_cols}
+              new_row[key_col] = key
+              new_row["valid_from"] = as_of
+              new_row["valid_to"] = None
+              new_row["is_current"] = True
+              output_rows.append(new_row)
+
+      for key, rec in incoming_by_key.items():
+          if key not in current_by_key:
+              new_row = {col: rec.get(col) for col in attr_cols}
+              new_row[key_col] = key
+              new_row["valid_from"] = str(rec["as_of_date"])
+              new_row["valid_to"] = None
+              new_row["is_current"] = True
+              output_rows.append(new_row)
+
+      result = pd.DataFrame(output_rows, columns=cols)
+      if not result.empty:
+          result = result.sort_values(
+              [key_col, "valid_from", "is_current"],
+              ascending=[True, True, True],
+          ).reset_index(drop=True)
+      return result
+tests: |
+  import pandas as pd
+
+
+  def test_scd2_merge_closes_changed_keeps_unchanged_and_inserts_new():
+      dim_df = pd.DataFrame(
+          [
+              {"customer_id": "c1", "tier": "free", "city": "NYC", "valid_from": "2026-01-01", "valid_to": None, "is_current": True},
+              {"customer_id": "c2", "tier": "pro", "city": "LA", "valid_from": "2026-01-01", "valid_to": None, "is_current": True},
+              {"customer_id": "c2", "tier": "free", "city": "LA", "valid_from": "2025-11-01", "valid_to": "2026-01-01", "is_current": False},
+          ]
+      )
+      incoming = [
+          {"customer_id": "c1", "tier": "pro", "city": "NYC", "as_of_date": "2026-02-01"},
+          {"customer_id": "c2", "tier": "pro", "city": "LA", "as_of_date": "2026-02-01"},
+          {"customer_id": "c3", "tier": "free", "city": "Boston", "as_of_date": "2026-02-01"},
+      ]
+      out = apply_scd2_merge(dim_df, incoming, key_col="customer_id", attr_cols=["tier", "city"])
+      assert len(out) == 5
+
+      c1_rows = out[out["customer_id"] == "c1"].to_dict(orient="records")
+      assert len(c1_rows) == 2
+      assert c1_rows[0]["tier"] == "free"
+      assert c1_rows[0]["valid_to"] == "2026-02-01"
+      assert c1_rows[0]["is_current"] is False
+      assert c1_rows[1]["tier"] == "pro"
+      assert c1_rows[1]["valid_from"] == "2026-02-01"
+      assert pd.isna(c1_rows[1]["valid_to"])
+      assert c1_rows[1]["is_current"] is True
+
+      c2_current = out[(out["customer_id"] == "c2") & (out["is_current"])].iloc[0]
+      assert c2_current["valid_from"] == "2026-01-01"
+
+      c3_rows = out[out["customer_id"] == "c3"].to_dict(orient="records")
+      assert len(c3_rows) == 1
+      assert c3_rows[0]["city"] == "Boston"
+      assert c3_rows[0]["is_current"] is True
+
+
+  def test_rejects_duplicate_incoming_or_active_keys():
+      dim_df = pd.DataFrame(
+          [{"customer_id": "c1", "tier": "free", "valid_from": "2026-01-01", "valid_to": None, "is_current": True}]
+      )
+      raised = False
+      try:
+          apply_scd2_merge(
+              dim_df,
+              [
+                  {"customer_id": "c1", "tier": "pro", "as_of_date": "2026-02-01"},
+                  {"customer_id": "c1", "tier": "vip", "as_of_date": "2026-02-01"},
+              ],
+              key_col="customer_id",
+              attr_cols=["tier"],
+          )
+      except ValueError:
+          raised = True
+      assert raised
+explanation: Expiring the previous active version with valid_to and is_current=False while keeping unchanged active rows untouched preserves point-in-time historical truth without generating spurious duplicate versions.
+---
+
+Implement `apply_scd2_merge(dim_df: pd.DataFrame, incoming_records: list[dict[str, object]], key_col: str, attr_cols: list[str]) -> pd.DataFrame`.
+
+Requirements:
+
+- `dim_df` has columns `[key_col, *attr_cols, "valid_from", "valid_to", "is_current"]`. Raise `ValueError` if `dim_df` contains multiple active (`is_current == True`) rows for the same `key_col`, or if `incoming_records` contains duplicate keys or lacks `"as_of_date"`.
+- Preserve all already-closed historical rows (`is_current == False`) and all active rows whose key is absent from `incoming_records`.
+- For active keys present in `incoming_records`:
+  - If all `attr_cols` match (treating `None`/`NaN` values as equal), keep the existing active row unchanged.
+  - If any attribute in `attr_cols` differs, close the prior active row (`valid_to = rec["as_of_date"]`, `is_current = False`) and insert a new active version (`valid_from = rec["as_of_date"]`, `valid_to = None`, `is_current = True`).
+- For brand-new keys in `incoming_records`, insert a new active row (`valid_from = rec["as_of_date"]`, `valid_to = None`, `is_current = True`).
+- Return a DataFrame with columns `[key_col, *attr_cols, "valid_from", "valid_to", "is_current"]` sorted ascending by `[key_col, "valid_from", "is_current"]` with a reset integer index.

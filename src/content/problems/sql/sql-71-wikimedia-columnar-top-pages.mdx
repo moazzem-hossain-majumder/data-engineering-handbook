@@ -1,0 +1,56 @@
+---
+id: sql-71-wikimedia-columnar-top-pages
+title: Columnar Projection Top Wikipedia Pages
+type: sql
+difficulty: beginner
+module: file-formats-and-storage
+tags:
+  - columnar
+  - projection-pushdown
+  - wikimedia
+datasets:
+  - wikimedia_pageviews
+prompt: "Query wikimedia_pageviews using only page_title and views (skipping hour_utc, project, and response_bytes via columnar projection). Exclude page_title IN ('Main_Page', '-'), aggregate across editions by page_title to compute edition_rows and total_views, and return the top 15 pages ordered by total_views DESC, page_title ASC."
+starterCode: |
+  SELECT
+    page_title,
+    SUM(views) AS total_views
+  FROM wikimedia_pageviews
+  -- Exclude 'Main_Page' and '-', add edition_rows = COUNT(*), and limit to top 15
+  GROUP BY page_title;
+hints:
+  - "Filter with WHERE page_title NOT IN ('Main_Page', '-')."
+  - 'Aggregate COUNT(*) AS edition_rows and SUM(views) AS total_views grouped by page_title.'
+  - 'Order by total_views DESC, page_title ASC and apply LIMIT 15.'
+expectedQuery: |
+  SELECT
+    page_title,
+    COUNT(*) AS edition_rows,
+    SUM(views) AS total_views
+  FROM wikimedia_pageviews
+  WHERE page_title NOT IN ('Main_Page', '-')
+  GROUP BY page_title
+  ORDER BY total_views DESC, page_title ASC
+  LIMIT 15;
+orderByMatters: true
+solution: |
+  SELECT
+    page_title,
+    COUNT(*) AS edition_rows,
+    SUM(views) AS total_views
+  FROM wikimedia_pageviews
+  WHERE page_title NOT IN ('Main_Page', '-')
+  GROUP BY page_title
+  ORDER BY total_views DESC, page_title ASC
+  LIMIT 15;
+explanation: Parquet stores each column in separate byte chunks, so selecting only page_title and views lets DuckDB skip reading hour_utc, project, and response_bytes entirely.
+---
+
+In Parquet files, projection pushdown ensures the query engine reads only the column chunks named in your SQL statement. Skipping unused columns (`hour_utc`, `project`, `response_bytes`) slashes disk and network I/O.
+
+Query `wikimedia_pageviews`:
+
+1. Exclude `page_title IN ('Main_Page', '-')`.
+2. Group by `page_title`, summing `views` across desktop (`en`) and mobile (`en.m`) editions.
+
+Return the top 15 pages with `page_title`, `edition_rows`, and `total_views`, ordered by `total_views DESC, page_title ASC`.

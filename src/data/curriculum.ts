@@ -194,7 +194,7 @@ export const MODULES: ModuleSpec[] = [
     trackSlug: 'storage-and-modeling',
     prerequisites: ['Module 4'],
     targetLessons: 8,
-    targetProblems: 15,
+    targetProblems: 16,
     summary:
       'Understand OLTP vs OLAP engines, Postgres MVCC and isolation levels, B-tree vs LSM indexes, replication, CDC, and NoSQL families.',
     topics: [
@@ -215,7 +215,7 @@ export const MODULES: ModuleSpec[] = [
     trackSlug: 'storage-and-modeling',
     prerequisites: ['Module 4'],
     targetLessons: 6,
-    targetProblems: 15,
+    targetProblems: 11,
     summary:
       'Choose between CSV, JSON, Avro, Parquet, and ORC; apply predicate pushdown, Zstd compression, and avoid small-file storms.',
     topics: [
@@ -236,7 +236,7 @@ export const MODULES: ModuleSpec[] = [
     trackSlug: 'storage-and-modeling',
     prerequisites: ['Module 4', 'Module 5'],
     targetLessons: 8,
-    targetProblems: 25,
+    targetProblems: 29,
     summary:
       'Design Kimball star schemas, grain-first fact tables, SCD Types 0 to 6, Data Vault 2.0, cumulative tables, and One Big Table tradeoffs.',
     topics: [
@@ -257,7 +257,7 @@ export const MODULES: ModuleSpec[] = [
     trackSlug: 'storage-and-modeling',
     prerequisites: ['Module 6', 'Module 7'],
     targetLessons: 6,
-    targetProblems: 10,
+    targetProblems: 17,
     summary:
       'Compare BigQuery, Snowflake, Redshift, and Databricks alongside Iceberg, Delta Lake, Hudi, time travel, and medallion layouts.',
     topics: ['cloud warehouses', 'Iceberg, Delta, Hudi', 'time travel', 'medallion', 'catalogs'],

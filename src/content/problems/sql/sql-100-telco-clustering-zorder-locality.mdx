@@ -1,0 +1,83 @@
+---
+id: sql-100-telco-clustering-zorder-locality
+title: Liquid Clustering Locality and Charge Spread Audit
+type: sql
+difficulty: advanced
+module: warehouses-and-lakehouses
+tags:
+  - clustering
+  - zorder
+  - data-skipping
+  - telco
+datasets:
+  - telco_customer_churn
+prompt: "Evaluate multi-dimensional clustering locality on telco_customer_churn across (contract_type, internet_service, tenure_band) where tenure_band is '01_0-12m' (tenure_months <= 12), '02_13-36m' (13..36), or '03_37m+' (>= 37). For each cluster block return contract_type, internet_service, tenure_band, cluster_rows (COUNT(*)), min_monthly (MIN(monthly_charges)), max_monthly (MAX(monthly_charges)), charge_spread (ROUND(MAX(monthly_charges) - MIN(monthly_charges), 2)), and churn_pct (ROUND(100.0 * COUNT(*) FILTER (WHERE churned) / COUNT(*), 2)), ordered by contract_type ASC, internet_service ASC, tenure_band ASC."
+starterCode: |
+  SELECT
+    contract_type,
+    internet_service,
+    CASE
+      WHEN tenure_months <= 12 THEN '01_0-12m'
+      WHEN tenure_months <= 36 THEN '02_13-36m'
+      ELSE '03_37m+'
+    END AS tenure_band,
+    COUNT(*) AS cluster_rows
+  FROM telco_customer_churn
+  -- Add min_monthly, max_monthly, charge_spread, and churn_pct
+  GROUP BY contract_type, internet_service, tenure_band;
+hints:
+  - 'Compute MIN(monthly_charges) AS min_monthly, MAX(monthly_charges) AS max_monthly, and ROUND(MAX(monthly_charges) - MIN(monthly_charges), 2) AS charge_spread.'
+  - 'Compute ROUND(100.0 * COUNT(*) FILTER (WHERE churned) / COUNT(*), 2) AS churn_pct.'
+  - 'Order by contract_type ASC, internet_service ASC, tenure_band ASC.'
+expectedQuery: |
+  SELECT
+    contract_type,
+    internet_service,
+    CASE
+      WHEN tenure_months <= 12 THEN '01_0-12m'
+      WHEN tenure_months <= 36 THEN '02_13-36m'
+      ELSE '03_37m+'
+    END AS tenure_band,
+    COUNT(*) AS cluster_rows,
+    MIN(monthly_charges) AS min_monthly,
+    MAX(monthly_charges) AS max_monthly,
+    ROUND(MAX(monthly_charges) - MIN(monthly_charges), 2) AS charge_spread,
+    ROUND(100.0 * COUNT(*) FILTER (WHERE churned) / COUNT(*), 2) AS churn_pct
+  FROM telco_customer_churn
+  GROUP BY contract_type, internet_service, tenure_band
+  ORDER BY contract_type ASC, internet_service ASC, tenure_band ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    contract_type,
+    internet_service,
+    CASE
+      WHEN tenure_months <= 12 THEN '01_0-12m'
+      WHEN tenure_months <= 36 THEN '02_13-36m'
+      ELSE '03_37m+'
+    END AS tenure_band,
+    COUNT(*) AS cluster_rows,
+    MIN(monthly_charges) AS min_monthly,
+    MAX(monthly_charges) AS max_monthly,
+    ROUND(MAX(monthly_charges) - MIN(monthly_charges), 2) AS charge_spread,
+    ROUND(100.0 * COUNT(*) FILTER (WHERE churned) / COUNT(*), 2) AS churn_pct
+  FROM telco_customer_churn
+  GROUP BY contract_type, internet_service, tenure_band
+  ORDER BY contract_type ASC, internet_service ASC, tenure_band ASC;
+explanation: Multi-column clustering (Z-order or Liquid Clustering) co-locates correlated attributes so each file holds tight min/max monthly_charges bands, maximizing Parquet zone-map file skipping.
+---
+
+Z-ordering and Liquid Clustering co-locate rows along multiple filter keys (`contract_type`, `internet_service`, `tenure_band`) so correlated numeric columns (`monthly_charges`) exhibit tight min/max file boundaries.
+
+Group `telco_customer_churn` by `(contract_type, internet_service, tenure_band)` (`'01_0-12m'`, `'02_13-36m'`, `'03_37m+'`) and return:
+
+- `contract_type`
+- `internet_service`
+- `tenure_band`
+- `cluster_rows`: `COUNT(*)`
+- `min_monthly`: `MIN(monthly_charges)`
+- `max_monthly`: `MAX(monthly_charges)`
+- `charge_spread`: `ROUND(MAX(monthly_charges) - MIN(monthly_charges), 2)`
+- `churn_pct`: `ROUND(100.0 * COUNT(*) FILTER (WHERE churned) / COUNT(*), 2)`
+
+Order by `contract_type ASC, internet_service ASC, tenure_band ASC`.

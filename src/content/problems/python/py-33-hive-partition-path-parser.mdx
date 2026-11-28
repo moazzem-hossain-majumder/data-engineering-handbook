@@ -1,0 +1,144 @@
+---
+id: py-33-hive-partition-path-parser
+title: Parse Hive Partition URIs and Prune by Predicates
+type: python
+difficulty: beginner
+module: file-formats-and-storage
+tags:
+  - hive-partitioning
+  - partition-pruning
+  - object-storage
+  - uri-parsing
+prompt: Implement parse_hive_partitions(uri) to extract Hive key=value partition segments into a dict and prune_hive_uris(uris, predicates) to return only URIs matching equality and range partition filters.
+starterCode: |
+  def parse_hive_partitions(uri: str) -> dict[str, str]:
+      # Extract key=value directory segments from a Hive-partitioned object URI
+      raise NotImplementedError
+
+
+  def prune_hive_uris(
+      uris: list[str],
+      predicates: list[tuple[str, str, object]],
+  ) -> list[str]:
+      # Keep URIs whose parsed Hive partitions satisfy every (col, op, value) predicate
+      raise NotImplementedError
+hints:
+  - 'Split uri on "/" and inspect segments containing "=" (after stripping any scheme/authority prefix), splitting once with seg.split("=", 1).'
+  - 'In prune_hive_uris, if a URI lacks the constrained partition key, treat it as non-matching (return False).'
+  - 'Support operators "=", "!=", "<", "<=", ">", ">=" (string comparisons) and "in" (membership in value collection), raising ValueError on unsupported operators.'
+solution: |
+  def parse_hive_partitions(uri: str) -> dict[str, str]:
+      if not isinstance(uri, str) or not uri.strip():
+          raise ValueError("uri must be a non-empty string")
+
+      cleaned = uri.strip()
+      if "://" in cleaned:
+          _, cleaned = cleaned.split("://", 1)
+
+      partitions: dict[str, str] = {}
+      segments = [seg for seg in cleaned.split("/") if seg]
+      for seg in segments:
+          if "=" not in seg:
+              continue
+          key, val = seg.split("=", 1)
+          key = key.strip()
+          if not key:
+              raise ValueError(f"Empty partition key in segment {seg!r}")
+          if key in partitions:
+              raise ValueError(f"Duplicate partition key {key!r} in URI {uri!r}")
+          partitions[key] = val
+      return partitions
+
+
+  def _matches_predicate(actual: str, op: str, target: object) -> bool:
+      if op == "=":
+          return actual == str(target)
+      if op == "!=":
+          return actual != str(target)
+      if op == "<":
+          return actual < str(target)
+      if op == "<=":
+          return actual <= str(target)
+      if op == ">":
+          return actual > str(target)
+      if op == ">=":
+          return actual >= str(target)
+      if op == "in":
+          if isinstance(target, (str, bytes)) or not hasattr(target, "__iter__"):
+              raise ValueError(f"'in' predicate requires an iterable of strings, got {target!r}")
+          return actual in {str(item) for item in target}
+      raise ValueError(f"Unsupported partition predicate operator: {op!r}")
+
+
+  def prune_hive_uris(
+      uris: list[str],
+      predicates: list[tuple[str, str, object]],
+  ) -> list[str]:
+      valid_ops = {"=", "!=", "<", "<=", ">", ">=", "in"}
+      for col, op, _ in predicates:
+          if not col or op not in valid_ops:
+              raise ValueError(f"Invalid predicate ({col!r}, {op!r})")
+
+      matched: list[str] = []
+      for uri in uris:
+          parts = parse_hive_partitions(uri)
+          keep = True
+          for col, op, target in predicates:
+              if col not in parts:
+                  keep = False
+                  break
+              if not _matches_predicate(parts[col], op, target):
+                  keep = False
+                  break
+          if keep:
+              matched.append(uri)
+      return matched
+tests: |
+  def test_parse_hive_partitions_extracts_ordered_key_values():
+      uri = "s3://lake-bucket/events/year=2024/month=01/day=15/part-0.parquet"
+      assert parse_hive_partitions(uri) == {
+          "year": "2024",
+          "month": "01",
+          "day": "15",
+      }
+      assert parse_hive_partitions("s3://lake-bucket/raw/events.parquet") == {}
+
+
+  def test_prune_hive_uris_applies_equality_range_and_in_filters():
+      uris = [
+          "s3://bucket/events/year=2024/month=01/day=14/part-0.parquet",
+          "s3://bucket/events/year=2024/month=01/day=15/part-0.parquet",
+          "s3://bucket/events/year=2024/month=02/day=01/part-0.parquet",
+          "s3://bucket/events/year=2023/month=12/day=31/part-0.parquet",
+          "s3://bucket/events/year=2024/part-missing-month.parquet",
+      ]
+      pruned = prune_hive_uris(
+          uris,
+          [
+              ("year", "=", "2024"),
+              ("month", "in", ["01", "02"]),
+              ("day", ">=", "15"),
+          ],
+      )
+      assert pruned == [
+          "s3://bucket/events/year=2024/month=01/day=15/part-0.parquet",
+      ]
+
+      range_pruned = prune_hive_uris(
+          uris,
+          [("year", "=", "2024"), ("month", ">=", "01"), ("month", "<=", "02")],
+      )
+      assert len(range_pruned) == 3
+explanation: Encoding partition columns directly into object prefixes allows query engines to discard non-matching directories before issuing any remote Parquet footer reads.
+---
+
+Implement `parse_hive_partitions(uri: str) -> dict[str, str]` and `prune_hive_uris(uris: list[str], predicates: list[tuple[str, str, object]]) -> list[str]`.
+
+Requirements:
+
+- `parse_hive_partitions(uri)`:
+  - Raise `ValueError` for blank URIs, segments with an empty key (`"=value"`), or duplicate partition keys in the same URI.
+  - Extract all `key=value` path segments after the optional `scheme://` prefix, splitting once on `"="`, and return `{key: value}` preserving segment order.
+- `prune_hive_uris(uris, predicates)`:
+  - Each predicate is `(col, op, target)` where `op` is one of `"="`, `"!="`, `"<"`, `"<="`, `">"`, `">="`, or `"in"` (raise `ValueError` on invalid operators or non-iterable `"in"` targets).
+  - Return only URIs (in input order) that contain every predicated partition key and satisfy all predicates under lexicographical string comparison (or set membership for `"in"`).

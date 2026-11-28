@@ -1,0 +1,120 @@
+---
+id: mod-01-oltp-retail-3nf
+title: Normalize Retail Order Exports into 3NF OLTP Tables
+type: modeling
+difficulty: beginner
+module: databases
+tags:
+  - 3nf
+  - normalization
+  - oltp
+  - postgresql
+  - constraints
+datasets:
+  - retail_customers
+  - retail_orders
+  - retail_order_items
+  - retail_tracks
+prompt: 'Normalize a flat digital music store order export into Third Normal Form (3NF) OLTP tables with explicit primary keys, foreign keys, and check constraints to eliminate insertion, update, and deletion anomalies.'
+starterCode: |
+  -- Flat source columns:
+  -- invoice_id, invoice_at, customer_id, first_name, last_name, city, state, country,
+  -- support_rep_id, billing_city, billing_country, invoice_line_id, track_id,
+  -- track_name, album_id, album_title, artist_id, artist_name, genre_name,
+  -- media_type, milliseconds, bytes, line_unit_price, catalog_unit_price, quantity
+
+  CREATE TABLE artists (
+    ...
+  );
+
+  CREATE TABLE albums (
+    ...
+  );
+
+  CREATE TABLE tracks (
+    ...
+  );
+
+  CREATE TABLE customers (
+    ...
+  );
+
+  CREATE TABLE invoices (
+    ...
+  );
+
+  CREATE TABLE invoice_lines (
+    ...
+  );
+hints:
+  - 'Separate repeating catalog hierarchies (artists -> albums -> tracks) into distinct tables so updating an artist name modifies one row instead of every past order line.'
+  - 'Keep customer contact attributes (city, country) on customers while retaining billing_city and billing_country on invoices as historical point-of-sale billing snapshots.'
+  - 'Store catalog unit_price on tracks and transaction unit_price on invoice_lines with CHECK constraints (quantity > 0, unit_price >= 0) so catalog price edits do not rewrite historical receipts.'
+solution: |
+  CREATE TABLE artists (
+    artist_id BIGINT PRIMARY KEY,
+    artist_name VARCHAR(200) NOT NULL
+  );
+
+  CREATE TABLE albums (
+    album_id BIGINT PRIMARY KEY,
+    artist_id BIGINT NOT NULL REFERENCES artists(artist_id),
+    album_title VARCHAR(250) NOT NULL
+  );
+
+  CREATE TABLE tracks (
+    track_id BIGINT PRIMARY KEY,
+    album_id BIGINT NOT NULL REFERENCES albums(album_id),
+    track_name VARCHAR(250) NOT NULL,
+    genre_name VARCHAR(120) NOT NULL,
+    media_type VARCHAR(120) NOT NULL,
+    milliseconds BIGINT NOT NULL CHECK (milliseconds > 0),
+    bytes BIGINT CHECK (bytes >= 0),
+    unit_price NUMERIC(10, 2) NOT NULL CHECK (unit_price >= 0)
+  );
+
+  CREATE TABLE customers (
+    customer_id BIGINT PRIMARY KEY,
+    first_name VARCHAR(100) NOT NULL,
+    last_name VARCHAR(100) NOT NULL,
+    city VARCHAR(100) NOT NULL,
+    state VARCHAR(50),
+    country VARCHAR(100) NOT NULL,
+    support_rep_id BIGINT NOT NULL
+  );
+
+  CREATE TABLE invoices (
+    invoice_id BIGINT PRIMARY KEY,
+    customer_id BIGINT NOT NULL REFERENCES customers(customer_id),
+    invoice_at TIMESTAMP NOT NULL,
+    billing_city VARCHAR(100) NOT NULL,
+    billing_country VARCHAR(100) NOT NULL,
+    total NUMERIC(12, 2) NOT NULL CHECK (total >= 0)
+  );
+
+  CREATE TABLE invoice_lines (
+    invoice_line_id BIGINT PRIMARY KEY,
+    invoice_id BIGINT NOT NULL REFERENCES invoices(invoice_id) ON DELETE CASCADE,
+    track_id BIGINT NOT NULL REFERENCES tracks(track_id),
+    unit_price NUMERIC(10, 2) NOT NULL CHECK (unit_price >= 0),
+    quantity BIGINT NOT NULL CHECK (quantity > 0),
+    UNIQUE (invoice_id, track_id)
+  );
+rubric:
+  - 'Eliminates transitive dependencies by splitting artists, albums, and tracks into separate 3NF tables.'
+  - 'Separates customer master records from invoice headers and invoice line items using non-null foreign keys.'
+  - 'Preserves transaction-time unit_price on invoice_lines independently from catalog unit_price on tracks.'
+  - 'Defines explicit PRIMARY KEY, FOREIGN KEY, NOT NULL, and CHECK constraints on prices and quantities.'
+  - 'Retains billing_city and billing_country on invoices so customer relocation does not alter past billing records.'
+explanation: 'Third Normal Form removes repeating groups and transitive dependencies (track -> album -> artist) so every non-key attribute depends only on its own primary key. Keeping snapshot attributes like billing_country and line-level unit_price on transactional tables is intentional rather than redundant because historical invoices must remain immutable when catalog prices or customer addresses change.'
+---
+
+You inherited a flat CSV order export that combines columns from `retail_customers`, `retail_orders`, `retail_order_items`, and `retail_tracks` into a single wide spreadsheet row per line item.
+
+In that flat layout:
+
+- Renaming an artist requires updating hundreds of historical invoice rows (update anomaly).
+- You cannot register a new album or track until someone buys it (insertion anomaly).
+- Deleting a test invoice erases the only record of a newly added track (deletion anomaly).
+
+Design a 3NF OLTP schema with clean tables, primary keys, foreign keys, and integrity constraints.

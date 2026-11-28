@@ -1,0 +1,122 @@
+---
+id: sql-88-retail-accumulating-customer-milestones
+title: Accumulating Snapshot of Customer Order Milestones
+type: sql
+difficulty: advanced
+module: data-modeling
+tags:
+  - accumulating-snapshot
+  - milestones
+  - retail
+datasets:
+  - retail_customers
+  - retail_orders
+prompt: "Build an accumulating-snapshot milestone table at the customer grain across retail_customers and retail_orders. Number each customer's invoices chronologically via ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY invoice_at ASC, invoice_id ASC), then aggregate per customer to extract first_order_at, second_order_at (MAX(CASE WHEN rn = 2 THEN invoice_at END)), latest_order_at, days_to_second_order (DATE_DIFF('day', first_order_at, second_order_at)), total_orders, and lifetime_spend (ROUND(SUM(total), 2)). Join to retail_customers and return customer_id, full_name (first_name || ' ' || last_name), first_order_at, second_order_at, latest_order_at, days_to_second_order, total_orders, and lifetime_spend, ordered by lifetime_spend DESC, customer_id ASC."
+starterCode: |
+  WITH sequenced_orders AS (
+    SELECT
+      customer_id,
+      invoice_at,
+      total,
+      ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY invoice_at ASC, invoice_id ASC) AS rn
+    FROM retail_orders
+  )
+  -- Pivot milestone dates per customer_id, compute DATE_DIFF('day', first_order_at, second_order_at), and join retail_customers
+  SELECT * FROM sequenced_orders LIMIT 10;
+hints:
+  - 'Aggregate sequenced_orders by customer_id: MIN(invoice_at) AS first_order_at, MAX(CASE WHEN rn = 2 THEN invoice_at END) AS second_order_at, and MAX(invoice_at) AS latest_order_at.'
+  - "Compute DATE_DIFF('day', MIN(invoice_at), MAX(CASE WHEN rn = 2 THEN invoice_at END)) AS days_to_second_order."
+  - "Join retail_customers c ON c.customer_id = m.customer_id and build c.first_name || ' ' || c.last_name AS full_name, ordered by lifetime_spend DESC, c.customer_id ASC."
+expectedQuery: |
+  WITH sequenced_orders AS (
+    SELECT
+      customer_id,
+      invoice_at,
+      total,
+      ROW_NUMBER() OVER (
+        PARTITION BY customer_id
+        ORDER BY invoice_at ASC, invoice_id ASC
+      ) AS rn
+    FROM retail_orders
+  ),
+  milestones AS (
+    SELECT
+      customer_id,
+      MIN(invoice_at) AS first_order_at,
+      MAX(CASE WHEN rn = 2 THEN invoice_at END) AS second_order_at,
+      MAX(invoice_at) AS latest_order_at,
+      DATE_DIFF(
+        'day',
+        MIN(invoice_at),
+        MAX(CASE WHEN rn = 2 THEN invoice_at END)
+      ) AS days_to_second_order,
+      COUNT(*) AS total_orders,
+      ROUND(SUM(total), 2) AS lifetime_spend
+    FROM sequenced_orders
+    GROUP BY customer_id
+  )
+  SELECT
+    c.customer_id,
+    c.first_name || ' ' || c.last_name AS full_name,
+    m.first_order_at,
+    m.second_order_at,
+    m.latest_order_at,
+    m.days_to_second_order,
+    m.total_orders,
+    m.lifetime_spend
+  FROM retail_customers c
+  JOIN milestones m
+    ON c.customer_id = m.customer_id
+  ORDER BY m.lifetime_spend DESC, c.customer_id ASC;
+orderByMatters: true
+solution: |
+  WITH sequenced_orders AS (
+    SELECT
+      customer_id,
+      invoice_at,
+      total,
+      ROW_NUMBER() OVER (
+        PARTITION BY customer_id
+        ORDER BY invoice_at ASC, invoice_id ASC
+      ) AS rn
+    FROM retail_orders
+  ),
+  milestones AS (
+    SELECT
+      customer_id,
+      MIN(invoice_at) AS first_order_at,
+      MAX(CASE WHEN rn = 2 THEN invoice_at END) AS second_order_at,
+      MAX(invoice_at) AS latest_order_at,
+      DATE_DIFF(
+        'day',
+        MIN(invoice_at),
+        MAX(CASE WHEN rn = 2 THEN invoice_at END)
+      ) AS days_to_second_order,
+      COUNT(*) AS total_orders,
+      ROUND(SUM(total), 2) AS lifetime_spend
+    FROM sequenced_orders
+    GROUP BY customer_id
+  )
+  SELECT
+    c.customer_id,
+    c.first_name || ' ' || c.last_name AS full_name,
+    m.first_order_at,
+    m.second_order_at,
+    m.latest_order_at,
+    m.days_to_second_order,
+    m.total_orders,
+    m.lifetime_spend
+  FROM retail_customers c
+  JOIN milestones m
+    ON c.customer_id = m.customer_id
+  ORDER BY m.lifetime_spend DESC, c.customer_id ASC;
+explanation: Accumulating snapshot fact tables place lifecycle milestone dates and inter-stage lag metrics as columns on a single entity row, making repeat-purchase latency immediately queryable.
+---
+
+Kimball **accumulating snapshot** fact tables track an entity's lifecycle milestones (`first_order_at`, `second_order_at`, `latest_order_at`) and lag durations (`days_to_second_order`) on one row per entity.
+
+1. Sequence each customer's invoices in `retail_orders` using `ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY invoice_at ASC, invoice_id ASC)`.
+2. Pivot `first_order_at`, `second_order_at` (`rn = 2`), and `latest_order_at`, and compute `days_to_second_order = DATE_DIFF('day', first_order_at, second_order_at)`.
+3. Join `retail_customers` to return `customer_id`, `full_name`, `first_order_at`, `second_order_at`, `latest_order_at`, `days_to_second_order`, `total_orders`, and `lifetime_spend` (`ROUND(SUM(total), 2)`).
+
+Order by `lifetime_spend DESC, customer_id ASC`.

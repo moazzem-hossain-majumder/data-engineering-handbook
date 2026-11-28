@@ -1,0 +1,59 @@
+---
+id: sql-72-retail-track-byte-footprint-by-media
+title: Storage Footprint and Bitrate by Media Encoding
+type: sql
+difficulty: beginner
+module: file-formats-and-storage
+tags:
+  - compression
+  - storage-sizing
+  - retail
+datasets:
+  - retail_tracks
+prompt: 'Aggregate retail_tracks by media_type to compare storage footprint across audio and video encodings. Return media_type, track_count, avg_mb (ROUND(AVG(bytes) / (1024.0 * 1024.0), 2)), total_gb (ROUND(SUM(bytes) / (1024.0 * 1024.0 * 1024.0), 3)), and avg_kbps (ROUND(AVG((bytes * 8.0) / milliseconds), 2)), ordered by avg_mb DESC, media_type ASC.'
+starterCode: |
+  SELECT
+    media_type,
+    COUNT(*) AS track_count
+  FROM retail_tracks
+  -- Add avg_mb, total_gb, and avg_kbps
+  GROUP BY media_type;
+hints:
+  - 'Divide bytes by (1024.0 * 1024.0) for MiB and (1024.0 * 1024.0 * 1024.0) for GiB.'
+  - 'Since 1 second = 1000 ms and 1 kbps = 1000 bits/s, (bytes * 8.0) / milliseconds directly equals kilobits per second.'
+  - 'Order by avg_mb DESC, media_type ASC.'
+expectedQuery: |
+  SELECT
+    media_type,
+    COUNT(*) AS track_count,
+    ROUND(AVG(bytes) / (1024.0 * 1024.0), 2) AS avg_mb,
+    ROUND(SUM(bytes) / (1024.0 * 1024.0 * 1024.0), 3) AS total_gb,
+    ROUND(AVG((bytes * 8.0) / milliseconds), 2) AS avg_kbps
+  FROM retail_tracks
+  GROUP BY media_type
+  ORDER BY avg_mb DESC, media_type ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    media_type,
+    COUNT(*) AS track_count,
+    ROUND(AVG(bytes) / (1024.0 * 1024.0), 2) AS avg_mb,
+    ROUND(SUM(bytes) / (1024.0 * 1024.0 * 1024.0), 3) AS total_gb,
+    ROUND(AVG((bytes * 8.0) / milliseconds), 2) AS avg_kbps
+  FROM retail_tracks
+  GROUP BY media_type
+  ORDER BY avg_mb DESC, media_type ASC;
+explanation: Measuring average object size and bitrate per encoding format shows how binary codecs and payload types drive total object-storage capacity planning.
+---
+
+Choosing storage tiers and estimating object-store bills depends on understanding byte density across payload encodings.
+
+Aggregate `retail_tracks` by `media_type` and return:
+
+- `media_type`
+- `track_count`
+- `avg_mb`: `ROUND(AVG(bytes) / (1024.0 * 1024.0), 2)`
+- `total_gb`: `ROUND(SUM(bytes) / (1024.0 * 1024.0 * 1024.0), 3)`
+- `avg_kbps`: `ROUND(AVG((bytes * 8.0) / milliseconds), 2)`
+
+Order by `avg_mb DESC, media_type ASC`.

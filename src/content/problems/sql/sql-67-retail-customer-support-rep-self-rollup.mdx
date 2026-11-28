@@ -1,0 +1,87 @@
+---
+id: sql-67-retail-customer-support-rep-self-rollup
+title: Support Representative Revenue Rollup with Grand Total
+type: sql
+difficulty: intermediate
+module: databases
+tags:
+  - rollup
+  - pre-aggregation
+  - retail
+datasets:
+  - retail_customers
+  - retail_orders
+prompt: "Pre-aggregate retail_orders per customer_id (order_count and customer_spend), join to retail_customers, and aggregate with GROUP BY ROLLUP(c.support_rep_id). Return rep_label (COALESCE(CAST(c.support_rep_id AS VARCHAR), 'ALL_REPS')), is_grand_total (GROUPING(c.support_rep_id)), customer_count, total_orders, total_revenue (ROUND(SUM(customer_spend), 2)), and avg_revenue_per_customer (ROUND(SUM(customer_spend) / COUNT(*), 2)), ordered by is_grand_total ASC, rep_label ASC."
+starterCode: |
+  WITH customer_orders AS (
+    SELECT
+      customer_id,
+      COUNT(*) AS order_count,
+      SUM(total) AS customer_spend
+    FROM retail_orders
+    GROUP BY customer_id
+  )
+  SELECT
+    CAST(c.support_rep_id AS VARCHAR) AS rep_label,
+    COUNT(*) AS customer_count
+  FROM retail_customers c
+  LEFT JOIN customer_orders co
+    ON c.customer_id = co.customer_id
+  -- Switch to GROUP BY ROLLUP(c.support_rep_id) and add total_orders, total_revenue, avg_revenue_per_customer
+  GROUP BY c.support_rep_id;
+hints:
+  - 'Use GROUP BY ROLLUP(c.support_rep_id) and distinguish the summary row via GROUPING(c.support_rep_id) AS is_grand_total.'
+  - "Wrap c.support_rep_id with COALESCE(CAST(c.support_rep_id AS VARCHAR), 'ALL_REPS') AS rep_label."
+  - 'Sum co.order_count and co.customer_spend safely using COALESCE(..., 0) and sort by is_grand_total ASC, rep_label ASC.'
+expectedQuery: |
+  WITH customer_orders AS (
+    SELECT
+      customer_id,
+      COUNT(*) AS order_count,
+      SUM(total) AS customer_spend
+    FROM retail_orders
+    GROUP BY customer_id
+  )
+  SELECT
+    COALESCE(CAST(c.support_rep_id AS VARCHAR), 'ALL_REPS') AS rep_label,
+    GROUPING(c.support_rep_id) AS is_grand_total,
+    COUNT(*) AS customer_count,
+    SUM(COALESCE(co.order_count, 0)) AS total_orders,
+    ROUND(SUM(COALESCE(co.customer_spend, 0.0)), 2) AS total_revenue,
+    ROUND(SUM(COALESCE(co.customer_spend, 0.0)) / COUNT(*), 2) AS avg_revenue_per_customer
+  FROM retail_customers c
+  LEFT JOIN customer_orders co
+    ON c.customer_id = co.customer_id
+  GROUP BY ROLLUP(c.support_rep_id)
+  ORDER BY is_grand_total ASC, rep_label ASC;
+orderByMatters: true
+solution: |
+  WITH customer_orders AS (
+    SELECT
+      customer_id,
+      COUNT(*) AS order_count,
+      SUM(total) AS customer_spend
+    FROM retail_orders
+    GROUP BY customer_id
+  )
+  SELECT
+    COALESCE(CAST(c.support_rep_id AS VARCHAR), 'ALL_REPS') AS rep_label,
+    GROUPING(c.support_rep_id) AS is_grand_total,
+    COUNT(*) AS customer_count,
+    SUM(COALESCE(co.order_count, 0)) AS total_orders,
+    ROUND(SUM(COALESCE(co.customer_spend, 0.0)), 2) AS total_revenue,
+    ROUND(SUM(COALESCE(co.customer_spend, 0.0)) / COUNT(*), 2) AS avg_revenue_per_customer
+  FROM retail_customers c
+  LEFT JOIN customer_orders co
+    ON c.customer_id = co.customer_id
+  GROUP BY ROLLUP(c.support_rep_id)
+  ORDER BY is_grand_total ASC, rep_label ASC;
+explanation: Pre-aggregating orders to the customer grain preserves exact customer counts when joining retail_customers, and ROLLUP computes per-rep and company-wide totals in a single pass.
+---
+
+Joining `retail_customers` directly to `retail_orders` before counting customers inflates `COUNT(*)` from 59 customers to 412 orders. Pre-aggregating orders to `customer_id` first keeps the 1:1 customer grain intact.
+
+1. Pre-aggregate `retail_orders` per `customer_id` (`order_count`, `customer_spend`).
+2. `LEFT JOIN` onto `retail_customers` and use `GROUP BY ROLLUP(c.support_rep_id)`.
+
+Return `rep_label` (`COALESCE(CAST(c.support_rep_id AS VARCHAR), 'ALL_REPS')`), `is_grand_total` (`GROUPING(c.support_rep_id)`), `customer_count`, `total_orders`, `total_revenue`, and `avg_revenue_per_customer`, ordered by `is_grand_total ASC, rep_label ASC`.

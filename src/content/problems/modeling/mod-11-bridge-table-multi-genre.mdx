@@ -1,0 +1,109 @@
+---
+id: mod-11-bridge-table-multi-genre
+title: Multi-Valued Bridge Table with Allocation Weights
+type: modeling
+difficulty: advanced
+module: data-modeling
+tags:
+  - bridge-table
+  - many-to-many
+  - weighting-factor
+  - fan-out
+dataset: retail_tracks
+prompt: 'Design a multi-valued genre bridge table with an allocation_weight column summing to 1.0 per track tag group so joining fact_track_sales to multiple genres avoids revenue double-counting.'
+starterCode: |
+  -- Problem: A track in retail_tracks can now belong to 1..N genres (e.g., Rock + Alternative + Indie).
+  -- Joining fact_track_sales -> track -> genres directly multiplies revenue by genre count!
+
+  CREATE TABLE dim_genre (
+    ...
+  );
+
+  CREATE TABLE dim_track_tag_group (
+    ...
+  );
+
+  CREATE TABLE bridge_track_genre (
+    ...
+  );
+
+  CREATE TABLE fact_track_sales (
+    ...
+  );
+
+  -- Weighted revenue query + unweighted reach query:
+hints:
+  - 'Introduce a tag_group_key (representing the unique set of genres assigned to a track) referenced by both fact_track_sales and bridge_track_genre.'
+  - 'Store allocation_weight NUMERIC(6, 4) on bridge_track_genre such that SUM(allocation_weight) = 1.0000 for every tag_group_key (e.g., 0.5000 + 0.5000 for 2 genres, or 0.6000 + 0.4000 primary/secondary).'
+  - 'Multiply f.gross_revenue * b.allocation_weight for additive financial rollups across genres, and filter b.is_primary_genre = TRUE or use COUNT(DISTINCT f.invoice_line_id) for unweighted reach.'
+solution: |
+  CREATE TABLE dim_genre (
+    genre_key INTEGER PRIMARY KEY,
+    genre_name VARCHAR(120) NOT NULL UNIQUE,
+    parent_genre VARCHAR(120) NOT NULL
+  );
+
+  -- Dimension representing each distinct combination of genres assigned to tracks
+  CREATE TABLE dim_track_tag_group (
+    tag_group_key BIGINT PRIMARY KEY,
+    genre_signature VARCHAR(512) NOT NULL UNIQUE, -- canonical sorted list, e.g. 'Alternative|Indie|Rock'
+    genre_count INTEGER NOT NULL CHECK (genre_count > 0)
+  );
+
+  -- Bridge Table resolving many-to-many track-group <-> genre relationships
+  CREATE TABLE bridge_track_genre (
+    tag_group_key BIGINT NOT NULL REFERENCES dim_track_tag_group(tag_group_key),
+    genre_key INTEGER NOT NULL REFERENCES dim_genre(genre_key),
+    allocation_weight NUMERIC(6, 4) NOT NULL CHECK (allocation_weight > 0 AND allocation_weight <= 1),
+    is_primary_genre BOOLEAN NOT NULL DEFAULT FALSE,
+    PRIMARY KEY (tag_group_key, genre_key)
+  );
+
+  -- Data quality invariant enforced in ETL/dbt tests:
+  -- SELECT tag_group_key
+  -- FROM bridge_track_genre
+  -- GROUP BY tag_group_key
+  -- HAVING ABS(SUM(allocation_weight) - 1.0000) > 0.0001; -- must return 0 rows
+
+  CREATE TABLE fact_track_sales (
+    invoice_line_id BIGINT PRIMARY KEY,
+    sale_date_key INTEGER NOT NULL REFERENCES dim_date(date_key),
+    track_sk BIGINT NOT NULL REFERENCES dim_track(track_sk),
+    tag_group_key BIGINT NOT NULL REFERENCES dim_track_tag_group(tag_group_key),
+    quantity BIGINT NOT NULL,
+    gross_revenue NUMERIC(12, 2) NOT NULL
+  );
+
+  -- Query 1: Weighted revenue attribution (grand total equals exact store revenue)
+  SELECT
+    g.genre_name,
+    ROUND(SUM(f.gross_revenue * b.allocation_weight), 2) AS weighted_revenue,
+    SUM(f.gross_revenue * b.allocation_weight) AS exact_allocated_revenue
+  FROM fact_track_sales f
+  JOIN bridge_track_genre b ON f.tag_group_key = b.tag_group_key
+  JOIN dim_genre g ON b.genre_key = g.genre_key
+  GROUP BY g.genre_name
+  ORDER BY weighted_revenue DESC;
+
+  -- Query 2: Unweighted impact report (how many distinct line items touched each genre)
+  SELECT
+    g.genre_name,
+    COUNT(DISTINCT f.invoice_line_id) AS touching_line_items,
+    SUM(f.gross_revenue) AS unweighted_touched_revenue
+  FROM fact_track_sales f
+  JOIN bridge_track_genre b ON f.tag_group_key = b.tag_group_key
+  JOIN dim_genre g ON b.genre_key = g.genre_key
+  GROUP BY g.genre_name;
+rubric:
+  - 'Introduces a bridge table (bridge_track_genre) keyed by (tag_group_key, genre_key) decoupling the fact table from variable-length genre lists.'
+  - 'Includes allocation_weight with an explicit invariant check ensuring weights sum to 1.0 per tag_group_key.'
+  - 'Shows the weighted revenue query (SUM(gross_revenue * allocation_weight)) that prevents double-counting grand totals.'
+  - 'Contrasts weighted allocation against unweighted impact reporting (COUNT(DISTINCT invoice_line_id)) and optional is_primary_genre flag.'
+explanation: 'Sharing tag_group_key across tracks with identical genre combinations keeps the bridge table compact even at millions of tracks. Using allocation_weight summing to 1.0 makes multi-genre revenue reports add up cleanly to exact total sales, while keeping unweighted impact metrics available as an explicit separate query pattern.'
+---
+
+In `retail_tracks`, every track currently holds a single `genre_name` string. The product team is migrating to multi-genre tagging where one track can be tagged `Rock`, `Alternative`, and `Indie` simultaneously.
+
+If analysts join `fact_track_sales` straight to a multi-row track-genre mapping table, a \$0.99 purchase gets counted three times (\$2.97 total).
+
+Design a Kimball bridge table with `allocation_weight` to prevent revenue fan-out inflation while supporting both weighted attribution and unweighted impact queries.

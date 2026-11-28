@@ -1,0 +1,83 @@
+---
+id: sql-102-retail-medallion-artist-royalty-gold
+title: End-to-End Gold Artist Royalty Mart
+type: sql
+difficulty: advanced
+module: warehouses-and-lakehouses
+tags:
+  - medallion
+  - gold-mart
+  - joins
+  - retail
+datasets:
+  - retail_customers
+  - retail_orders
+  - retail_order_items
+  - retail_tracks
+prompt: 'Join all four retail tables (retail_order_items oi -> retail_tracks t -> retail_orders o -> retail_customers c) to build a Gold artist royalty mart. Group by t.artist_id and t.artist_name, keeping artists with SUM(oi.unit_price * oi.quantity) >= 25.0. Return the top 15 artists with artist_id, artist_name, tracks_sold (SUM(oi.quantity)), distinct_orders (COUNT(DISTINCT o.invoice_id)), distinct_customers (COUNT(DISTINCT c.customer_id)), distinct_countries (COUNT(DISTINCT c.country)), gross_revenue (ROUND(SUM(oi.unit_price * oi.quantity), 2)), and royalty_payout (ROUND(0.70 * SUM(oi.unit_price * oi.quantity), 2)), ordered by gross_revenue DESC, artist_id ASC.'
+starterCode: |
+  SELECT
+    t.artist_id,
+    t.artist_name,
+    SUM(oi.quantity) AS tracks_sold
+  FROM retail_order_items oi
+  JOIN retail_tracks t
+    ON oi.track_id = t.track_id
+  -- Join retail_orders o and retail_customers c, add distinct counts, gross_revenue, royalty_payout, HAVING >= 25.0, and LIMIT 15
+  GROUP BY t.artist_id, t.artist_name;
+hints:
+  - 'Join retail_orders o ON oi.invoice_id = o.invoice_id and retail_customers c ON o.customer_id = c.customer_id.'
+  - 'Use COUNT(DISTINCT o.invoice_id), COUNT(DISTINCT c.customer_id), and COUNT(DISTINCT c.country) for reach metrics.'
+  - 'Apply HAVING SUM(oi.unit_price * oi.quantity) >= 25.0, order by gross_revenue DESC, t.artist_id ASC, and take LIMIT 15.'
+expectedQuery: |
+  SELECT
+    t.artist_id,
+    t.artist_name,
+    SUM(oi.quantity) AS tracks_sold,
+    COUNT(DISTINCT o.invoice_id) AS distinct_orders,
+    COUNT(DISTINCT c.customer_id) AS distinct_customers,
+    COUNT(DISTINCT c.country) AS distinct_countries,
+    ROUND(SUM(oi.unit_price * oi.quantity), 2) AS gross_revenue,
+    ROUND(0.70 * SUM(oi.unit_price * oi.quantity), 2) AS royalty_payout
+  FROM retail_order_items oi
+  JOIN retail_tracks t
+    ON oi.track_id = t.track_id
+  JOIN retail_orders o
+    ON oi.invoice_id = o.invoice_id
+  JOIN retail_customers c
+    ON o.customer_id = c.customer_id
+  GROUP BY t.artist_id, t.artist_name
+  HAVING SUM(oi.unit_price * oi.quantity) >= 25.0
+  ORDER BY gross_revenue DESC, t.artist_id ASC
+  LIMIT 15;
+orderByMatters: true
+solution: |
+  SELECT
+    t.artist_id,
+    t.artist_name,
+    SUM(oi.quantity) AS tracks_sold,
+    COUNT(DISTINCT o.invoice_id) AS distinct_orders,
+    COUNT(DISTINCT c.customer_id) AS distinct_customers,
+    COUNT(DISTINCT c.country) AS distinct_countries,
+    ROUND(SUM(oi.unit_price * oi.quantity), 2) AS gross_revenue,
+    ROUND(0.70 * SUM(oi.unit_price * oi.quantity), 2) AS royalty_payout
+  FROM retail_order_items oi
+  JOIN retail_tracks t
+    ON oi.track_id = t.track_id
+  JOIN retail_orders o
+    ON oi.invoice_id = o.invoice_id
+  JOIN retail_customers c
+    ON o.customer_id = c.customer_id
+  GROUP BY t.artist_id, t.artist_name
+  HAVING SUM(oi.unit_price * oi.quantity) >= 25.0
+  ORDER BY gross_revenue DESC, t.artist_id ASC
+  LIMIT 15;
+explanation: Combining all four normalized retail tables at the line-item grain produces accurate artist royalty payouts and geographic reach metrics in one Gold reporting mart.
+---
+
+Production Gold marts integrate normalized fact and dimension tables into finance-ready aggregates. Join all four retail tables (`retail_order_items`, `retail_tracks`, `retail_orders`, `retail_customers`) and aggregate by `(t.artist_id, t.artist_name)`:
+
+- Keep artists with `SUM(oi.unit_price * oi.quantity) >= 25.0`.
+- Return the top 15 rows with `artist_id`, `artist_name`, `tracks_sold`, `distinct_orders`, `distinct_customers`, `distinct_countries`, `gross_revenue` (`ROUND(..., 2)`), and `royalty_payout` (`ROUND(0.70 * ..., 2)`).
+
+Order by `gross_revenue DESC, artist_id ASC`.

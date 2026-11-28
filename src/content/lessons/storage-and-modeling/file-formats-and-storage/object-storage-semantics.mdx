@@ -1,0 +1,277 @@
+---
+title: Object Storage Semantics for Data Lakes
+description: Master S3 and GCS immutable object semantics, multipart uploads, ListObjectsV2 pagination costs, prefix rate limits, and why strong consistency is not table atomicity.
+track: storage-and-modeling
+module: file-formats-and-storage
+moduleNumber: 6
+order: 6
+difficulty: intermediate
+estimatedMinutes: 20
+prerequisites:
+  - partitioning-bucketing-and-small-files
+tags:
+  - s3
+  - object-storage
+  - consistency
+  - multipart-upload
+  - data-lake
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+An engineer writes a batch script that treats Amazon S3 or Google Cloud Storage like a mounted Linux directory: it appends records to existing objects, runs recursive `LIST` calls across 2 million keys before every job, and executes `DELETE` followed by `PUT` during an `INSERT OVERWRITE` table refresh. Two production outages strike immediately: `503 SlowDown` throttling hits hot date prefixes, and a BI dashboard reading the table mid-overwrite sees zero rows for three full seconds! Understanding object storage physics prevents both operational outages and race-condition data leaks.
+
+## Core idea
+
+Cloud object stores (Amazon S3, GCS, Azure Blob Storage) are **flat key-value stores**, not hierarchical POSIX filesystems:
+
+- **No directories, only `/` key prefixes:** `s3://lake-prod/taxi/dt=2024-01/part-000.parquet` is a single flat key string. Renaming a "folder" in POSIX `mv` is $O(1)$ metadata; renaming a prefix in S3 requires copying and deleting _every single object inside it_.
+- **Immutability:** Objects cannot be appended to or mutated in place. Adding 10 rows to an existing Parquet object requires writing a brand-new object (or rewriting the merged object cleanly).
+- **Multipart uploads:** Large Parquet files (> 100 MB) upload parts in parallel (each 5 MB to 5 GB) and become visible atomically only when `CompleteMultipartUpload` executes. Readers never see half-uploaded bytes, though failed multipart uploads must be cleaned via bucket lifecycle rules (`AbortIncompleteMultipartUpload`) or orphaned parts silently accrue storage bills!
+- **Listing costs and prefix throttling:** `ListObjectsV2` returns at most **1,000 keys per API request**. Listing 500,000 small objects burns 500 sequential HTTP calls before a single query starts. S3 supports at least **3,500 PUT/COPY/POST/DELETE and 5,500 GET/HEAD requests per second per partitioned prefix**, yet bursting massive concurrency into one unpartitioned prefix can still trigger `503 SlowDown` retries unless prefixes are spread or jittered with backoff.
+
+```mermaid
+flowchart LR
+  Writer["Spark / Python Writer"] -->|"Parallel Parts + CompleteMultipartUpload"| S3["Object Store (Immutable Keys)"]
+  S3 -->|"Single-Key Strong Read-After-Write"| Get["GET object (Atomic)"]
+  S3 -.->|"Multi-Key Overwrite (DELETE old + PUT new)"| Race["Reader Sees Partial State Without Metadata Catalog"]
+```
+
+**Strong Consistency vs. Atomic Table Commits:** Since December 2020, S3 provides **strong read-after-write consistency** for every _single_ `PUT`, `DELETE`, and `LIST` operation. However, single-object consistency is **not** multi-object transaction atomicity! Overwriting a table made of 50 Parquet files still creates a race window where concurrent readers observe 20 old files and 30 new files unless a metadata catalog (Iceberg or Delta Lake) swaps one atomic table pointer.
+
+## Worked example
+
+First, inspect `nyc_yellow_taxi` daily volume for early January 2024 in DuckDB to understand why partitioning and object granularity matter for daily vs hourly S3 prefixes:
+
+```sql
+SELECT
+  CAST(pickup_at AS DATE) AS pickup_day,
+  COUNT(*) AS trips,
+  ROUND(SUM(total_amount), 2) AS revenue_usd
+FROM nyc_yellow_taxi
+WHERE pickup_at >= TIMESTAMP '2024-01-01'
+  AND TIMESTAMP '2024-01-06' > pickup_at
+GROUP BY 1
+ORDER BY 1;
+```
+
+DuckDB summarizes the first five daily partitions:
+
+```text
+pickup_day | trips | revenue_usd
+-----------+-------+------------
+2024-01-01 |  1109 |    34885.09
+2024-01-02 |  1035 |    32564.95
+2024-01-03 |  1089 |    32980.34
+2024-01-04 |  1417 |    39420.31
+2024-01-05 |  1387 |    38244.52
+```
+
+Second, simulate writing Hive-partitioned Parquet objects per `vendor_id` from `nyc_yellow_taxi.parquet` inside a temporary directory and calculating `ListObjectsV2` API pagination overhead:
+
+```python
+import os
+import tempfile
+import pyarrow.compute as pc
+import pyarrow.parquet as pq
+
+data_dir = os.environ.get("DATA_DIR", "public/data")
+taxi = pq.read_table(
+    os.path.join(data_dir, "nyc_yellow_taxi.parquet"),
+    columns=["vendor_id", "pickup_at", "total_amount"],
+)
+
+with tempfile.TemporaryDirectory() as tmp:
+    for vid in sorted(set(taxi["vendor_id"].to_pylist())):
+        subset = taxi.filter(pc.equal(taxi["vendor_id"], vid))
+        key_dir = os.path.join(tmp, "dt=2024-01", f"vendor_id={vid}")
+        os.makedirs(key_dir, exist_ok=True)
+        out_file = os.path.join(key_dir, "part-000.parquet")
+        pq.write_table(subset, out_file, compression="ZSTD")
+        key = f"dt=2024-01/vendor_id={vid}/part-000.parquet"
+        print(f"PUT s3://lake-prod/taxi/{key} | rows={subset.num_rows:5d} | bytes={os.path.getsize(out_file):6d}")
+
+total_objects = 4500
+list_requests = (total_objects + 999) // 1000
+print(f"Listing {total_objects} objects requires {list_requests} ListObjectsV2 requests (1,000 keys/page)")
+```
+
+Executing against `public/data/nyc_yellow_taxi.parquet` shows exact per-object byte sizes and `ListObjectsV2` page math:
+
+```text
+PUT s3://lake-prod/taxi/dt=2024-01/vendor_id=1/part-000.parquet | rows= 9812 | bytes= 94060
+PUT s3://lake-prod/taxi/dt=2024-01/vendor_id=2/part-000.parquet | rows=29659 | bytes=269553
+PUT s3://lake-prod/taxi/dt=2024-01/vendor_id=6/part-000.parquet | rows=    7 | bytes=  1234
+Listing 4500 objects requires 5 ListObjectsV2 requests (1,000 keys/page)
+```
+
+Notice `vendor_id=6`: only 7 rows produced a tiny `1,234`-byte object! Across a large multi-year lake, multiplying thousands of tiny skewed partition objects inflates `ListObjectsV2` pagination latency and per-object `GET` requests rapidly.
+
+## Common mistakes
+
+- **Using S3 directory rename (`mv` / `s3 sync --delete`) to swap multi-file tables:** Symptom: renaming 1,000 Parquet objects copies terabytes across S3 and exposes half-deleted partitions to concurrent BI dashboards. Fix: write new partitions under unique versioned prefixes and swap pointers atomically inside a table catalog (Iceberg/Delta) or SQL view.
+- **Forgetting lifecycle rules for aborted multipart uploads:** Symptom: crashed Spark or Python multipart writers leave terabytes of hidden `incomplete` upload parts that never show up in `aws s3 ls` yet appear on the monthly storage invoice! Fix: attach an S3 Bucket Lifecycle policy calling `AbortIncompleteMultipartUpload` after 1 to 7 days.
+- **Running unpartitioned `ListObjectsV2` across millions of raw keys before every ETL task:** Symptom: orchestration workers spend minutes paginating 1,000 keys per call just to discover today's files. Fix: query narrow date prefixes (`prefix="taxi/dt=2024-01-15/"`), maintain manifest files, or use an Iceberg catalog storing file paths directly in metadata snapshots.
+- **Confusing S3 strong single-object consistency with ACID multi-file commits:** Symptom: assuming S3's Dec 2020 consistency upgrade makes multi-file `INSERT OVERWRITE` atomic leads to intermittent duplicate or empty reads during concurrent writes. Fix: rely on metadata snapshot tables (Iceberg/Delta) or immutable append-only partitions with downstream deduplication.
+
+## Practice
+
+Parse Hive prefixes, plan compaction across object keys, and write zone-map-friendly queries on NYC Taxi data:
+
+- <a href={withBase('/problems/py-33-hive-partition-path-parser/')}>Parse Hive Key=Value Partition Paths Safely</a>: extract partition fields and filter S3/GCS object keys without touching unneeded
+  prefixes.
+- <a href={withBase('/problems/py-32-small-file-compaction-planner/')}>Plan Small-File Compaction Bins per Hive Partition</a>: minimize `ListObjectsV2` and `GET` calls by bin-packing small objects.
+- <a href={withBase('/problems/sql-76-taxi-parquet-zone-map-range-filtering/')}>Filter NYC Taxi Trips with Zone-Map-Friendly Predicates</a>: reduce byte-range reads across Parquet objects with
+  sargable bounds.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="fmt-object-storage-semantics"
+  questions={[
+    {
+      id: 'q1-strong-consistency-vs-acid',
+      prompt: 'Even though Amazon S3 has strong read-after-write consistency per object, why is raw Parquet INSERT OVERWRITE across 100 files still unsafe for concurrent readers?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'S3 eventually corrupts Parquet footers after 24 hours.',
+          explanation: 'S3 durability is 11 nines; the flaw is multi-object commit non-atomicity.',
+        },
+        {
+          label: 'B',
+          text: 'Deleting and rewriting 100 separate objects is not an atomic multi-key transaction, so concurrent readers see mixed old/new states or missing files.',
+          explanation: 'Open table formats (Iceberg, Delta Lake) solve this via atomic manifest/snapshot pointer commits.',
+        },
+        {
+          label: 'C',
+          text: 'Strong consistency disables multipart uploads.',
+          explanation: 'Multipart uploads remain strongly consistent once CompleteMultipartUpload succeeds.',
+        },
+        {
+          label: 'D',
+          text: 'S3 prohibits reading files while another client writes a different key.',
+          explanation: 'Readers run concurrently against immutable keys without blocking writers.',
+        },
+      ],
+    },
+    {
+      id: 'q2-multipart-orphan-billing',
+      prompt: 'A data pipeline frequently crashes mid-upload while writing 2 GB Parquet objects via S3 Multipart Upload. What hidden cost accumulates unless configured?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Half-written objects show up as corrupted rows in DuckDB.',
+          explanation: 'Uncompleted multipart parts remain invisible to standard GET/LIST requests.',
+        },
+        {
+          label: 'B',
+          text: 'S3 automatically deletes partial parts after 60 seconds.',
+          explanation: 'Incomplete parts stay stored indefinitely unless a lifecycle policy expires them.',
+        },
+        {
+          label: 'C',
+          text: 'Orphaned incomplete upload parts sit invisibly in storage accruing monthly GB charges until an AbortIncompleteMultipartUpload lifecycle rule deletes them.',
+          explanation: 'Always configure a 1-to-7-day AbortIncompleteMultipartUpload rule on every data lake bucket.',
+        },
+        {
+          label: 'D',
+          text: 'ListObjectsV2 starts returning negative counts.',
+          explanation: 'Incomplete uploads are tracked via ListMultipartUploads separately from regular object listings.',
+        },
+      ],
+    },
+    {
+      id: 'q3-folder-rename-cost',
+      prompt: 'Why is renaming a "directory" prefix holding 50,000 Parquet objects on S3/GCS so slow compared to Linux ext4 mv?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Object stores have flat key namespaces with no true directory inodes, so renaming a prefix requires copying and deleting all 50,000 objects.',
+          explanation: 'Prefer immutable versioned prefixes or catalog metadata pointers over moving files in place.',
+        },
+        {
+          label: 'B',
+          text: 'S3 enforces a 1-second sleep between keys.',
+          explanation: 'The bottleneck is physically copying 50,000 objects across storage nodes.',
+        },
+        {
+          label: 'C',
+          text: 'Parquet refuses to live inside renamed folders.',
+          explanation: 'Parquet files carry no awareness of outer bucket prefixes.',
+        },
+        {
+          label: 'D',
+          text: 'GCS blocks uppercase characters in folder names.',
+          explanation: 'Key strings allow standard UTF-8 path characters.',
+        },
+      ],
+    },
+    {
+      id: 'q4-listobjectsv2-math',
+      prompt: 'How many ListObjectsV2 API calls are needed solely to enumerate 12,500 object keys under an unpartitioned prefix?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: '1 request',
+          explanation: 'ListObjectsV2 caps responses at 1,000 keys per call.',
+        },
+        {
+          label: 'B',
+          text: '5 requests',
+          explanation: '5 calls only fetch up to 5,000 keys.',
+        },
+        {
+          label: 'C',
+          text: '12 requests',
+          explanation: '12 calls return 12,000 keys, leaving 500 keys unreturned.',
+        },
+        {
+          label: 'D',
+          text: '13 requests (1,000 keys per paginated response)',
+          explanation: 'Reducing small files and filtering narrow prefixes keeps listing requests minimal.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (single-key consistency does not make multi-file table overwrites atomic), 2-C (incomplete multipart uploads accrue
+    billing without AbortIncompleteMultipartUpload rules), 3-A (flat key namespaces copy and delete every object on prefix rename), 4-D (1,000 keys per ListObjectsV2 page requires 13 calls for 12,500
+    keys).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Amazon S3 User Guide: Best Practices Design Patterns and Optimizing Performance',
+      url: 'https://docs.aws.amazon.com/AmazonS3/latest/userguide/optimizing-performance.html',
+      note: 'Documents S3 3,500 PUT / 5,500 GET per-prefix rates, consistency guarantees, and multipart guidelines.',
+    },
+    {
+      title: 'Amazon S3 User Guide: Discovering and Aborting Incomplete Multipart Uploads',
+      url: 'https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpu-abort-incomplete-mpu-lifecycle-config.html',
+      note: 'Explains lifecycle cleanup policies that prevent orphaned multipart upload billing leaks.',
+    },
+    {
+      title: 'DataTalksClub/data-engineering-zoomcamp',
+      url: 'https://github.com/DataTalksClub/data-engineering-zoomcamp',
+      note: 'Hands-on cloud data lake architecture using GCS/S3 object storage and Parquet partitioning.',
+    },
+  ]}
+/>

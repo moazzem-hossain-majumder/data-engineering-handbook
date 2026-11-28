@@ -1,0 +1,64 @@
+---
+id: sql-96-github-iceberg-hidden-partition-bucket
+title: Iceberg Hidden Partitioning by Day and Repo Bucket
+type: sql
+difficulty: intermediate
+module: warehouses-and-lakehouses
+tags:
+  - iceberg
+  - partitioning
+  - bucketing
+  - github
+datasets:
+  - github_events
+prompt: "Simulate Apache Iceberg's hidden partition transforms day(created_at) and bucket(16, repo_id) on github_events using event_date = CAST(created_at AS DATE) and deterministic bucket_id = repo_id % 16. Group by event_date and bucket_id, returning event_date, bucket_id, event_count, distinct_repos (COUNT(DISTINCT repo_id)), distinct_actors (COUNT(DISTINCT actor_id)), and push_events (COUNT(*) FILTER (WHERE event_type = 'PushEvent')), ordered by event_date ASC, bucket_id ASC."
+starterCode: |
+  SELECT
+    CAST(created_at AS DATE) AS event_date,
+    repo_id % 16 AS bucket_id,
+    COUNT(*) AS event_count
+  FROM github_events
+  -- Add distinct_repos, distinct_actors, and push_events
+  GROUP BY event_date, bucket_id;
+hints:
+  - 'Use CAST(created_at AS DATE) AS event_date and repo_id % 16 AS bucket_id to group rows into 16 deterministic Iceberg-style buckets.'
+  - "Compute COUNT(DISTINCT repo_id), COUNT(DISTINCT actor_id), and COUNT(*) FILTER (WHERE event_type = 'PushEvent')."
+  - 'Order by event_date ASC, bucket_id ASC.'
+expectedQuery: |
+  SELECT
+    CAST(created_at AS DATE) AS event_date,
+    repo_id % 16 AS bucket_id,
+    COUNT(*) AS event_count,
+    COUNT(DISTINCT repo_id) AS distinct_repos,
+    COUNT(DISTINCT actor_id) AS distinct_actors,
+    COUNT(*) FILTER (WHERE event_type = 'PushEvent') AS push_events
+  FROM github_events
+  GROUP BY event_date, bucket_id
+  ORDER BY event_date ASC, bucket_id ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    CAST(created_at AS DATE) AS event_date,
+    repo_id % 16 AS bucket_id,
+    COUNT(*) AS event_count,
+    COUNT(DISTINCT repo_id) AS distinct_repos,
+    COUNT(DISTINCT actor_id) AS distinct_actors,
+    COUNT(*) FILTER (WHERE event_type = 'PushEvent') AS push_events
+  FROM github_events
+  GROUP BY event_date, bucket_id
+  ORDER BY event_date ASC, bucket_id ASC;
+explanation: Iceberg hidden partitioning derives day and modulo-bucket partition keys automatically from raw columns (created_at, repo_id) so queries prune files without exposing synthetic partition columns to analysts.
+---
+
+Apache Iceberg supports **hidden partitioning** such as `PARTITIONED BY (days(created_at), bucket(16, repo_id))` so users filter on `created_at` and `repo_id` directly while Iceberg manages file layout under the hood.
+
+Inspect partition balance across `github_events` using `event_date = CAST(created_at AS DATE)` and `bucket_id = repo_id % 16`:
+
+- `event_date`
+- `bucket_id`
+- `event_count`
+- `distinct_repos`: `COUNT(DISTINCT repo_id)`
+- `distinct_actors`: `COUNT(DISTINCT actor_id)`
+- `push_events`: `COUNT(*) FILTER (WHERE event_type = 'PushEvent')`
+
+Order by `event_date ASC, bucket_id ASC`.

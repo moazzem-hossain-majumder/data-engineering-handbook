@@ -1,0 +1,117 @@
+---
+id: py-27-btree-range-prefix-selector
+title: Determine Composite B-Tree Index Prefix Coverage
+type: python
+difficulty: beginner
+module: databases
+tags:
+  - btree
+  - indexing
+  - query-planning
+  - databases
+prompt: Implement select_index_prefix(index_cols, predicates) to determine which leading columns of a composite B-tree index can serve an index seek given equality and range predicates.
+starterCode: |
+  def select_index_prefix(
+      index_cols: tuple[str, ...],
+      predicates: dict[str, str],
+  ) -> dict[str, object]:
+      # Scan index_cols left-to-right; include equality columns and stop after the first range column
+      raise NotImplementedError
+hints:
+  - 'Validate that index_cols is non-empty and every value in predicates is either "eq" or "range".'
+  - 'Iterate through index_cols from index 0: stop immediately when a column is absent from predicates.'
+  - 'After appending a "range" column to covered_prefix, break out of the loop because subsequent columns cannot be used for a single contiguous B-tree seek.'
+solution: |
+  def select_index_prefix(
+      index_cols: tuple[str, ...],
+      predicates: dict[str, str],
+  ) -> dict[str, object]:
+      if not index_cols:
+          raise ValueError("index_cols must not be empty")
+      for col, op in predicates.items():
+          if op not in {"eq", "range"}:
+              raise ValueError(f"Unsupported predicate type {op!r} for column {col!r}")
+
+      covered_prefix: list[str] = []
+      equality_cols: list[str] = []
+      range_col: str | None = None
+
+      for col in index_cols:
+          op = predicates.get(col)
+          if op is None:
+              break
+          covered_prefix.append(col)
+          if op == "eq":
+              equality_cols.append(col)
+          else:
+              range_col = col
+              break
+
+      covered_set = set(covered_prefix)
+      unindexed_predicates = sorted(col for col in predicates if col not in covered_set)
+
+      return {
+          "covered_prefix": covered_prefix,
+          "equality_cols": equality_cols,
+          "range_col": range_col,
+          "can_seek": bool(covered_prefix),
+          "unindexed_predicates": unindexed_predicates,
+      }
+tests: |
+  def test_equality_prefix_followed_by_range_stops_seek():
+      res = select_index_prefix(
+          ("tenant_id", "created_at", "status"),
+          {"tenant_id": "eq", "created_at": "range", "status": "eq"},
+      )
+      assert res == {
+          "covered_prefix": ["tenant_id", "created_at"],
+          "equality_cols": ["tenant_id"],
+          "range_col": "created_at",
+          "can_seek": True,
+          "unindexed_predicates": ["status"],
+      }
+
+  def test_missing_leading_column_disables_index_seek():
+      res = select_index_prefix(
+          ("tenant_id", "created_at", "status"),
+          {"created_at": "eq", "status": "range"},
+      )
+      assert res == {
+          "covered_prefix": [],
+          "equality_cols": [],
+          "range_col": None,
+          "can_seek": False,
+          "unindexed_predicates": ["created_at", "status"],
+      }
+
+  def test_full_equality_coverage_and_validation():
+      res = select_index_prefix(("org_id", "user_id"), {"org_id": "eq", "user_id": "eq"})
+      assert res["covered_prefix"] == ["org_id", "user_id"]
+      assert res["range_col"] is None
+      assert res["can_seek"] is True
+      assert res["unindexed_predicates"] == []
+
+      raised = False
+      try:
+          select_index_prefix(("org_id",), {"org_id": "like"})
+      except ValueError:
+          raised = True
+      assert raised
+explanation: A composite B-tree orders keys lexicographically, so an index seek can match any leading equality prefix plus at most one trailing range bound before falling back to residual filtering.
+---
+
+Implement `select_index_prefix(index_cols: tuple[str, ...], predicates: dict[str, str]) -> dict[str, object]`.
+
+Requirements:
+
+- Raise `ValueError` if `index_cols` is empty or any predicate operator in `predicates` is not `"eq"` or `"range"`.
+- Walk `index_cols` left to right:
+  - Stop immediately when an index column is missing from `predicates`.
+  - Include `"eq"` columns in both `"covered_prefix"` and `"equality_cols"` and continue.
+  - Include the first `"range"` column in `"covered_prefix"`, record it as `"range_col"`, and stop scanning further columns.
+- Return a dictionary with:
+  - `"covered_prefix"`: `list[str]` of index columns usable for the seek
+  - `"equality_cols"`: `list[str]` of leading equality columns
+  - `"range_col"`: `str | None` for the terminating range column
+  - `"can_seek"`: `True` if `"covered_prefix"` is non-empty, else `False`
+  - `"unindexed_predicates"`: sorted `list[str]` of predicate columns outside `"covered_prefix"`

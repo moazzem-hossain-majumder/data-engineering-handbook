@@ -1,0 +1,100 @@
+---
+id: sql-69-world-bank-replication-lag-anti-check
+title: Replication Lag Anti-Join Audit Across Snapshots
+type: sql
+difficulty: advanced
+module: databases
+tags:
+  - replication
+  - anti-join
+  - world-bank
+datasets:
+  - world_bank_indicators
+prompt: 'Simulate a replication-lag consistency audit between a complete 2022 primary snapshot (year = 2022 AND gdp_usd IS NOT NULL) and a lagging 2023 replica snapshot (year = 2023 AND gdp_usd IS NOT NULL) in world_bank_indicators. Use NOT EXISTS to find every country present with non-null GDP in 2022 that is missing a non-null GDP in 2023. Return country_code, country_name, region, income_group, and gdp_2022 (ROUND(p.gdp_usd, 2)), ordered by country_code ASC.'
+starterCode: |
+  WITH primary_2022 AS (
+    SELECT country_code, country_name, region, income_group, gdp_usd
+    FROM world_bank_indicators
+    WHERE year = 2022 AND gdp_usd IS NOT NULL
+  )
+  SELECT
+    p.country_code,
+    p.country_name
+  FROM primary_2022 p
+  -- Add replica_2023 CTE and filter with NOT EXISTS for lagging/missing 2023 GDP rows
+  ORDER BY p.country_code ASC;
+hints:
+  - 'Define replica_2023 AS (SELECT country_code FROM world_bank_indicators WHERE year = 2023 AND gdp_usd IS NOT NULL).'
+  - 'Filter primary_2022 p with WHERE NOT EXISTS (SELECT 1 FROM replica_2023 r WHERE r.country_code = p.country_code).'
+  - 'Return ROUND(p.gdp_usd, 2) AS gdp_2022 and order by p.country_code ASC.'
+expectedQuery: |
+  WITH primary_2022 AS (
+    SELECT
+      country_code,
+      country_name,
+      region,
+      income_group,
+      gdp_usd
+    FROM world_bank_indicators
+    WHERE year = 2022 AND gdp_usd IS NOT NULL
+  ),
+  replica_2023 AS (
+    SELECT country_code
+    FROM world_bank_indicators
+    WHERE year = 2023 AND gdp_usd IS NOT NULL
+  )
+  SELECT
+    p.country_code,
+    p.country_name,
+    p.region,
+    p.income_group,
+    ROUND(p.gdp_usd, 2) AS gdp_2022
+  FROM primary_2022 p
+  WHERE NOT EXISTS (
+    SELECT 1
+    FROM replica_2023 r
+    WHERE r.country_code = p.country_code
+  )
+  ORDER BY p.country_code ASC;
+orderByMatters: true
+solution: |
+  WITH primary_2022 AS (
+    SELECT
+      country_code,
+      country_name,
+      region,
+      income_group,
+      gdp_usd
+    FROM world_bank_indicators
+    WHERE year = 2022 AND gdp_usd IS NOT NULL
+  ),
+  replica_2023 AS (
+    SELECT country_code
+    FROM world_bank_indicators
+    WHERE year = 2023 AND gdp_usd IS NOT NULL
+  )
+  SELECT
+    p.country_code,
+    p.country_name,
+    p.region,
+    p.income_group,
+    ROUND(p.gdp_usd, 2) AS gdp_2022
+  FROM primary_2022 p
+  WHERE NOT EXISTS (
+    SELECT 1
+    FROM replica_2023 r
+    WHERE r.country_code = p.country_code
+  )
+  ORDER BY p.country_code ASC;
+explanation: Anti-joins with NOT EXISTS pinpoint keys present in an upstream primary snapshot that have not yet landed as complete non-null records on a downstream read replica or delayed feed.
+---
+
+Read replicas and delayed partner feeds can lag behind the primary source for specific entity keys. An anti-join detects exactly which entities dropped out between snapshots.
+
+In `world_bank_indicators`:
+
+1. Build `primary_2022` for rows where `year = 2022 AND gdp_usd IS NOT NULL`.
+2. Build `replica_2023` for rows where `year = 2023 AND gdp_usd IS NOT NULL`.
+3. Use `NOT EXISTS` to identify countries in `primary_2022` missing non-null GDP in `replica_2023`.
+
+Return `country_code`, `country_name`, `region`, `income_group`, and `gdp_2022` (`ROUND(p.gdp_usd, 2)`), ordered by `country_code ASC`.

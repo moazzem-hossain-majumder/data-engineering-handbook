@@ -1,0 +1,280 @@
+---
+title: NoSQL Engine Families and Access-Pattern Design
+description: Match key-value, document, wide-column, and graph databases to workload requirements using CAP/PACELC tradeoffs and query-first data modeling.
+track: storage-and-modeling
+module: databases
+moduleNumber: 5
+order: 8
+difficulty: intermediate
+estimatedMinutes: 20
+prerequisites:
+  - oltp-vs-olap
+  - table-partitioning-and-sharding
+tags:
+  - nosql
+  - cap-theorem
+  - pacelc
+  - dynamodb
+  - cassandra
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+An engineering team picks a wide-column NoSQL store for a new user-analytics feature because it promises infinite horizontal scale. Two months later, product managers ask to filter users by arbitrary combinations of `payment_method`, `contract_type`, and `monthly_charges`, forcing full-cluster scatter scans that spike p99 latency above 4 seconds. Unlike relational databases that separate logical 3NF modeling from future ad-hoc SQL queries, NoSQL engines trade flexible joins and ad-hoc querying for predictable low-latency partition access. Picking the right NoSQL family starts by locking down your exact access patterns upfront.
+
+## Core idea
+
+Four primary NoSQL families serve distinct physical access models:
+
+1. **Key-Value stores (Redis, DynamoDB key-value mode):** store opaque values under a hashed partition key (`get(key)` / `put(key, val)`). Ideal for session tokens, shopping carts, rate-limit counters, and feature caches with sub-millisecond reads and automatic TTL expiry.
+2. **Document stores (MongoDB, Couchbase):** store nested JSON/BSON aggregates per document ID with secondary indexes on internal fields. Great when a single entity (an invoice with embedded line items, or a CMS article with tags) is always fetched and updated together, avoiding multi-table joins.
+3. **Wide-Column / Partitioned-Row stores (Cassandra, ScyllaDB, HBase):** group rows under a hashed **partition key** and sort them on disk by **clustering columns** inside LSM-tree SSTables. Unmatched for write-heavy IoT telemetry, chat histories, and time-series append feeds queried by `(device_id, timestamp_range)`.
+4. **Graph databases (Neo4j, Amazon Neptune):** implement **index-free adjacency**, storing direct physical pointers between connected nodes so multi-hop fraud rings, supply-chain dependencies, and social recommendations traverse edges in $O(1)$ per hop instead of recursive SQL self-joins.
+
+```mermaid
+flowchart LR
+  Workload["Workload Pattern"] -->|"O(1) Session/Cache by Key"| KV["Key-Value (Redis / DynamoDB)"]
+  Workload -->|"Whole Entity JSON Aggregate"| Doc["Document (MongoDB)"]
+  Workload -->|"High-Write Time Series by Partition+Sort"| Wide["Wide-Column (Cassandra / ScyllaDB)"]
+  Workload -->|"Multi-Hop Network Traversals"| Graph["Graph (Neo4j)"]
+```
+
+Distributed NoSQL engines also navigate two foundational consistency theorems:
+
+- **CAP theorem:** during a network partition (**P**), a distributed store must choose between strict **Consistency** (**C** - reject or block writes if quorum cannot be reached) and **Availability** (**A** - accept writes locally and reconcile later).
+- **PACELC theorem:** extends CAP to normal healthy operation: if there is a **P**artition, choose **A** vs **C**; **E**lse (normal operation), choose **L**atency vs **C**onsistency. For instance, DynamoDB and Cassandra can operate as PA/EL (fast eventual reads) or tunable quorum (`R + W > N`, trading higher latency for consistent reads), whereas Spanner or etcd act as PC/EC (paying consensus latency for strict serializability).
+
+Because cross-partition joins are slow or unsupported, NoSQL design flips relational modeling on its head: list every application query first, then design partition keys, sort keys, and denormalized item collections (such as DynamoDB single-table design) so each request hits one partition cleanly.
+
+## Worked example
+
+Compare a partitioned NoSQL lookup model against an analytical ad-hoc slice using `telco_customer_churn.parquet`. First, build both a key-value map (`PK = customer_id`) and a wide-column partition index (`PK = contract_type`, sorted by `customer_id`) in Python to measure exact rows touched per access pattern:
+
+```python
+import os
+import pyarrow.parquet as pq
+
+data_dir = os.environ.get("DATA_DIR", "public/data")
+telco = pq.read_table(
+    os.path.join(data_dir, "telco_customer_churn.parquet"),
+    columns=["customer_id", "contract_type", "monthly_charges", "churned"],
+).to_pylist()
+
+# Pattern 1: Key-Value lookup by primary partition key
+kv_store = {r["customer_id"]: r for r in telco}
+
+# Pattern 2: Wide-column partition bucket (PK = contract_type)
+partition_index = {}
+for row in telco:
+    partition_index.setdefault(row["contract_type"], []).append(row)
+
+target_id = telco[0]["customer_id"]
+kv_hit = kv_store[target_id]
+two_year_slice = partition_index["Two year"]
+
+print(f"KV lookup {target_id}: rows_read=1, charges={kv_hit['monthly_charges']}")
+print(f"Partition lookup ('Two year'): rows_read={len(two_year_slice)} / {len(telco)} total")
+```
+
+Output against `public/data/telco_customer_churn.parquet`:
+
+```text
+KV lookup 7590-VHVEG: rows_read=1, charges=29.85
+Partition lookup ('Two year'): rows_read=1695 / 7043 total
+```
+
+Now ask what happens when an analyst runs an unindexed multi-attribute grouping combining `payment_method` and `contract_type` across all accounts:
+
+```sql
+SELECT
+  payment_method,
+  contract_type,
+  COUNT(*) AS customers,
+  ROUND(AVG(tenure_months), 1) AS avg_tenure
+FROM telco_customer_churn
+GROUP BY payment_method, contract_type
+ORDER BY customers DESC
+LIMIT 5;
+```
+
+DuckDB answers the ad-hoc analytical slice directly in one columnar scan:
+
+```text
+payment_method            | contract_type  | customers | avg_tenure
+--------------------------+----------------+-----------+-----------
+Electronic check          | Month-to-month |      1850 |       18.0
+Mailed check              | Month-to-month |       893 |       10.0
+Bank transfer (automatic) | Month-to-month |       589 |       24.9
+Credit card (automatic)   | Two year       |       581 |       59.8
+Bank transfer (automatic) | Two year       |       564 |       61.6
+```
+
+In a NoSQL store keyed solely on `customer_id`, answering that ad-hoc question without a pre-built secondary index or OLAP export forces a full-table scan across every shard. That is why mature stacks pair NoSQL operational stores for fixed low-latency user lookups with CDC or batch pipelines landing data into columnar OLAP engines for flexible exploration.
+
+## Common mistakes
+
+- **Choosing NoSQL before listing access patterns:** Symptom: developers create dozens of Global Secondary Indexes or run expensive `SCAN` operations because every new product filter misses the partition key. Fix: model relational 3NF in PostgreSQL when queries evolve unpredictably; adopt NoSQL when access patterns are stable and scale demands partitioned key access.
+- **Designing unbounded wide-column partitions (`PK = 'all_events'` or `PK = country`):** Symptom: one Cassandra partition grows past 100 MB or hundreds of thousands of rows, triggering massive GC pauses and tombstones during compaction. Fix: salt or bucket partition keys by time window (`(sensor_id, year_month)`).
+- **Embedding unbounded arrays inside a single Document record:** Symptom: appending every comment or click into one MongoDB document blows past the 16 MB BSON limit and forces full-document rewrites on every append. Fix: store high-volume child events in a separate collection keyed by `(parent_id, created_at)`.
+- **Misinterpreting "NoSQL" as "schemaless in downstream pipelines":** Symptom: inconsistent optional types (`"29.85"` vs `29.85`) inserted into document stores break downstream warehouse ingestion jobs. Fix: enforce schema validation at the producer boundary or via database JSON Schema validators.
+
+## Practice
+
+Model single-table NoSQL partition keys, audit outbox idempotency, and compare OLTP vs OLAP scans:
+
+- <a href={withBase('/problems/mod-03-nosql-session-access-patterns/')}>Model NoSQL Partition and Sort Keys for Session Access</a>: map fixed user and time-range queries to bounded DynamoDB/Cassandra
+  keys.
+- <a href={withBase('/problems/sql-70-github-idempotent-outbox-merge-audit/')}>Audit Idempotent Outbox Event Deduplication</a>: verify event-driven pipelines replicate cleanly from operational tables
+  to analytics.
+- <a href={withBase('/problems/sql-62-telco-point-lookup-vs-olap-scan/')}>Compare Telco Point Lookups with Cohort Scans</a>: contrast single-key lookup patterns against broad cohort aggregation.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="db-nosql-families"
+  questions={[
+    {
+      id: 'q1-family-match',
+      prompt: 'Which NoSQL family best matches write-heavy IoT sensor streams always queried by (device_id, timestamp_range)?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Graph database (Neo4j)',
+          explanation: 'Graph engines optimize multi-hop relationship traversals rather than ordered time-series appends.',
+        },
+        {
+          label: 'B',
+          text: 'Unindexed Key-Value cache (Redis)',
+          explanation: 'Pure key-value hashes lack sorted clustering keys for efficient timestamp range scans.',
+        },
+        {
+          label: 'C',
+          text: 'Wide-Column store (Cassandra / ScyllaDB) with device_id as partition key and timestamp as clustering column',
+          explanation: 'LSM ingestion handles high write velocity while clustering columns sort readings contiguously per device.',
+        },
+        {
+          label: 'D',
+          text: 'Single giant JSON document per sensor storing 10 years of readings',
+          explanation: 'Unbounded embedded arrays hit document size caps and rewrite the entire array per insert.',
+        },
+      ],
+    },
+    {
+      id: 'q2-pacelc',
+      prompt: 'What does the ELC half of the PACELC theorem highlight that CAP leaves out?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Encryption versus logging cost.',
+          explanation: 'ELC stands for Else Latency versus Consistency.',
+        },
+        {
+          label: 'B',
+          text: 'Even when there is no network partition (Else), distributed systems still trade lower read/write Latency against stronger Consistency.',
+          explanation: 'Quorum writes or synchronous consensus add network round-trip latency even on completely healthy networks.',
+        },
+        {
+          label: 'C',
+          text: 'Every NoSQL store must drop ACID atomicity.',
+          explanation: 'Many NoSQL stores offer single-partition or multi-item transactions.',
+        },
+        {
+          label: 'D',
+          text: 'Columnar formats cannot store strings.',
+          explanation: 'PACELC governs distributed replication consistency, not column encodings.',
+        },
+      ],
+    },
+    {
+      id: 'q3-unbounded-partition',
+      prompt: 'Why should you avoid using a static low-cardinality value like contract_type as the sole partition key in a large Cassandra or DynamoDB table?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Millions of rows hash onto just 3 physical partitions, creating hot spots and oversized partitions that exceed size limits.',
+          explanation: 'Combine entity IDs or time buckets (such as customer_id or tenant_id#yyyy_mm) to keep partition sizes bounded.',
+        },
+        {
+          label: 'B',
+          text: 'Wide-column stores forbid string partition keys.',
+          explanation: 'Strings are valid partition keys; the issue is low cardinality causing hot partitions.',
+        },
+        {
+          label: 'C',
+          text: 'It triggers immediate SQL syntax errors.',
+          explanation: 'The schema deploys cleanly and only fails later under production data growth and skew.',
+        },
+        {
+          label: 'D',
+          text: 'It turns the database into a graph engine.',
+          explanation: 'Key choices affect data distribution, not storage engine type.',
+        },
+      ],
+    },
+    {
+      id: 'q4-quorum-math',
+      prompt: 'With replication factor N = 3 in a Dynamo-style store, which read/write quorum (R, W) guarantees reading the latest committed write?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'R = 1, W = 1',
+          explanation: '1 + 1 = 2 <= 3, so a read can hit the one replica missing the latest write.',
+        },
+        {
+          label: 'B',
+          text: 'R = 1, W = 2',
+          explanation: '1 + 2 = 3 <= 3, leaving zero overlap guarantee across all three nodes.',
+        },
+        {
+          label: 'C',
+          text: 'R = 2, W = 1',
+          explanation: '2 + 1 = 3 <= 3, so R and W sets need not overlap.',
+        },
+        {
+          label: 'D',
+          text: 'R = 2, W = 2',
+          explanation: 'Because R + W = 4 > N (3), at least one replica in every read quorum participated in the latest write.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-C (wide-column with partition + timestamp clustering), 2-B (PACELC captures normal-operation latency vs consistency),
+    3-A (low-cardinality partition keys create hot oversized partitions), 4-D (R + W &gt; N guarantees quorum overlap).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'DynamoDB Guide: Core Concepts and Single-Table Design',
+      url: 'https://www.dynamodbguide.com/',
+      note: 'Practical walkthrough of partition keys, sort keys, and access-pattern-first NoSQL modeling.',
+    },
+    {
+      title: 'Daniel Abadi: Consistency Tradeoffs in Modern Distributed Database System Design (PACELC)',
+      url: 'https://cs-www.cs.yale.edu/homes/dna/papers/abadi-pacelc.pdf',
+      note: 'Original paper introducing the PACELC framework beyond CAP.',
+    },
+    {
+      title: 'data-engineering-community/data-engineering-wiki',
+      url: 'https://github.com/data-engineering-community/data-engineering-wiki',
+      note: 'Open reference contrasting SQL and NoSQL storage engine tradeoffs for data pipelines.',
+    },
+  ]}
+/>

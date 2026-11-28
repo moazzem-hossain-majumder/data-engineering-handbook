@@ -1,0 +1,130 @@
+---
+id: mod-12-data-vault-retail-core
+title: Data Vault 2.0 Core Model for Retail Orders
+type: modeling
+difficulty: advanced
+module: data-modeling
+tags:
+  - data-vault
+  - hub
+  - link
+  - satellite
+  - hash-key
+datasets:
+  - retail_customers
+  - retail_orders
+  - retail_tracks
+prompt: 'Design a Data Vault 2.0 core schema for retail orders comprising Hubs (hub_customer, hub_order, hub_track), Links (lnk_order_customer, lnk_order_track), and Satellites (sat_customer_details, sat_track_pricing) with deterministic hash keys, load_dts, record_src, and hash_diff.'
+starterCode: |
+  -- Hubs (business keys + hash keys):
+  CREATE TABLE hub_customer (...);
+  CREATE TABLE hub_order (...);
+  CREATE TABLE hub_track (...);
+
+  -- Links (many-to-many relationships between hubs):
+  CREATE TABLE lnk_order_customer (...);
+  CREATE TABLE lnk_order_track (...);
+
+  -- Satellites (insert-only descriptive history & hash_diff):
+  CREATE TABLE sat_customer_details (...);
+  CREATE TABLE sat_track_pricing (...);
+hints:
+  - 'Every Hub stores a deterministic hash key (SHA-256 of trimmed, upper-cased natural business key), the raw business key, load_dts, and record_src.'
+  - 'Every Link stores a composite link hash key (hashing the concatenated parent hub business keys), the parent hub hash keys, load_dts, and record_src.'
+  - 'Every Satellite is keyed by (parent_hk, load_dts) and carries a hash_diff over all descriptive attributes so pipelines only insert a new row when hash_diff changes.'
+solution: |
+  -- 1. HUBS (Immutable registry of unique business keys)
+  -- =====================================================
+  CREATE TABLE hub_customer (
+    customer_hk CHAR(64) PRIMARY KEY,         -- SHA256(UPPER(TRIM(CAST(customer_id AS VARCHAR))))
+    customer_id BIGINT NOT NULL UNIQUE,       -- business key
+    load_dts TIMESTAMP NOT NULL,
+    record_src VARCHAR(64) NOT NULL
+  );
+
+  CREATE TABLE hub_order (
+    order_hk CHAR(64) PRIMARY KEY,            -- SHA256(UPPER(TRIM(CAST(invoice_id AS VARCHAR))))
+    invoice_id BIGINT NOT NULL UNIQUE,
+    load_dts TIMESTAMP NOT NULL,
+    record_src VARCHAR(64) NOT NULL
+  );
+
+  CREATE TABLE hub_track (
+    track_hk CHAR(64) PRIMARY KEY,            -- SHA256(UPPER(TRIM(CAST(track_id AS VARCHAR))))
+    track_id BIGINT NOT NULL UNIQUE,
+    load_dts TIMESTAMP NOT NULL,
+    record_src VARCHAR(64) NOT NULL
+  );
+
+  -- 2. LINKS (Relationships / transactions connecting Hubs)
+  -- =====================================================
+  CREATE TABLE lnk_order_customer (
+    order_customer_hk CHAR(64) PRIMARY KEY,   -- SHA256(CONCAT_WS('||', invoice_id, customer_id))
+    order_hk CHAR(64) NOT NULL REFERENCES hub_order(order_hk),
+    customer_hk CHAR(64) NOT NULL REFERENCES hub_customer(customer_hk),
+    load_dts TIMESTAMP NOT NULL,
+    record_src VARCHAR(64) NOT NULL
+  );
+
+  CREATE TABLE lnk_order_track (
+    order_track_hk CHAR(64) PRIMARY KEY,      -- SHA256(CONCAT_WS('||', invoice_id, track_id, invoice_line_id))
+    order_hk CHAR(64) NOT NULL REFERENCES hub_order(order_hk),
+    track_hk CHAR(64) NOT NULL REFERENCES hub_track(track_hk),
+    invoice_line_id BIGINT NOT NULL,          -- degenerate grain key preserving multi-line uniqueness
+    load_dts TIMESTAMP NOT NULL,
+    record_src VARCHAR(64) NOT NULL
+  );
+
+  -- 3. SATELLITES (Insert-only descriptive context & history)
+  -- =====================================================
+  CREATE TABLE sat_customer_details (
+    customer_hk CHAR(64) NOT NULL REFERENCES hub_customer(customer_hk),
+    load_dts TIMESTAMP NOT NULL,
+    record_src VARCHAR(64) NOT NULL,
+    hash_diff CHAR(64) NOT NULL,              -- SHA256 of descriptive attributes below
+    first_name VARCHAR(100) NOT NULL,
+    last_name VARCHAR(100) NOT NULL,
+    city VARCHAR(100) NOT NULL,
+    state VARCHAR(50),
+    country VARCHAR(100) NOT NULL,
+    support_rep_id BIGINT NOT NULL,
+    PRIMARY KEY (customer_hk, load_dts)
+  );
+
+  CREATE TABLE sat_track_pricing (
+    track_hk CHAR(64) NOT NULL REFERENCES hub_track(track_hk),
+    load_dts TIMESTAMP NOT NULL,
+    record_src VARCHAR(64) NOT NULL,
+    hash_diff CHAR(64) NOT NULL,
+    track_name VARCHAR(250) NOT NULL,
+    album_title VARCHAR(250) NOT NULL,
+    artist_name VARCHAR(200) NOT NULL,
+    genre_name VARCHAR(120) NOT NULL,
+    media_type VARCHAR(120) NOT NULL,
+    milliseconds BIGINT NOT NULL,
+    bytes BIGINT,
+    unit_price NUMERIC(10, 2) NOT NULL,
+    PRIMARY KEY (track_hk, load_dts)
+  );
+
+  -- Optional Link Satellite for line-item pricing:
+  CREATE TABLE sat_order_track_line (
+    order_track_hk CHAR(64) NOT NULL REFERENCES lnk_order_track(order_track_hk),
+    load_dts TIMESTAMP NOT NULL,
+    record_src VARCHAR(64) NOT NULL,
+    hash_diff CHAR(64) NOT NULL,
+    line_unit_price NUMERIC(10, 2) NOT NULL,
+    quantity BIGINT NOT NULL,
+    PRIMARY KEY (order_track_hk, load_dts)
+  );
+rubric:
+  - 'Defines hub_customer, hub_order, and hub_track containing only hash_key, business key, load_dts, and record_src.'
+  - 'Defines lnk_order_customer and lnk_order_track linking hub hash keys with composite link hash keys and load metadata.'
+  - 'Defines sat_customer_details and sat_track_pricing keyed by (hub_hk, load_dts) with hash_diff for insert-only change detection.'
+  - 'Avoids placing mutable descriptive attributes inside Hubs or Links and handles parallel loading cleanly via deterministic hashing.'
+explanation: 'Data Vault 2.0 separates structural keys (Hubs), associations (Links), and descriptive attributes (Satellites) so teams can load entities independently in parallel without waiting for surrogate-key sequence lookups. Insert-only Satellites preserve full audit lineage by appending rows only when hash_diff changes, and downstream Business Vault or Kimball star marts can be rebuilt deterministically from the raw vault.'
+---
+
+You are designing an auditable enterprise Raw Vault layer ingesting `retail_customers`, `retail_orders`, and `retail_tracks` from multiple regional billing systems that may deliver records out of order.
+
+Model the Data Vault 2.0 Hubs (`hub_customer`, `hub_order`, `hub_track`), Links (`lnk_order_customer`, `lnk_order_track`), and Satellites (`sat_customer_details`, `sat_track_pricing`) with deterministic `hash_key`, `load_dts`, `record_src`, and `hash_diff` columns.

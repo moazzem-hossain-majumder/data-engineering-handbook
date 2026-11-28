@@ -1,0 +1,87 @@
+---
+id: sql-61-retail-oltp-invoice-line-check
+title: OLTP Invoice Header vs Line-Item Reconciliation
+type: sql
+difficulty: beginner
+module: databases
+tags:
+  - oltp
+  - reconciliation
+  - retail
+datasets:
+  - retail_orders
+  - retail_order_items
+prompt: 'Verify the OLTP header-to-line invariant across retail_orders and retail_order_items: aggregate retail_order_items by invoice_id to compute line_count and computed_total (ROUND(SUM(unit_price * quantity), 2)), join to retail_orders, and keep invoices with line_count >= 9. Return invoice_id, billing_country, line_count, header_total (ROUND(o.total, 2)), computed_total, and discrepancy (ROUND(o.total - computed_total, 2)), ordered by header_total DESC, invoice_id ASC.'
+starterCode: |
+  WITH line_agg AS (
+    SELECT
+      invoice_id,
+      COUNT(*) AS line_count
+    FROM retail_order_items
+    -- Add computed_total = ROUND(SUM(unit_price * quantity), 2)
+    GROUP BY invoice_id
+  )
+  SELECT
+    o.invoice_id,
+    o.billing_country,
+    l.line_count
+  FROM retail_orders o
+  JOIN line_agg l
+    ON o.invoice_id = l.invoice_id
+  ORDER BY o.invoice_id ASC;
+hints:
+  - 'Compute ROUND(SUM(unit_price * quantity), 2) AS computed_total inside the line_agg CTE grouped by invoice_id.'
+  - 'Filter WHERE l.line_count >= 9 after joining retail_orders and line_agg on invoice_id.'
+  - 'Compute ROUND(o.total - l.computed_total, 2) AS discrepancy and sort by header_total DESC, o.invoice_id ASC.'
+expectedQuery: |
+  WITH line_agg AS (
+    SELECT
+      invoice_id,
+      COUNT(*) AS line_count,
+      ROUND(SUM(unit_price * quantity), 2) AS computed_total
+    FROM retail_order_items
+    GROUP BY invoice_id
+  )
+  SELECT
+    o.invoice_id,
+    o.billing_country,
+    l.line_count,
+    ROUND(o.total, 2) AS header_total,
+    l.computed_total,
+    ROUND(o.total - l.computed_total, 2) AS discrepancy
+  FROM retail_orders o
+  JOIN line_agg l
+    ON o.invoice_id = l.invoice_id
+  WHERE l.line_count >= 9
+  ORDER BY header_total DESC, o.invoice_id ASC;
+orderByMatters: true
+solution: |
+  WITH line_agg AS (
+    SELECT
+      invoice_id,
+      COUNT(*) AS line_count,
+      ROUND(SUM(unit_price * quantity), 2) AS computed_total
+    FROM retail_order_items
+    GROUP BY invoice_id
+  )
+  SELECT
+    o.invoice_id,
+    o.billing_country,
+    l.line_count,
+    ROUND(o.total, 2) AS header_total,
+    l.computed_total,
+    ROUND(o.total - l.computed_total, 2) AS discrepancy
+  FROM retail_orders o
+  JOIN line_agg l
+    ON o.invoice_id = l.invoice_id
+  WHERE l.line_count >= 9
+  ORDER BY header_total DESC, o.invoice_id ASC;
+explanation: Transactional OLTP systems enforce consistency between invoice headers and line items inside a single ACID transaction, and reconciliation queries verify that header totals match summed line amounts after extraction.
+---
+
+In normalized OLTP schemas, an invoice header (`retail_orders`) stores a denormalized `total` alongside child records in `retail_order_items`. Auditing that `o.total` matches `SUM(oi.unit_price * oi.quantity)` catches partial writes or ETL drift.
+
+1. Pre-aggregate `retail_order_items` by `invoice_id` to compute `line_count` and `computed_total = ROUND(SUM(unit_price * quantity), 2)`.
+2. Join to `retail_orders` on `invoice_id` and filter `line_count >= 9`.
+
+Return `invoice_id`, `billing_country`, `line_count`, `header_total`, `computed_total`, and `discrepancy`, ordered by `header_total DESC, invoice_id ASC`.

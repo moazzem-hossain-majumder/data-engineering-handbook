@@ -1,0 +1,91 @@
+---
+id: sql-75-wikimedia-dictionary-cardinality-ratios
+title: Parquet Dictionary Encoding Cardinality Ratios
+type: sql
+difficulty: advanced
+module: file-formats-and-storage
+tags:
+  - parquet
+  - encoding
+  - cardinality
+  - wikimedia
+datasets:
+  - wikimedia_pageviews
+prompt: "Evaluate dictionary-encoding suitability for all five columns of wikimedia_pageviews (hour_utc, project, page_title, views, response_bytes). Return column_name, total_rows, distinct_values, cardinality_ratio (ROUND(1.0 * distinct_values / total_rows, 4)), and dict_suitability ('Ultra-low (RLE/Constant)' when distinct_values <= 10, 'Dictionary-friendly' when distinct_values * 1.0 / total_rows < 0.10, else 'High-cardinality'), ordered by distinct_values ASC, column_name ASC."
+starterCode: |
+  WITH col_stats AS (
+    SELECT 'hour_utc' AS column_name, COUNT(*) AS total_rows, COUNT(DISTINCT hour_utc) AS distinct_values FROM wikimedia_pageviews
+    -- Add UNION ALL branches for project, page_title, views, and response_bytes
+  )
+  SELECT
+    column_name,
+    total_rows,
+    distinct_values
+  FROM col_stats;
+hints:
+  - 'Compute COUNT(*) and COUNT(DISTINCT col) for each of the five columns inside col_stats via UNION ALL.'
+  - 'Calculate ROUND(1.0 * distinct_values / total_rows, 4) AS cardinality_ratio.'
+  - "Classify dict_suitability with CASE WHEN distinct_values <= 10 THEN 'Ultra-low (RLE/Constant)' WHEN 1.0 * distinct_values / total_rows < 0.10 THEN 'Dictionary-friendly' ELSE 'High-cardinality' END and order by distinct_values ASC, column_name ASC."
+expectedQuery: |
+  WITH col_stats AS (
+    SELECT 'hour_utc' AS column_name, COUNT(*) AS total_rows, COUNT(DISTINCT hour_utc) AS distinct_values FROM wikimedia_pageviews
+    UNION ALL
+    SELECT 'project' AS column_name, COUNT(*) AS total_rows, COUNT(DISTINCT project) AS distinct_values FROM wikimedia_pageviews
+    UNION ALL
+    SELECT 'page_title' AS column_name, COUNT(*) AS total_rows, COUNT(DISTINCT page_title) AS distinct_values FROM wikimedia_pageviews
+    UNION ALL
+    SELECT 'views' AS column_name, COUNT(*) AS total_rows, COUNT(DISTINCT views) AS distinct_values FROM wikimedia_pageviews
+    UNION ALL
+    SELECT 'response_bytes' AS column_name, COUNT(*) AS total_rows, COUNT(DISTINCT response_bytes) AS distinct_values FROM wikimedia_pageviews
+  )
+  SELECT
+    column_name,
+    total_rows,
+    distinct_values,
+    ROUND(1.0 * distinct_values / total_rows, 4) AS cardinality_ratio,
+    CASE
+      WHEN distinct_values <= 10 THEN 'Ultra-low (RLE/Constant)'
+      WHEN 1.0 * distinct_values / total_rows < 0.10 THEN 'Dictionary-friendly'
+      ELSE 'High-cardinality'
+    END AS dict_suitability
+  FROM col_stats
+  ORDER BY distinct_values ASC, column_name ASC;
+orderByMatters: true
+solution: |
+  WITH col_stats AS (
+    SELECT 'hour_utc' AS column_name, COUNT(*) AS total_rows, COUNT(DISTINCT hour_utc) AS distinct_values FROM wikimedia_pageviews
+    UNION ALL
+    SELECT 'project' AS column_name, COUNT(*) AS total_rows, COUNT(DISTINCT project) AS distinct_values FROM wikimedia_pageviews
+    UNION ALL
+    SELECT 'page_title' AS column_name, COUNT(*) AS total_rows, COUNT(DISTINCT page_title) AS distinct_values FROM wikimedia_pageviews
+    UNION ALL
+    SELECT 'views' AS column_name, COUNT(*) AS total_rows, COUNT(DISTINCT views) AS distinct_values FROM wikimedia_pageviews
+    UNION ALL
+    SELECT 'response_bytes' AS column_name, COUNT(*) AS total_rows, COUNT(DISTINCT response_bytes) AS distinct_values FROM wikimedia_pageviews
+  )
+  SELECT
+    column_name,
+    total_rows,
+    distinct_values,
+    ROUND(1.0 * distinct_values / total_rows, 4) AS cardinality_ratio,
+    CASE
+      WHEN distinct_values <= 10 THEN 'Ultra-low (RLE/Constant)'
+      WHEN 1.0 * distinct_values / total_rows < 0.10 THEN 'Dictionary-friendly'
+      ELSE 'High-cardinality'
+    END AS dict_suitability
+  FROM col_stats
+  ORDER BY distinct_values ASC, column_name ASC;
+explanation: Low-cardinality columns such as project, hour_utc, and response_bytes compress to almost zero bytes under Parquet RLE-dictionary encoding, whereas high-cardinality strings like page_title fall back to Zstd plain pages.
+---
+
+Parquet automatically applies Run-Length Encoding (RLE) and dictionary encoding per column chunk when distinct values stay small, falling back to plain compressed pages when cardinality approaches row count.
+
+Profile all five columns of `wikimedia_pageviews` (`hour_utc`, `project`, `page_title`, `views`, `response_bytes`) and return:
+
+- `column_name`
+- `total_rows`
+- `distinct_values`
+- `cardinality_ratio`: `ROUND(1.0 * distinct_values / total_rows, 4)`
+- `dict_suitability`: `'Ultra-low (RLE/Constant)'` if `distinct_values <= 10`, `'Dictionary-friendly'` if `cardinality_ratio < 0.10`, else `'High-cardinality'`
+
+Order by `distinct_values ASC, column_name ASC`.

@@ -1,0 +1,147 @@
+---
+id: sql-80-world-bank-wide-to-long-melt
+title: Melt Wide Indicators into Tall Fact Rows
+type: sql
+difficulty: intermediate
+module: data-modeling
+tags:
+  - unpivot
+  - fact-tables
+  - world-bank
+datasets:
+  - world_bank_indicators
+prompt: "Transform the wide multi-measure rows of world_bank_indicators for year = 2022 and country_code IN ('BRA', 'DEU', 'IND', 'JPN', 'USA') into a tall indicator fact table using UNION ALL across gdp_usd, population, and internet_users_pct. Skip rows where the indicator value is NULL. Return country_code, country_name, year, indicator_name ('gdp_usd', 'population', or 'internet_users_pct'), and indicator_value (ROUND(CAST(val AS DOUBLE), 2)), ordered by country_code ASC, indicator_name ASC."
+starterCode: |
+  WITH filtered AS (
+    SELECT country_code, country_name, year, gdp_usd, population, internet_users_pct
+    FROM world_bank_indicators
+    WHERE year = 2022
+      AND country_code IN ('BRA', 'DEU', 'IND', 'JPN', 'USA')
+  )
+  SELECT
+    country_code,
+    country_name,
+    year,
+    'gdp_usd' AS indicator_name,
+    ROUND(CAST(gdp_usd AS DOUBLE), 2) AS indicator_value
+  FROM filtered
+  WHERE gdp_usd IS NOT NULL
+  -- Add UNION ALL branches for 'internet_users_pct' and 'population', then order
+  ;
+hints:
+  - 'Write three SELECT branches over filtered combined with UNION ALL: one each for gdp_usd, internet_users_pct, and population.'
+  - 'Cast population to DOUBLE inside ROUND(CAST(population AS DOUBLE), 2) so all three UNION ALL branches share the same DOUBLE column type.'
+  - 'Filter IS NOT NULL in each branch and order the combined result by country_code ASC, indicator_name ASC.'
+expectedQuery: |
+  WITH filtered AS (
+    SELECT
+      country_code,
+      country_name,
+      year,
+      gdp_usd,
+      population,
+      internet_users_pct
+    FROM world_bank_indicators
+    WHERE year = 2022
+      AND country_code IN ('BRA', 'DEU', 'IND', 'JPN', 'USA')
+  ),
+  melted AS (
+    SELECT
+      country_code,
+      country_name,
+      year,
+      'gdp_usd' AS indicator_name,
+      ROUND(CAST(gdp_usd AS DOUBLE), 2) AS indicator_value
+    FROM filtered
+    WHERE gdp_usd IS NOT NULL
+    UNION ALL
+    SELECT
+      country_code,
+      country_name,
+      year,
+      'internet_users_pct' AS indicator_name,
+      ROUND(CAST(internet_users_pct AS DOUBLE), 2) AS indicator_value
+    FROM filtered
+    WHERE internet_users_pct IS NOT NULL
+    UNION ALL
+    SELECT
+      country_code,
+      country_name,
+      year,
+      'population' AS indicator_name,
+      ROUND(CAST(population AS DOUBLE), 2) AS indicator_value
+    FROM filtered
+    WHERE population IS NOT NULL
+  )
+  SELECT
+    country_code,
+    country_name,
+    year,
+    indicator_name,
+    indicator_value
+  FROM melted
+  ORDER BY country_code ASC, indicator_name ASC;
+orderByMatters: true
+solution: |
+  WITH filtered AS (
+    SELECT
+      country_code,
+      country_name,
+      year,
+      gdp_usd,
+      population,
+      internet_users_pct
+    FROM world_bank_indicators
+    WHERE year = 2022
+      AND country_code IN ('BRA', 'DEU', 'IND', 'JPN', 'USA')
+  ),
+  melted AS (
+    SELECT
+      country_code,
+      country_name,
+      year,
+      'gdp_usd' AS indicator_name,
+      ROUND(CAST(gdp_usd AS DOUBLE), 2) AS indicator_value
+    FROM filtered
+    WHERE gdp_usd IS NOT NULL
+    UNION ALL
+    SELECT
+      country_code,
+      country_name,
+      year,
+      'internet_users_pct' AS indicator_name,
+      ROUND(CAST(internet_users_pct AS DOUBLE), 2) AS indicator_value
+    FROM filtered
+    WHERE internet_users_pct IS NOT NULL
+    UNION ALL
+    SELECT
+      country_code,
+      country_name,
+      year,
+      'population' AS indicator_name,
+      ROUND(CAST(population AS DOUBLE), 2) AS indicator_value
+    FROM filtered
+    WHERE population IS NOT NULL
+  )
+  SELECT
+    country_code,
+    country_name,
+    year,
+    indicator_name,
+    indicator_value
+  FROM melted
+  ORDER BY country_code ASC, indicator_name ASC;
+explanation: Melting wide columns into a tall (entity, date, metric_name, metric_value) grain avoids schema migrations whenever new indicators are added and drops sparse NULL cells naturally.
+---
+
+Wide tables put each metric in its own column (`gdp_usd`, `population`, `internet_users_pct`), whereas tall fact models store one observation per `(country_code, year, indicator_name)`.
+
+Filter `world_bank_indicators` to `year = 2022` and `country_code IN ('BRA', 'DEU', 'IND', 'JPN', 'USA')`, and melt all three non-null metrics using `UNION ALL`:
+
+- `country_code`
+- `country_name`
+- `year`
+- `indicator_name`: `'gdp_usd'`, `'internet_users_pct'`, or `'population'`
+- `indicator_value`: `ROUND(CAST(value AS DOUBLE), 2)`
+
+Order by `country_code ASC, indicator_name ASC`.

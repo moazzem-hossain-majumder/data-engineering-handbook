@@ -1,0 +1,81 @@
+---
+id: mod-08-periodic-snapshot-inventory
+title: Daily Periodic Snapshot Fact Table for Warehouse Inventory
+type: modeling
+difficulty: intermediate
+module: data-modeling
+tags:
+  - periodic-snapshot
+  - semi-additive
+  - inventory
+  - fact-tables
+prompt: 'Model a daily periodic snapshot fact table (fact_daily_inventory) capturing end-of-day semi-additive stock balances (on_hand_units, reserved_units) alongside additive daily inflows and outflows at exact daily grain.'
+starterCode: |
+  -- Grain: One row per (snapshot_date_key, warehouse_key, product_key) at 23:59:59 UTC
+
+  CREATE TABLE fact_daily_inventory (
+    ...
+  );
+
+  -- Monthly inventory report query (handling semi-additive balances safely):
+  SELECT ...
+hints:
+  - 'Use a composite primary key (snapshot_date_key, warehouse_key, product_key) to enforce exact end-of-day snapshot grain.'
+  - 'Separate semi-additive stock levels (on_hand_units, reserved_units) from additive daily flow deltas (received_units, shipped_units, returned_units).'
+  - 'When aggregating across multiple days in a month, sum on_hand_units across warehouses/products per day first, then take AVG or LAST_VALUE across days rather than SUM across time.'
+solution: |
+  -- Grain: One row per (snapshot_date_key, warehouse_key, product_key) at daily close (23:59:59 UTC).
+  CREATE TABLE fact_daily_inventory (
+    snapshot_date_key INTEGER NOT NULL REFERENCES dim_date(date_key),
+    warehouse_key INTEGER NOT NULL REFERENCES dim_warehouse(warehouse_key),
+    product_key BIGINT NOT NULL REFERENCES dim_product(product_key),
+    -- Semi-additive end-of-day stock balances (additive across warehouse & product, NOT across dates):
+    on_hand_units INTEGER NOT NULL CHECK (on_hand_units >= 0),
+    reserved_units INTEGER NOT NULL CHECK (reserved_units >= 0),
+    available_units INTEGER GENERATED ALWAYS AS (on_hand_units - reserved_units) STORED,
+    unit_cost_usd NUMERIC(10, 4) NOT NULL,
+    inventory_value_usd NUMERIC(14, 2) NOT NULL,
+    -- Additive daily movement flows (safe to SUM across both products and dates):
+    received_units INTEGER NOT NULL DEFAULT 0,
+    shipped_units INTEGER NOT NULL DEFAULT 0,
+    returned_units INTEGER NOT NULL DEFAULT 0,
+    adjustment_units INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (snapshot_date_key, warehouse_key, product_key)
+  );
+
+  -- Safe Monthly Rollup Pattern:
+  -- Compute daily system-wide stock first, then average daily balances over the month,
+  -- while summing daily flows directly across the entire month.
+  WITH daily_totals AS (
+    SELECT
+      d.year_month,
+      f.snapshot_date_key,
+      f.product_key,
+      SUM(f.on_hand_units) AS eod_on_hand,
+      SUM(f.reserved_units) AS eod_reserved,
+      SUM(f.received_units) AS day_received,
+      SUM(f.shipped_units) AS day_shipped
+    FROM fact_daily_inventory f
+    JOIN dim_date d ON f.snapshot_date_key = d.date_key
+    GROUP BY d.year_month, f.snapshot_date_key, f.product_key
+  )
+  SELECT
+    year_month,
+    product_key,
+    ROUND(AVG(eod_on_hand), 2) AS avg_daily_on_hand_units,
+    ROUND(AVG(eod_reserved), 2) AS avg_daily_reserved_units,
+    SUM(day_received) AS monthly_received_units,
+    SUM(day_shipped) AS monthly_shipped_units
+  FROM daily_totals
+  GROUP BY year_month, product_key;
+rubric:
+  - 'Enforces exact end-of-day grain with composite key (snapshot_date_key, warehouse_key, product_key).'
+  - 'Includes both semi-additive balance measures (on_hand_units, reserved_units) and additive daily movement columns.'
+  - 'Demonstrates correct aggregation over time (sum across locations per day, then AVG or closing snapshot across dates).'
+  - 'Explicitly distinguishes dense daily rows (materialized even on zero-movement days) from transaction-event logs.'
+explanation: 'Periodic snapshots trade storage volume for query simplicity: querying inventory on any historical date becomes a single equality predicate rather than an unbounded sum over all prior warehouse receipts and shipments. Storing dense daily rows ensures AVG(on_hand_units) is never biased toward days when stock happened to move.'
+---
+
+Operations teams need fast historical answers to questions like "What was our average daily on-hand stock per SKU last quarter?" and "Which warehouses ran low on stock every Friday?". Replaying every individual warehouse receipt and shipment transaction from company inception at query time is far too slow.
+
+Design `fact_daily_inventory` at an exact end-of-day periodic snapshot grain, and write the SQL pattern to aggregate monthly balances without double-counting stock across days.

@@ -1,0 +1,271 @@
+---
+title: Apache Iceberg Internals
+description: Trace Apache Iceberg snapshots from metadata JSON through manifest lists and manifest files down to Parquet, including hidden partitioning and partition evolution.
+track: storage-and-modeling
+module: warehouses-and-lakehouses
+moduleNumber: 8
+order: 3
+difficulty: advanced
+estimatedMinutes: 25
+prerequisites:
+  - medallion-architecture
+  - file-formats-and-storage
+tags:
+  - iceberg
+  - lakehouse
+  - hidden-partitioning
+  - partition-evolution
+  - metadata
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+In traditional Hive-style data lakes, querying a year of `github_events` required expensive `S3 LIST` API calls across thousands of `dt=2024-01-15/` folders, failed silently when analysts forgot to filter on the derived string partition column, and forced full-table rewrites whenever traffic growth demanded changing monthly partitions to hourly or bucketed layouts. Apache Iceberg replaces directory-listing tables with an immutable metadata tree that brings ACID snapshots, hidden partitioning, and zero-rewrite partition evolution to cloud object storage.
+
+## Core idea
+
+Apache Iceberg resolves every query through a four-level metadata hierarchy rooted in a single atomic pointer swap at the **Catalog**:
+
+1. **Catalog Pointer:** Maps `db.table` to the current `metadata/v42.metadata.json` file via an atomic Compare-And-Swap (CAS) update. Readers see either `v41` or `v42` cleanly with snapshot isolation.
+2. **Table Metadata (`v42.metadata.json`):** Stores schemas (with immutable column IDs so renames never break Parquet), partition specs, sort orders, and the list of active **Snapshots**.
+3. **Manifest List (`snap-901.avro`):** One row per manifest file belonging to that snapshot, holding partition-level `[min, max]` bounds so query planners skip entire manifests without opening them.
+4. **Manifest Files (`m-001.avro`):** Lists individual **Parquet/ORC data file paths** alongside per-file row counts and column-level `[lower_bound, upper_bound, null_count]` statistics for fine-grained file pruning.
+
+```mermaid
+flowchart TD
+  Cat["Catalog Pointer (atomic CAS swap)"] --> Meta["v42.metadata.json (schema, partition specs, snapshots)"]
+  Meta --> ML["Manifest List (snap-901.avro: partition min/max bounds)"]
+  ML --> MF["Manifest File (m-001.avro: file paths + column min/max)"]
+  MF --> Parq["Parquet Data Files (zero S3 LIST calls)"]
+```
+
+**Hidden partitioning & partition evolution:** Instead of forcing users to store and filter a separate `event_date` string column (`WHERE event_date = '2024-01-15'`), Iceberg records transform expressions like `days(created_at)` or `bucket(8, repo_id)` inside the partition spec. When an analyst filters `WHERE created_at >= TIMESTAMP '2024-01-15 15:10:00'`, Iceberg translates the timestamp predicate automatically to prune non-matching partitions. Better still, evolving from `months(created_at)` to `days(created_at)` + `bucket(8, repo_id)` appends a new `partition-spec-id` to `metadata.json` without rewriting a single historical Parquet file!
+
+## Worked example
+
+First, let's simulate Iceberg's hidden composite partitioning (`10-minute window` + `bucket(8, repo_id)`) in DuckDB over `github_events`, confirming even distribution across hash buckets:
+
+```sql
+SELECT
+  DATE_TRUNC('minute', created_at) - (EXTRACT('minute' FROM created_at)::INT % 10) * INTERVAL '1 minute' AS part_window_10m,
+  ABS(HASH(repo_id)) % 8 AS hidden_bucket_id,
+  COUNT(*) AS events,
+  COUNT(DISTINCT repo_id) AS distinct_repos
+FROM github_events
+GROUP BY 1, 2
+ORDER BY 1, 2
+LIMIT 8;
+```
+
+DuckDB output:
+
+```text
+part_window_10m     | hidden_bucket_id | events | distinct_repos
+--------------------+------------------+--------+---------------
+2024-01-15 15:00:00 |                0 |    768 |            572
+2024-01-15 15:00:00 |                1 |    820 |            568
+2024-01-15 15:00:00 |                2 |    878 |            534
+2024-01-15 15:00:00 |                3 |    803 |            516
+2024-01-15 15:00:00 |                4 |    934 |            527
+2024-01-15 15:00:00 |                5 |    989 |            577
+2024-01-15 15:00:00 |                6 |    723 |            547
+2024-01-15 15:00:00 |                7 |    718 |            545
+```
+
+Notice how `bucket(8, repo_id)` spreads `~718–989` events per 10-minute window evenly across 8 bounded Parquet files, eliminating both small-file explosion and hot partitions. Next, let's diff two simulated Iceberg snapshot manifest maps in Python to see how snapshots share untouched files (`part-001.parquet`) while isolating added and deleted files:
+
+```python
+snap_1 = {
+    "s3://lake/gh/part-000.parquet": {"rows": 4200, "min_ts": "15:00", "max_ts": "15:15"},
+    "s3://lake/gh/part-001.parquet": {"rows": 3800, "min_ts": "15:00", "max_ts": "15:15"},
+}
+snap_2 = {
+    "s3://lake/gh/part-001.parquet": {"rows": 3800, "min_ts": "15:00", "max_ts": "15:15"},
+    "s3://lake/gh/part-002.parquet": {"rows": 6100, "min_ts": "15:00", "max_ts": "15:30"},
+}
+
+added = sorted(set(snap_2) - set(snap_1))
+removed = sorted(set(snap_1) - set(snap_2))
+retained = sorted(set(snap_1) & set(snap_2))
+print(f"added={added} removed={removed} retained={retained}")
+```
+
+Python output:
+
+```text
+added=['s3://lake/gh/part-002.parquet'] removed=['s3://lake/gh/part-000.parquet'] retained=['s3://lake/gh/part-001.parquet']
+```
+
+Key mechanics explained:
+
+- `ABS(HASH(repo_id)) % 8`: demonstrates Iceberg's hidden hash bucketing transform, enabling point lookups (`WHERE repo_id = 12345`) to prune 7 out of 8 buckets inside every time window.
+- Snapshot structural sharing (`retained`): rewriting or deleting `part-000.parquet` leaves `part-001.parquet` untouched, so snapshot `snap_1` remains queryable for time travel while `snap_2` commits cleanly.
+- Zero `S3 LIST` latency: planners read Avro manifests directly rather than listing object storage prefixes.
+
+## Common mistakes
+
+- **Over-partitioning with high-cardinality columns like raw `repo_id` or `actor_id`:** Symptom: creating millions of single-row Parquet files causes manifest bloat and throttles Iceberg commits. Fix: use `bucket(N, repo_id)` or `truncate(W, col)` transforms so partition count stays bounded.
+- **Wrapping a timestamp column in `DATE(created_at) = '2024-01-15'` on non-Iceberg vs. Iceberg tables:** Symptom: in legacy Hive tables, queries using `DATE(created_at)` fail to prune `dt='2024-01-15'` folders; even in Iceberg, avoid wrapping indexed columns in unnecessary UDFs when simple half-open range predicates (`created_at >= t1 AND t2 > created_at`) suffice. Fix: filter directly on the source column (`created_at`) so Iceberg applies its stored partition transform automatically.
+- **Rewriting the whole table manually just to change partition granularity:** Symptom: copying petabytes of old partitions from monthly to daily folders creates massive cloud egress and compute bills. Fix: execute `ALTER TABLE ... ADD PARTITION FIELD days(created_at)` in place; Iceberg handles mixed old/new partition specs cleanly at read time.
+- **Never expiring old snapshots or rewriting manifests:** Symptom: thousands of rapid streaming micro-commits accumulate tens of thousands of tiny manifest files, slowing query planning. Fix: schedule regular `expire_snapshots` and `rewrite_manifests` maintenance procedures.
+
+## Practice
+
+Model Iceberg hidden partitions, inspect bucket distributions, and diff snapshot manifests in these problems:
+
+- <a href={withBase('/problems/mod-17-iceberg-hidden-partitioning/')}>Design an Apache Iceberg Partition Evolution Strategy</a>: plan transitions from coarse time partitions to hidden time + bucket
+  specs.
+- <a href={withBase('/problems/sql-96-github-iceberg-hidden-partition-bucket/')}>Simulate Iceberg Hidden Bucket Partitioning on GitHub Events</a>: inspect skew and bucket counts across
+  `github_events`.
+- <a href={withBase('/problems/py-36-iceberg-snapshot-manifest-diff/')}>Diff Apache Iceberg Snapshot Manifests in Python</a>: compute added, removed, and pruned files across snapshots.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="lakehouse-iceberg-internals"
+  questions={[
+    {
+      id: 'q1-iceberg-hierarchy',
+      prompt: 'What is the correct top-down traversal order inside an Apache Iceberg table snapshot?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Parquet files -> Manifest List -> metadata.json -> Catalog',
+          explanation: 'Reads start at the Catalog pointer and drill down to Parquet files.',
+        },
+        {
+          label: 'B',
+          text: 'Catalog -> metadata.json -> Manifest List -> Manifest Files -> Parquet data files',
+          explanation: 'Each layer narrows the search space using snapshot pointers, partition ranges, and per-file column bounds.',
+        },
+        {
+          label: 'C',
+          text: 'S3 LIST -> Parquet files -> Manifest Files',
+          explanation: 'Iceberg eliminates S3 directory listing completely.',
+        },
+        {
+          label: 'D',
+          text: 'Manifest Files -> Catalog -> metadata.json',
+          explanation: 'Catalog holds the root pointer to metadata.json.',
+        },
+      ],
+    },
+    {
+      id: 'q2-hidden-partitioning',
+      prompt: 'How does Iceberg hidden partitioning eliminate a classic Hive table pruning bug?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Users query the natural timestamp column directly while Iceberg applies stored transforms (such as days(created_at)) to prune partitions automatically.',
+          explanation: 'Analysts never need to remember extra derived dt string columns or manual date formatting.',
+        },
+        {
+          label: 'B',
+          text: 'Iceberg hides all Parquet files behind an encrypted SQLite database.',
+          explanation: 'Parquet files sit openly on cloud object storage.',
+        },
+        {
+          label: 'C',
+          text: 'Iceberg disables partition pruning so every query scans everything.',
+          explanation: 'Hidden partitioning improves pruning reliability.',
+        },
+        {
+          label: 'D',
+          text: 'Iceberg merges all tables into one Parquet file.',
+          explanation: 'Tables remain partitioned across many Parquet files.',
+        },
+      ],
+    },
+    {
+      id: 'q3-partition-evolution',
+      prompt: 'What happens to existing Parquet files when you evolve an Iceberg table from months(ts) to days(ts)?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'All historical Parquet files are immediately deleted.',
+          explanation: 'Historical files stay intact and remain queryable.',
+        },
+        {
+          label: 'B',
+          text: 'Iceberg rewrites the entire historical table synchronously.',
+          explanation: 'Zero historical data is rewritten during partition evolution.',
+        },
+        {
+          label: 'C',
+          text: 'Only new writes use the daily partition spec while historical manifests continue reading older monthly files via stored spec IDs.',
+          explanation: 'Split planning evaluates each file against the partition spec ID recorded when it was written.',
+        },
+        {
+          label: 'D',
+          text: 'Queries fail until you drop the old snapshots.',
+          explanation: 'Iceberg supports heterogeneous partition specs across snapshots cleanly.',
+        },
+      ],
+    },
+    {
+      id: 'q4-bucket-cardinality',
+      prompt: 'Why choose bucket(16, repo_id) instead of partitioning directly on raw repo_id for 50,000 repositories?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Parquet forbids integer partition values.',
+          explanation: 'Parquet and Iceberg handle integer values fine.',
+        },
+        {
+          label: 'B',
+          text: 'Hashing increases file count exponentially.',
+          explanation: 'Modulo bucketing caps partitions strictly to N buckets (16).',
+        },
+        {
+          label: 'C',
+          text: 'Bucket transforms delete duplicate records automatically.',
+          explanation: 'Bucketing groups files physically without deduplicating rows.',
+        },
+        {
+          label: 'D',
+          text: 'Raw repo_id creates 50,000 tiny files per time window, whereas bucket(16, repo_id) bounds partition count while preserving point-lookup pruning.',
+          explanation: 'Fixed bucketing balances file sizes against predicate pushdown.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (Catalog -> metadata.json -> Manifest List -> Manifest Files -> Parquet), 2-A (query natural columns while Iceberg
+    applies hidden transforms), 3-C (partition evolution keeps historical files intact), 4-D (bucketing prevents small-file explosion).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'apache/iceberg: Table Specification',
+      url: 'https://iceberg.apache.org/spec/',
+      note: 'Authoritative specification for Iceberg metadata JSON, manifest lists, column bounds, and partition evolution.',
+    },
+    {
+      title: 'Apache Iceberg Docs: Hidden Partitioning & Evolution',
+      url: 'https://iceberg.apache.org/docs/latest/partitioning/',
+      note: 'Examples of days, hours, truncate, and bucket transforms in production lakehouses.',
+    },
+    {
+      title: 'data-engineering-community/data-engineering-wiki: Open Table Formats',
+      url: 'https://github.com/data-engineering-community/data-engineering-wiki',
+      note: 'Comparison of Apache Iceberg metadata pruning against traditional Hive directories.',
+    },
+  ]}
+/>

@@ -1,0 +1,87 @@
+---
+id: mod-02-postgres-partition-keys
+title: PostgreSQL Range Partitioning and Local Indexes for Event Logs
+type: modeling
+difficulty: intermediate
+module: databases
+tags:
+  - postgresql
+  - partitioning
+  - indexing
+  - b-tree
+  - retention
+dataset: github_events
+prompt: 'Design a declarative PostgreSQL time-partitioned table and local composite B-tree index strategy for an append-heavy GitHub event stream that supports fast 7-day repository/actor lookups and instant 90-day partition drops.'
+starterCode: |
+  -- Target queries:
+  -- 1. Recent events for a repository in the last 7 days
+  -- 2. Recent activity for an actor_id ordered by created_at DESC
+  -- 3. Daily retention job dropping partitions older than 90 days
+
+  CREATE TABLE github_events_log (
+    ...
+  ) PARTITION BY ...;
+
+  -- Create sample partitions and local composite indexes:
+hints:
+  - 'PostgreSQL requires any PRIMARY KEY or UNIQUE constraint on a partitioned table to include all partition key columns, so use PRIMARY KEY (event_id, created_at).'
+  - 'Partition by RANGE (created_at) at daily or weekly boundaries rather than monthly if each day generates tens of millions of events, so retention drops remain fast and index trees stay shallow.'
+  - 'Define composite B-tree indexes with the equality column first and timestamp descending second, such as (repo_id, created_at DESC) and (actor_id, created_at DESC).'
+solution: |
+  CREATE TABLE github_events_log (
+    event_id VARCHAR(64) NOT NULL,
+    event_type VARCHAR(64) NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL,
+    actor_id BIGINT NOT NULL,
+    actor_login VARCHAR(128) NOT NULL,
+    repo_id BIGINT NOT NULL,
+    repo_name VARCHAR(256) NOT NULL,
+    org_login VARCHAR(128),
+    is_public BOOLEAN NOT NULL DEFAULT TRUE,
+    payload_action VARCHAR(64),
+    commit_count BIGINT,
+    ref_type VARCHAR(64),
+    PRIMARY KEY (event_id, created_at)
+  ) PARTITION BY RANGE (created_at);
+
+  CREATE TABLE github_events_log_2024_01_15
+    PARTITION OF github_events_log
+    FOR VALUES FROM ('2024-01-15 00:00:00+00') TO ('2024-01-16 00:00:00+00');
+
+  CREATE TABLE github_events_log_2024_01_16
+    PARTITION OF github_events_log
+    FOR VALUES FROM ('2024-01-16 00:00:00+00') TO ('2024-01-17 00:00:00+00');
+
+  CREATE TABLE github_events_log_default
+    PARTITION OF github_events_log DEFAULT;
+
+  -- Local composite B-tree indexes created automatically on every child partition:
+  CREATE INDEX idx_gh_events_repo_time
+    ON github_events_log (repo_id, created_at DESC);
+
+  CREATE INDEX idx_gh_events_actor_time
+    ON github_events_log (actor_id, created_at DESC);
+
+  -- Optional partial index for PR/Issue moderation queues:
+  CREATE INDEX idx_gh_events_type_action_time
+    ON github_events_log (event_type, created_at DESC)
+    WHERE payload_action IS NOT NULL;
+
+  -- Retention pattern (instant metadata drop without VACUUM bloat):
+  -- ALTER TABLE github_events_log DETACH PARTITION github_events_log_2023_10_15 CONCURRENTLY;
+  -- DROP TABLE github_events_log_2023_10_15;
+rubric:
+  - 'Declares PARTITION BY RANGE (created_at) with explicit non-overlapping child partition bounds.'
+  - 'Includes created_at inside the composite PRIMARY KEY (event_id, created_at) as required by PostgreSQL.'
+  - 'Orders composite B-tree index keys as (repo_id, created_at DESC) and (actor_id, created_at DESC) for single-range index scans.'
+  - 'Includes a partition retention mechanism (DETACH PARTITION CONCURRENTLY plus DROP TABLE) avoiding massive DELETE and VACUUM overhead.'
+explanation: 'Declarative RANGE partitioning on created_at lets the PostgreSQL planner prune inactive partitions when queries filter on recent timestamps and keeps hot B-tree indexes fitting in shared buffers. Including created_at in the primary key satisfies PostgreSQL local uniqueness rules, while dropping detached partitions reclaims storage immediately without dead-tuple vacuum storms.'
+---
+
+Your operational PostgreSQL service ingests `github_events` at 25 million events per day and retains 90 days of queryable history.
+
+Design the partitioned table DDL, child partitions, and local indexes to handle:
+
+1. Point-range queries fetching the latest 50 events for a given `repo_id` or `actor_id` over the past 7 days.
+2. Daily expiration of data older than 90 days without causing table bloat or autovacuum stalls.
+3. Uniqueness enforcement per `event_id` within its partition window.

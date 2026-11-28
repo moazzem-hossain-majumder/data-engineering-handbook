@@ -1,0 +1,111 @@
+---
+id: mod-07-scd-type6-hybrid-territory
+title: SCD Type 6 Hybrid Customer and Territory Dimension
+type: modeling
+difficulty: intermediate
+module: data-modeling
+tags:
+  - scd-type-6
+  - hybrid-scd
+  - dimensions
+  - bi-reporting
+datasets:
+  - retail_customers
+  - retail_orders
+prompt: 'Model an SCD Type 6 (1 + 2 + 3) hybrid customer and territory dimension that preserves point-in-time historical customer geography alongside overwritten current geography for dual-perspective BI reporting.'
+starterCode: |
+  CREATE TABLE dim_customer_scd6 (
+    customer_sk BIGINT PRIMARY KEY,
+    customer_id BIGINT NOT NULL,
+    -- Type 1 (current) columns:
+    ...
+    -- Type 2 (historical) columns & validity window:
+    ...
+    -- Type 3 (prior) column:
+    ...
+  );
+
+  -- Dual-perspective query & update pattern:
+hints:
+  - 'Type 6 combines Type 2 (new row per change with historical_* attributes and effective dates), Type 1 (overwrite current_* columns across ALL rows for that customer_id), and Type 3 (optional prior_* column for direct before/after slicing).'
+  - 'Fact rows keep their immutable customer_sk pointing to the version active at invoice_at; BI tools can then group by either historical_country (as-was) or current_country (as-is) without changing joins.'
+  - 'When a customer moves countries or changes support_rep_id, remember to run an UPDATE on prior Type 2 rows for that customer_id to propagate the new current_* values.'
+solution: |
+  CREATE TABLE dim_customer_scd6 (
+    customer_sk BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    customer_id BIGINT NOT NULL,
+    first_name VARCHAR(100) NOT NULL,
+    last_name VARCHAR(100) NOT NULL,
+    -- Type 2 (as-was historical attributes at invoice time):
+    historical_city VARCHAR(100) NOT NULL,
+    historical_state VARCHAR(50),
+    historical_country VARCHAR(100) NOT NULL,
+    historical_support_rep_id BIGINT NOT NULL,
+    -- Type 1 (as-is current attributes, overwritten across ALL rows of customer_id):
+    current_city VARCHAR(100) NOT NULL,
+    current_state VARCHAR(50),
+    current_country VARCHAR(100) NOT NULL,
+    current_support_rep_id BIGINT NOT NULL,
+    -- Type 3 (previous territory snapshot for quick transition analysis):
+    prior_country VARCHAR(100),
+    -- SCD Type 2 lifecycle columns:
+    effective_from TIMESTAMP NOT NULL,
+    effective_to TIMESTAMP NOT NULL DEFAULT TIMESTAMP '9999-12-31 23:59:59',
+    is_current BOOLEAN NOT NULL DEFAULT TRUE
+  );
+
+  -- Update Workflow when customer_id = 42 relocates or gets reassigned a support rep:
+  -- 1. Expire old active Type 2 row:
+  UPDATE dim_customer_scd6
+  SET effective_to = CURRENT_TIMESTAMP, is_current = FALSE
+  WHERE customer_id = 42 AND is_current = TRUE;
+
+  -- 2. Insert new active Type 2 row capturing prior_country from previous version:
+  INSERT INTO dim_customer_scd6 (
+    customer_id, first_name, last_name,
+    historical_city, historical_state, historical_country, historical_support_rep_id,
+    current_city, current_state, current_country, current_support_rep_id,
+    prior_country, effective_from, is_current
+  )
+  SELECT
+    s.customer_id, s.first_name, s.last_name,
+    s.city, s.state, s.country, s.support_rep_id,
+    s.city, s.state, s.country, s.support_rep_id,
+    prev.historical_country,
+    CURRENT_TIMESTAMP,
+    TRUE
+  FROM stg_customer_changes s
+  JOIN dim_customer_scd6 prev
+    ON s.customer_id = prev.customer_id
+   AND prev.effective_to = (SELECT MAX(effective_to) FROM dim_customer_scd6 WHERE customer_id = 42 AND is_current = FALSE)
+  WHERE s.customer_id = 42;
+
+  -- 3. Type 1 overwrite: sync current_* columns across EVERY historical row for customer_id = 42:
+  UPDATE dim_customer_scd6 d
+  SET
+    current_city = s.city,
+    current_state = s.state,
+    current_country = s.country,
+    current_support_rep_id = s.support_rep_id
+  FROM stg_customer_changes s
+  WHERE d.customer_id = s.customer_id AND d.customer_id = 42;
+
+  -- Dual-perspective BI query from one immutable fact join:
+  SELECT
+    d.historical_country AS country_at_purchase,
+    d.current_country AS current_aligned_territory,
+    SUM(f.total) AS invoice_revenue
+  FROM fact_orders f
+  JOIN dim_customer_scd6 d ON f.customer_sk = d.customer_sk
+  GROUP BY d.historical_country, d.current_country;
+rubric:
+  - 'Includes paired historical_* (Type 2) and current_* (Type 1) attribute columns on the same dimension table.'
+  - 'Captures prior_country (Type 3) or transition metadata plus Type 2 effective_from, effective_to, and is_current fields.'
+  - 'Back-propagates current_* updates across all existing historical rows for a changed customer_id.'
+  - 'Demonstrates how one join on customer_sk supports both as-was and as-is territory revenue reporting.'
+explanation: 'SCD Type 6 solves the classic finance-versus-sales disagreement: finance wants historical sales attributed to where the customer lived when invoiced (historical_country), whereas sales reps want all historical revenue rolled up under today territory alignments (current_country). The tradeoff is higher write amplification on updates because all prior versions of a customer row must receive updated current_* values.'
+---
+
+Sales leadership regularly re-assigns `support_rep_id` territories and customers relocate across `city`, `state`, and `country` in `retail_customers`. Finance requires historical `retail_orders` revenue frozen under the territory active on `invoice_at`, while Sales wants past revenue restated under today's rep and country assignments.
+
+Design an SCD Type 6 hybrid customer dimension supporting both perspectives simultaneously.

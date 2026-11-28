@@ -1,0 +1,274 @@
+---
+title: Table Partitioning and Sharding
+description: Scale large operational tables using PostgreSQL declarative range, list, and hash partitioning alongside horizontal multi-node sharding strategies.
+track: storage-and-modeling
+module: databases
+moduleNumber: 5
+order: 5
+difficulty: intermediate
+estimatedMinutes: 20
+prerequisites:
+  - indexes-btree-and-lsm
+tags:
+  - partitioning
+  - sharding
+  - postgresql
+  - pruning
+  - hotspots
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Deleting 30 days of old telemetry via `DELETE FROM github_events WHERE '2024-01-01' > created_at` generates gigabytes of WAL traffic, marks millions of dead tuples, and forces `autovacuum` to churn for hours. Meanwhile, a single unpartitioned B-tree index grows taller than available RAM, slowing every new insert. Declarative table partitioning splits one logical table into smaller physical child tables on a single server so pruning skips cold partitions and dropping expired data finishes in milliseconds. When write or storage demands exceed one machine entirely, horizontal sharding spreads partitions across independent database nodes.
+
+## Core idea
+
+Distinguish **single-node partitioning** from **multi-node sharding** clearly:
+
+- **Declarative Partitioning (PostgreSQL `PARTITION BY`):** splits one parent table into physical child partitions inside the same instance. PostgreSQL supports three strategies:
+  1. **`RANGE`:** contiguous intervals on timestamps or monotonic IDs (such as daily or monthly `created_at` buckets). Ideal for time-series ingestion and instant retention cleanup via `DROP TABLE events_2023_12` or `DETACH PARTITION`.
+  2. **`LIST`:** discrete category values such as `region IN ('us-east', 'eu-west')` for data residency or market isolation.
+  3. **`HASH`:** modulo distribution across `N` buckets (`PARTITION BY HASH (repo_id)`) to flatten write contention or keep individual indexes small when no natural date/region split exists.
+- **Partition Pruning:** when a query specifies a sargable predicate on the partition key (`created_at >= TIMESTAMP '2024-01-15 15:10:00'`), PostgreSQL skips non-matching partitions during planning (**static pruning**) or execution (**runtime pruning**), scanning only the matching child tables and their smaller local indexes.
+
+```mermaid
+flowchart TD
+  Parent["github_events (Partitioned Parent)"] --> P1["p_15_00 (15:00 - 15:10)"]
+  Parent --> P2["p_15_10 (15:10 - 15:20)"]
+  Parent --> P3["p_15_20 (15:20 - 15:30)"]
+  Query["WHERE created_at in 15:10..15:20"] -->|"Partition Pruning skips p_15_00 & p_15_20"| P2
+```
+
+When a single PostgreSQL server hits vertical CPU, IOPS, or storage limits, **horizontal sharding** (using Citus, Vitess, CockroachDB, or application-level shard routing) distributes slices across separate physical nodes:
+
+- **Choosing a shard key:** a good shard key distributes writes evenly and keeps frequent joins and transactions local to one shard (such as `tenant_id` in B2B SaaS or `customer_id` in e-commerce).
+- **Range sharding vs. hash sharding:** range sharding by `created_at` supports fast range scans yet funnels 100% of current writes onto the single newest shard (**hot-shard write bottleneck**). Consistent hashing spreads live writes across every shard evenly, yet range scans and cross-shard joins degrade into expensive **scatter-gather** queries across all nodes.
+- **Mega-tenant skew:** sharding by `org_login` on `github_events` or `tenant_id` in SaaS collapses if one massive customer generates 40% of total traffic, creating a permanent hot shard unless split with composite `(tenant_id, bucket)` keys.
+
+## Worked example
+
+In `github_events`, timestamps cover a tight half-hour burst on `2024-01-15`. Querying 10-minute range buckets simulates how range partitioning divides event volume and repository activity across time slices:
+
+```sql
+SELECT
+  DATE_TRUNC('minute', created_at) - (CAST(EXTRACT(MINUTE FROM created_at) AS INTEGER) % 10) * INTERVAL '1 minute' AS partition_10m,
+  COUNT(*) AS events,
+  COUNT(DISTINCT repo_id) AS active_repos,
+  SUM(COALESCE(commit_count, 0)) AS total_commits
+FROM github_events
+WHERE created_at >= TIMESTAMP '2024-01-15 15:00:00'
+  AND TIMESTAMP '2024-01-15 15:30:00' > created_at
+GROUP BY 1
+ORDER BY 1;
+```
+
+Running this aggregation in DuckDB shows balanced load across the three 10-minute partitions:
+
+```text
+partition_10m       | events | active_repos | total_commits
+--------------------+--------+--------------+--------------
+2024-01-15 15:00:00 |   6633 |         4386 |         14277
+2024-01-15 15:10:00 |   6699 |         4522 |         12556
+2024-01-15 15:20:00 |   6175 |         4021 |         13216
+```
+
+Next, inspect partition key distribution in Python if you instead chose `org_login` or `event_type` as a `LIST` or `HASH` shard key on `github_events.parquet`. Checking top-bucket skew upfront prevents deploying a lopsided shard layout:
+
+```python
+import os
+from collections import Counter
+import pyarrow.parquet as pq
+
+data_dir = os.environ.get("DATA_DIR", "public/data")
+rows = pq.read_table(
+    os.path.join(data_dir, "github_events.parquet"),
+    columns=["event_type", "org_login", "repo_id"],
+).to_pylist()
+
+total = len(rows)
+null_orgs = sum(1 for r in rows if r["org_login"] is None)
+top_types = Counter(r["event_type"] for r in rows).most_common(3)
+shard_counts = Counter(r["repo_id"] % 4 for r in rows)
+
+print(f"Total events: {total}, rows with NULL org_login: {null_orgs} ({100.0 * null_orgs / total:.1f}%)")
+print("Top event_type skew:", top_types)
+print("4-way hash(repo_id) distribution:", sorted(shard_counts.items()))
+```
+
+Output against `public/data/github_events.parquet`:
+
+```text
+Total events: 20000, rows with NULL org_login: 14624 (73.1%)
+Top event_type skew: [('PushEvent', 12710), ('CreateEvent', 2146), ('PullRequestEvent', 1347)]
+4-way hash(repo_id) distribution: [(0, 5702), (1, 5001), (2, 4738), (3, 4559)]
+```
+
+Notice the stark contrast: sharding or partitioning by `org_login` dumps `73.1%` (`14,624` rows) into a single `NULL`/`DEFAULT` partition, and `LIST` partitioning by `event_type` concentrates `63.6%` (`12,710` rows) into `PushEvent`. Hashing `repo_id` across 4 shards balances writes evenly around ~5,000 rows per bucket while keeping all events for the same repository co-located on one node.
+
+## Common mistakes
+
+- **Partitioning a small 2 GB table into 1,000 hourly child tables:** Symptom: query planning time exceeds actual query execution time because PostgreSQL opens metadata locks on hundreds of partitions during every `SELECT`. Fix: keep partition counts practical (hundreds of partitions, not tens of thousands) and target ~10 GB to 50 GB per child partition.
+- **Wrapping the partition key in a function inside `WHERE`:** Symptom: `WHERE DATE(created_at) = '2024-01-15'` defeats partition pruning and scans every historical partition. Fix: write sargable half-open bounds (`created_at >= TIMESTAMP '2024-01-15' AND TIMESTAMP '2024-01-16' > created_at`).
+- **Choosing a nullable or skewed column as a hash shard key:** Symptom: 73.1% of `github_events` have `NULL` `org_login`, routing nearly three-quarters of all traffic onto a single shard. Fix: audit cardinality and NULL share before selecting a shard key, and pick high-cardinality non-null keys (`repo_id`, `customer_id`).
+- **Running `DELETE` across old partitions instead of `DROP` / `DETACH`:** Symptom: purging old months triggers massive WAL amplification and vacuum pressure. Fix: range-partition by time and run `ALTER TABLE ... DETACH PARTITION ... CONCURRENTLY` followed by `DROP TABLE`.
+
+## Practice
+
+Evaluate partition pruning on event timestamps, select PostgreSQL partition keys, and pair composite indexes cleanly:
+
+- <a href={withBase('/problems/sql-66-github-partition-pruning-hourly-rollups/')}>Roll Up GitHub Events Across Partition-Friendly Windows</a>: compute clean time-bucketed event and commit totals with
+  sargable range predicates.
+- <a href={withBase('/problems/mod-02-postgres-partition-keys/')}>Select PostgreSQL Partition and Shard Keys</a>: balance pruning selectivity, retention management, and skew avoidance.
+- <a href={withBase('/problems/sql-65-retail-composite-index-order-country-date/')}>Aggregate Retail Orders with Equality-First Composite Predicates</a>: combine partition filtering with leftmost
+  prefix B-tree indexes.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="db-partitioning-sharding"
+  questions={[
+    {
+      id: 'q1-retention-drop',
+      prompt: 'Why is daily or monthly RANGE partitioning preferred over DELETE for enforcing a 90-day retention policy in PostgreSQL?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'DELETE is forbidden on tables larger than 1 GB.',
+          explanation: 'DELETE works on any table size, though it generates heavy WAL and dead tuples.',
+        },
+        {
+          label: 'B',
+          text: 'Detaching and dropping an expired partition is an instant metadata operation with zero dead-tuple bloat or vacuum churn.',
+          explanation: 'DROP TABLE on a detached partition frees OS disk space immediately without scanning rows.',
+        },
+        {
+          label: 'C',
+          text: 'RANGE partitions automatically compress data with Zstd.',
+          explanation: 'PostgreSQL heap storage uses standard page layout unless specialized extensions are installed.',
+        },
+        {
+          label: 'D',
+          text: 'Partitioned tables require no primary keys or indexes.',
+          explanation: 'You still index individual partitions for fast query seeks.',
+        },
+      ],
+    },
+    {
+      id: 'q2-pruning-failure',
+      prompt: 'Why does WHERE EXTRACT(YEAR FROM created_at) = 2024 fail to trigger static partition pruning on a RANGE(created_at) table?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'PostgreSQL only prunes HASH partitions.',
+          explanation: 'PostgreSQL prunes RANGE, LIST, and HASH partitions.',
+        },
+        {
+          label: 'B',
+          text: 'EXTRACT returns a boolean instead of an integer.',
+          explanation: 'EXTRACT returns a numeric value, yet wrapping the column hides raw range bounds from the planner.',
+        },
+        {
+          label: 'C',
+          text: 'Applying EXTRACT() makes the predicate non-sargable, hiding raw partition boundaries from the query planner.',
+          explanation: "Rewrite as created_at >= TIMESTAMP '2024-01-01' AND created_at < TIMESTAMP '2025-01-01' so pruning eliminates other years.",
+        },
+        {
+          label: 'D',
+          text: 'Partition pruning only works inside DuckDB.',
+          explanation: 'PostgreSQL supports both static and runtime partition pruning natively.',
+        },
+      ],
+    },
+    {
+      id: 'q3-timestamp-sharding-hotspot',
+      prompt: 'What happens if you horizontally shard a high-throughput write table across 8 nodes using RANGE(created_at)?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'All real-time inserts hit only the single newest time-range shard while the other 7 shards sit idle for writes.',
+          explanation: 'Hash sharding on customer_id or repo_id spreads live writes across all 8 nodes evenly.',
+        },
+        {
+          label: 'B',
+          text: 'Writes automatically spread equally across all 8 shards.',
+          explanation: 'Current timestamps all fall inside the single active range bucket.',
+        },
+        {
+          label: 'C',
+          text: 'Cross-shard foreign keys execute twice as fast.',
+          explanation: 'Cross-shard operations require network round trips and distributed coordination.',
+        },
+        {
+          label: 'D',
+          text: 'Each shard stops recording WAL records.',
+          explanation: 'Every physical database node keeps its own WAL for durability.',
+        },
+      ],
+    },
+    {
+      id: 'q4-skewed-shard-key',
+      prompt: 'In github_events, why is org_login a poor shard key compared to repo_id?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'repo_id is a string while org_login is an integer.',
+          explanation: 'repo_id is an integer and org_login is a nullable string.',
+        },
+        {
+          label: 'B',
+          text: 'org_login is unique on every row.',
+          explanation: 'Many events belong to the same organization, and most belong to personal accounts with NULL org_login.',
+        },
+        {
+          label: 'C',
+          text: 'SQL prohibits hashing VARCHAR columns.',
+          explanation: 'Hash partitioning supports text columns natively, though skew still breaks balance.',
+        },
+        {
+          label: 'D',
+          text: '73.1% of github_events rows have NULL org_login, routing nearly three-quarters of all data to one overloaded shard.',
+          explanation: 'Hashing a high-cardinality non-null key like repo_id distributes rows evenly across shards.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (DROP PARTITION avoids DELETE bloat), 2-C (non-sargable functions block pruning), 3-A (range-sharding current
+    timestamps creates a single hot shard), 4-D (73.1% NULL org_login causes extreme shard skew).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'PostgreSQL Documentation: Table Partitioning',
+      url: 'https://www.postgresql.org/docs/current/ddl-partitioning.html',
+      note: 'Covers declarative RANGE, LIST, and HASH syntax, constraint exclusion, and partition pruning.',
+    },
+    {
+      title: 'Citus Documentation: Choosing a Distribution Column',
+      url: 'https://docs.citusdata.com/en/stable/sharding/data_modeling.html',
+      note: 'Practical guidelines for multi-tenant shard key selection, co-location, and avoiding data skew.',
+    },
+    {
+      title: 'data-engineering-community/data-engineering-wiki',
+      url: 'https://github.com/data-engineering-community/data-engineering-wiki',
+      note: 'Community storage notes comparing single-node partitioning and distributed database sharding.',
+    },
+  ]}
+/>

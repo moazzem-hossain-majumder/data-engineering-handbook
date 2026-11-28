@@ -1,0 +1,296 @@
+---
+title: CDC Concepts and Log Tailing
+description: Compare query polling, database triggers, and WAL log-tailing CDC, manage LSN watermarks safely, and prevent dual-write bugs using the transactional outbox pattern.
+track: storage-and-modeling
+module: databases
+moduleNumber: 5
+order: 7
+difficulty: advanced
+estimatedMinutes: 20
+prerequisites:
+  - replication-and-failover
+tags:
+  - cdc
+  - wal
+  - debezium
+  - outbox-pattern
+  - lsn
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+An ingestion job queries `SELECT * FROM orders WHERE updated_at > last_run` every five minutes to feed the analytics warehouse. Two silent failures break trust in the numbers within a week: hard `DELETE` statements vanish from the source table without leaving an `updated_at` trace, and a long-running transaction whose `updated_at` timestamp was assigned at `14:59:58` commits at `15:00:04`, skipping right past the `15:00:00` poll watermark! Change Data Capture (CDC) via Write-Ahead Log tailing solves both gaps without hammering OLTP indexes with polling queries.
+
+## Core idea
+
+Teams extract row-level mutations from OLTP databases using three escalating patterns:
+
+1. **Query-based `updated_at` polling:** runs periodic SQL queries filtering a watermark column. Easy to start, yet misses hard deletes completely, misses multi-update intermediate states between polls, adds heavy index/scan load to the primary, and drops late-committing in-flight transactions unless overlapped with deduplication windows.
+2. **Trigger-based CDC:** attaches `AFTER INSERT OR UPDATE OR DELETE` SQL triggers that write row deltas into an audit shadow table. Captures deletes and exact old/new images atomically, yet forces every OLTP write to pay synchronous double-write and lock contention overhead.
+3. **Log-tailing CDC (Debezium + PostgreSQL logical replication slots):** reads committed changes directly from the database Write-Ahead Log (`pgoutput` in PostgreSQL, binlog in MySQL). Reads happen sequentially after the commit path, imposing minimal OLTP overhead while capturing every `INSERT`, `UPDATE`, `DELETE`, and transaction LSN in commit order.
+
+```mermaid
+flowchart LR
+  Tx["OLTP Commit (Domain Table + Outbox Table)"] -->|"Sequential Append"| WAL["Write-Ahead Log (LSN Ordered)"]
+  WAL -->|"Logical Replication Slot"| Debezium["Log-Tailing CDC Connector"]
+  Debezium -->|"At-least-once Events (with LSN)"| Sink["Kafka / Warehouse MERGE (Dedup by LSN)"]
+```
+
+Two operational mechanics make log-tailing CDC reliable in production:
+
+- **LSN Watermarks and Idempotent Replay:** CDC connectors deliver changes **at least once**. If a worker crashes after loading LSN `104` to the sink before saving its offset, restarting replays LSN `102..104`. Downstream consumers must track monotonic LSN/event watermarks or run `ROW_NUMBER() OVER (PARTITION BY pk ORDER BY lsn DESC)` deduplication so replayed deletes and updates stay idempotent. Also monitor inactive replication slots closely: an offline Debezium connector pins WAL retention on the primary until disk fills!
+- **The Transactional Outbox Pattern:** never write to Postgres and publish to Kafka in two separate network calls (**dual-write bug**): if Kafka fails or the worker crashes in between, the database and stream diverge forever. Instead, write the domain update _and_ insert an event row into an `outbox` table inside the **same ACID transaction**, then let CDC tail `outbox` asynchronously.
+
+## Worked example
+
+First, replay a sample WAL CDC stream constructed from real repository records in `github_events.parquet`. Notice that LSN `102` arrives twice (simulating at-least-once crash recovery), LSN `103` updates a record, and LSN `104` tombstones a deleted key:
+
+```python
+import os
+import pyarrow.parquet as pq
+
+data_dir = os.environ.get("DATA_DIR", "public/data")
+raw_rows = pq.read_table(
+    os.path.join(data_dir, "github_events.parquet"),
+    columns=["repo_id", "repo_name"],
+).to_pylist()
+by_name = {r["repo_name"]: r for r in raw_rows if r["repo_name"] in ("curl/curl", "hyprwm/Hyprland")}
+rows = [by_name["curl/curl"], by_name["hyprwm/Hyprland"]]
+
+cdc_log = [
+    {"lsn": 101, "op": "INSERT", "repo_id": rows[0]["repo_id"], "repo_name": rows[0]["repo_name"]},
+    {"lsn": 102, "op": "INSERT", "repo_id": rows[1]["repo_id"], "repo_name": rows[1]["repo_name"]},
+    {"lsn": 102, "op": "INSERT", "repo_id": rows[1]["repo_id"], "repo_name": rows[1]["repo_name"]},
+    {"lsn": 103, "op": "UPDATE", "repo_id": rows[0]["repo_id"], "repo_name": rows[0]["repo_name"] + "-archived"},
+    {"lsn": 104, "op": "DELETE", "repo_id": rows[1]["repo_id"], "repo_name": None},
+]
+
+state = {}
+last_lsn = 0
+applied = 0
+
+for rec in cdc_log:
+    if last_lsn >= rec["lsn"]:
+        continue  # Idempotent skip of already-checkpointed LSN
+    if rec["op"] in ("INSERT", "UPDATE"):
+        state[rec["repo_id"]] = rec["repo_name"]
+    elif rec["op"] == "DELETE":
+        state.pop(rec["repo_id"], None)
+    last_lsn = rec["lsn"]
+    applied += 1
+
+print(f"Applied events: {applied}, Checkpoint LSN: {last_lsn}, Active repos: {state}")
+```
+
+Executing against `public/data/github_events.parquet` confirms duplicate LSN `102` is skipped and the deleted repo disappears cleanly:
+
+```text
+Applied events: 4, Checkpoint LSN: 104, Active repos: {569041: 'curl/curl-archived'}
+```
+
+Second, on the warehouse landing side, raw CDC batches often contain multiple events for the same primary key. Collapse `github_events` down to the latest committed state per `repo_id` using `ROW_NUMBER()` ordered by timestamp and monotonic `event_id`:
+
+```sql
+WITH ranked_changes AS (
+  SELECT
+    repo_id,
+    repo_name,
+    event_type,
+    created_at,
+    event_id,
+    ROW_NUMBER() OVER (
+      PARTITION BY repo_id
+      ORDER BY created_at DESC, event_id DESC
+    ) AS rn
+  FROM github_events
+)
+SELECT
+  repo_id,
+  repo_name,
+  event_type AS latest_event,
+  created_at AS latest_ts
+FROM ranked_changes
+WHERE rn = 1
+ORDER BY latest_ts DESC, repo_id DESC
+LIMIT 5;
+```
+
+DuckDB compacts each repository down to its latest observed record:
+
+```text
+repo_id   | repo_name                     | latest_event     | latest_ts
+----------+-------------------------------+------------------+--------------------
+715795821 | Diego-Luna/42-webserv         | PushEvent        | 2024-01-15 15:30:48
+661275567 | davidcf97/datocms-os-do-casal | PushEvent        | 2024-01-15 15:30:48
+470730648 | hyprwm/Hyprland               | PullRequestEvent | 2024-01-15 15:30:48
+   569041 | curl/curl                     | CreateEvent      | 2024-01-15 15:30:48
+743602706 | Kylotv/Kylotv                 | CreateEvent      | 2024-01-15 15:30:47
+```
+
+## Common mistakes
+
+- **Leaving an abandoned PostgreSQL replication slot active:** Symptom: a staging Debezium container stops for a week, preventing PostgreSQL from recycling WAL segments until the primary's disk hits 100% and crashes. Fix: alert on `pg_replication_slots` retained WAL bytes, configure `max_slot_wal_keep_size`, and drop unused slots promptly.
+- **Polling `WHERE updated_at > last_ts` without handling hard deletes or late commits:** Symptom: warehouse row counts slowly drift upward above production OLTP counts and miss rows that were mid-transaction at poll time. Fix: switch to WAL log-tailing CDC, or soft-delete with `deleted_at` paired with a safety lookback window and idempotent `MERGE`.
+- **Dual-writing to Postgres and Kafka inside application code:** Symptom: transient network drops commit an order in Postgres while losing the Kafka event (or publish an event for a rolled-back transaction). Fix: use the transactional outbox pattern inside a single ACID database transaction.
+- **Dropping `DELETE` tombstones during CDC bronze-to-silver compaction:** Symptom: filtering out `op = 'DELETE'` before `ROW_NUMBER()` deduplication resurrects deleted rows using their older `INSERT` events! Fix: rank _all_ operations (`INSERT`, `UPDATE`, `DELETE`) together first, and only filter out surviving rows whose latest `rn = 1` action is `DELETE`.
+
+## Practice
+
+Build idempotent WAL LSN replay logic, deduplicate CDC change streams, and audit outbox merges:
+
+- <a href={withBase('/problems/py-26-wal-lsn-cdc-replay/')}>Replay Idempotent WAL CDC Events Using LSN Watermarks</a>: apply ordered `INSERT`, `UPDATE`, and `DELETE` events safely across duplicate
+  deliveries.
+- <a href={withBase('/problems/sql-68-github-cdc-latest-repo-state-dedup/')}>Compact GitHub CDC Stream to Latest Repository State</a>: deduplicate multi-event change feeds with `ROW_NUMBER()`
+  tie-breakers.
+- <a href={withBase('/problems/sql-70-github-idempotent-outbox-merge-audit/')}>Audit Idempotent Outbox Event Deduplication</a>: verify zero duplicate mutations survive outbox replay merges.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="db-cdc-log-tailing"
+  questions={[
+    {
+      id: 'q1-polling-blind-spots',
+      prompt: 'Which two failure modes affect query-based updated_at polling CDC but are solved by WAL log-tailing CDC?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Polling skips primary keys and violates 3NF.',
+          explanation: 'Polling queries read existing columns without altering table normalization.',
+        },
+        {
+          label: 'B',
+          text: 'Polling misses hard DELETE statements completely and can skip in-flight uncommitted transactions whose timestamps fall behind the watermark.',
+          explanation: 'WAL log tailing captures every committed insert, update, and delete strictly in commit LSN order.',
+        },
+        {
+          label: 'C',
+          text: 'Polling forces synchronous 2PC across Kafka.',
+          explanation: 'Polling runs independently on the database without 2PC.',
+        },
+        {
+          label: 'D',
+          text: 'Polling cannot read TIMESTAMP columns.',
+          explanation: 'Timestamps work in SQL WHERE clauses; the bug is missing deletes and uncommitted in-flight gaps.',
+        },
+      ],
+    },
+    {
+      id: 'q2-slot-disk-risk',
+      prompt: 'What operational risk arises when a Debezium logical replication slot goes offline for several days on a busy PostgreSQL primary?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'PostgreSQL automatically switches the table to columnar storage.',
+          explanation: 'Replication slots have no effect on heap layout.',
+        },
+        {
+          label: 'B',
+          text: 'Read-only SELECT queries on the primary stop returning rows.',
+          explanation: 'Reads keep running until disk exhaustion crashes the instance.',
+        },
+        {
+          label: 'C',
+          text: 'The inactive slot pins old WAL files on disk, risking 100% disk exhaustion on the primary unless max_slot_wal_keep_size or monitoring intervenes.',
+          explanation: 'Monitor pg_replication_slots lag continuously and configure max_slot_wal_keep_size safety caps.',
+        },
+        {
+          label: 'D',
+          text: 'Debezium rewrites historical rows directly inside the primary heap.',
+          explanation: 'Debezium only reads from the slot; it never writes back to the source primary.',
+        },
+      ],
+    },
+    {
+      id: 'q3-outbox-pattern',
+      prompt: 'Why do production services adopt the transactional outbox pattern instead of calling DB commit followed by Kafka producer send()?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Writing domain state and the outbox event inside one ACID DB transaction prevents dual-write divergence if the process or broker fails between calls.',
+          explanation: 'A CDC tailer then publishes committed outbox rows reliably without two-phase commit.',
+        },
+        {
+          label: 'B',
+          text: 'Outbox tables bypass WAL completely.',
+          explanation: 'Outbox relies on WAL durability and CDC tailing.',
+        },
+        {
+          label: 'C',
+          text: 'Kafka brokers refuse JSON payloads without an outbox table.',
+          explanation: 'Kafka accepts arbitrary bytes; outbox solves atomicity across two separate systems.',
+        },
+        {
+          label: 'D',
+          text: 'Outbox eliminates the need for primary keys on domain tables.',
+          explanation: 'Primary keys remain essential for relational integrity and CDC deduplication.',
+        },
+      ],
+    },
+    {
+      id: 'q4-delete-tombstone-compaction',
+      prompt: 'When compacting a CDC landing log in SQL, why must you keep DELETE rows inside the ROW_NUMBER() window before filtering?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'SQL prohibits WHERE inside CTEs.',
+          explanation: 'WHERE is allowed inside CTEs; filtering before ranking creates a correctness bug.',
+        },
+        {
+          label: 'B',
+          text: 'DELETE events always carry larger primary keys.',
+          explanation: 'Deletes reuse the exact same primary key as the earlier row.',
+        },
+        {
+          label: 'C',
+          text: 'ROW_NUMBER() fails on NULL columns.',
+          explanation: 'Window ordering handles NULLs smoothly.',
+        },
+        {
+          label: 'D',
+          text: 'Dropping DELETE rows early lets an older INSERT/UPDATE rank as rn = 1 and resurrect a deleted entity.',
+          explanation: "Rank all operations by LSN or timestamp descending first, then keep WHERE rn = 1 AND op <> 'DELETE'.",
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (WAL captures deletes and commit-ordered changes), 2-C (inactive slots retain WAL until disk fills), 3-A (outbox
+    eliminates dual-write divergence inside one ACID commit), 4-D (rank DELETE events before filtering or deleted rows resurrect).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Debezium Documentation: Architecture and PostgreSQL Connector',
+      url: 'https://debezium.io/documentation/reference/stable/connectors/postgresql.html',
+      note: 'Reference covering pgoutput logical decoding, slot management, and heartbeat configuration.',
+    },
+    {
+      title: 'debezium/debezium',
+      url: 'https://github.com/debezium/debezium',
+      note: 'Open-source distributed log-tailing CDC platform supporting PostgreSQL, MySQL, MongoDB, and outbox routing.',
+    },
+    {
+      title: 'Microservices.io: Transactional Outbox Pattern',
+      url: 'https://microservices.io/patterns/data/transactional-outbox.html',
+      note: 'Explains why dual writes fail and how outbox tables plus log tailing preserve atomicity.',
+    },
+  ]}
+/>

@@ -1,0 +1,277 @@
+---
+title: Kimball Dimensional Modeling and Star Schemas
+description: Structure analytical warehouses around business processes, conformed dimensions, role-playing keys, and the Kimball enterprise bus matrix.
+track: storage-and-modeling
+module: data-modeling
+moduleNumber: 7
+order: 2
+difficulty: intermediate
+estimatedMinutes: 25
+prerequisites:
+  - normalization-and-oltp-design
+tags:
+  - kimball
+  - star-schema
+  - bus-matrix
+  - conformed-dimensions
+  - role-playing
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Normalized 3NF schemas protect OLTP writes, yet force analysts to join eight or ten tables just to slice revenue by artist and country. Worse, when marketing builds its own customer dimension and finance builds another, weekly executive reviews turn into arguments over why revenue totals disagree by 4%. Ralph Kimball's dimensional modeling fixes both problems by organizing warehouses into shallow star schemas linked through shared, conformed dimensions.
+
+## Core idea
+
+Kimball modeling starts from business processes rather than source-system tables:
+
+1. **Star schema layout:** A central **fact table** holds numeric measurements (`quantity`, `unit_price`, `total_amount`) plus compact integer foreign keys to surrounding **dimension tables** (`dim_date`, `dim_customer`, `dim_track`, `dim_zone`). Unlike 3NF, dimensions are deliberately denormalized into one flat table (`dim_track` contains `track_name`, `album_title`, `artist_name`, and `genre_name`) so queries join in one hop instead of four.
+2. **Star vs. snowflake schemas:** A **snowflake schema** normalizes dimension hierarchies back into `dim_track -> dim_album -> dim_artist -> dim_genre`. Snowflaking saves trivial bytes on small dimensions while multiplying join complexity and confusing BI users. Keep dimensions flat unless a dimension reaches tens of millions of rows with massive repeated sub-hierarchies.
+3. **Enterprise Bus Matrix:** A grid mapping business processes (rows: `Order Line Sales`, `Taxi Trips`, `Support Tickets`) against **conformed dimensions** (columns: `dim_date`, `dim_customer`, `dim_zone`, `dim_track`). An `X` marks every dimension a process uses, guaranteeing that "Country" or "Date" means the exact same thing across every mart in the company.
+4. **Role-playing dimensions:** One physical conformed dimension can satisfy multiple foreign keys inside the same fact table. A taxi trip references `dim_zone` twice (`pickup_zone_key` and `dropoff_zone_key`), and an order references `dim_date` as `order_date_key` and `ship_date_key`. In SQL, you alias the single physical dimension twice (or expose two thin SQL views) instead of duplicating ETL jobs.
+
+```mermaid
+flowchart TD
+  Fact["fact_taxi_trip (pickup_zone_key, dropoff_zone_key, pickup_date_key, total_amount)"]
+  DimDate["dim_date (date_key, day_of_week, is_weekend)"]
+  DimPay["dim_payment_type (payment_type_key, label)"]
+  DimZone["dim_zone (zone_key, borough, zone_name)"]
+  Fact -->|"order/pickup date"| DimDate
+  Fact -->|"payment_type_key"| DimPay
+  Fact -->|"pickup_zone_key"| DimZone
+  Fact -->|"dropoff_zone_key (role-playing)"| DimZone
+```
+
+## Worked example
+
+Let's test two core Kimball patterns in DuckDB against our real datasets: first, a star-schema rollup joining `retail_order_items` (fact) with `retail_orders` and `retail_tracks` (pre-flattened track/album/artist/genre dimension); second, a role-playing origin-destination query joining `nyc_yellow_taxi` twice to `nyc_taxi_zones`.
+
+```sql
+SELECT
+  t.genre_name,
+  COUNT(DISTINCT o.invoice_id) AS orders,
+  SUM(oi.quantity) AS units_sold,
+  ROUND(SUM(oi.unit_price * oi.quantity), 2) AS gross_revenue
+FROM retail_order_items oi
+JOIN retail_orders o ON oi.invoice_id = o.invoice_id
+JOIN retail_tracks t ON oi.track_id = t.track_id
+GROUP BY t.genre_name
+ORDER BY gross_revenue DESC
+LIMIT 6;
+```
+
+Output from DuckDB:
+
+```text
+genre_name         | orders | units_sold | gross_revenue
+-------------------+--------+------------+--------------
+Rock               |    216 |        835 |        826.65
+Latin              |    117 |        386 |        382.14
+Metal              |     96 |        264 |        261.36
+Alternative & Punk |     93 |        244 |        241.56
+TV Shows           |     19 |         47 |         93.53
+Jazz               |     41 |         80 |         79.20
+```
+
+Notice `TV Shows` ranks fifth in revenue (`93.53`) despite only `47` units sold because `TV Shows` tracks carry a `$1.99` unit price rather than `$0.99`. Next, join `nyc_yellow_taxi` twice to the single conformed `nyc_taxi_zones` dimension using distinct table aliases (`pu_zone` and `do_zone`):
+
+```sql
+SELECT
+  pu_zone.borough AS pickup_borough,
+  do_zone.borough AS dropoff_borough,
+  COUNT(*) AS trips,
+  ROUND(SUM(f.total_amount), 2) AS total_revenue
+FROM nyc_yellow_taxi f
+JOIN nyc_taxi_zones pu_zone ON f.pu_location_id = pu_zone.location_id
+JOIN nyc_taxi_zones do_zone ON f.do_location_id = do_zone.location_id
+GROUP BY pu_zone.borough, do_zone.borough
+ORDER BY trips DESC
+LIMIT 6;
+```
+
+Resulting origin-destination pairs:
+
+```text
+pickup_borough | dropoff_borough | trips | total_revenue
+---------------+-----------------+-------+--------------
+Manhattan      | Manhattan       | 33246 |     688115.58
+Queens         | Manhattan       |  1996 |     162135.20
+Manhattan      | Queens          |  1003 |      66297.39
+Queens         | Queens          |   835 |      33829.13
+Manhattan      | Brooklyn        |   703 |      30737.16
+Queens         | Brooklyn        |   587 |      40090.24
+```
+
+Key lines explained:
+
+- `JOIN retail_tracks t`: accesses `genre_name` directly on the flat track dimension without chaining `track -> album -> artist -> genre` joins.
+- `pu_zone` and `do_zone`: role-playing aliases referencing one `nyc_taxi_zones` table (`265` rows), guaranteeing consistent borough labels across pickup and dropoff slices.
+- Conformed reuse: adding a `dim_date` table to both retail and taxi processes lets executives compare January 2024 sales alongside January 2024 taxi demand using identical calendar flags.
+
+## Common mistakes
+
+- **Maintaining separate `dim_pickup_zone` and `dim_dropoff_zone` pipelines:** Symptom: borough name cleanups update pickup reports while dropoff reports still show stale labels. Fix: maintain one conformed `dim_zone` table and use SQL aliases or database views for each role.
+- **Joining two fact tables directly without a conformed dimension:** Symptom: joining `fact_orders` to `fact_shipments` on `customer_id` produces a Cartesian fan-out (`M x N` rows) that explodes revenue and quantity sums. Fix: aggregate each fact independently to a shared conformed dimension (`customer_id` or `month_key`), then combine (drill-across) on those shared keys.
+- **Snowflaking small dimensions to save disk space:** Symptom: creating separate `dim_artist`, `dim_album`, and `dim_genre` tables adds four extra joins to every BI query for a few kilobytes of compression savings. Fix: collapse hierarchies into flat star dimensions unless cardinality reaches millions of rows.
+- **Skipping the Enterprise Bus Matrix before building marts:** Symptom: marketing defines fiscal quarter differently from finance inside isolated project schemas. Fix: agree on conformed dimension definitions in a bus matrix before writing model SQL.
+
+## Practice
+
+Design star schemas, enterprise bus matrices, and role-playing SQL queries in these hands-on problems:
+
+- <a href={withBase('/problems/mod-taxi-star-schema/')}>Dimensional Star Schema for NYC Yellow Taxi Trips</a>: design `fact_taxi_trip` with conformed `dim_date` and role-playing `dim_zone`.
+- <a href={withBase('/problems/mod-04-bus-matrix-ecommerce/')}>Design an Enterprise Bus Matrix for E-Commerce</a>: map multiple business processes onto shared conformed dimensions.
+- <a href={withBase('/problems/sql-77-retail-star-schema-genre-revenue/')}>Compute Genre Revenue in a Retail Star Schema</a>: aggregate retail line items across track and order dimensions.
+- <a href={withBase('/problems/sql-90-taxi-bus-matrix-role-playing-zones/')}>Query Role-Playing Pickup and Dropoff Zones</a>: join `nyc_yellow_taxi` twice to `nyc_taxi_zones` for borough flow
+  matrices.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="modeling-kimball-star"
+  questions={[
+    {
+      id: 'q1-bus-matrix-purpose',
+      prompt: 'What is the primary purpose of a Kimball Enterprise Bus Matrix?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'To replace SQL foreign keys with NoSQL document IDs.',
+          explanation: 'A bus matrix is an architectural planning grid, not a physical key replacement.',
+        },
+        {
+          label: 'B',
+          text: 'To normalize every table up to Fifth Normal Form.',
+          explanation: 'Kimball star schemas deliberately denormalize dimensions instead of normalizing to 5NF.',
+        },
+        {
+          label: 'C',
+          text: 'To align business processes against shared conformed dimensions so metrics slice consistently across teams.',
+          explanation: 'Mapping processes to conformed dimensions prevents conflicting definitions of customer, date, or geography across data marts.',
+        },
+        {
+          label: 'D',
+          text: 'To benchmark disk IOPS across cloud regions.',
+          explanation: 'Bus matrices model business semantics, not hardware benchmarks.',
+        },
+      ],
+    },
+    {
+      id: 'q2-role-playing-dim',
+      prompt: 'In fact_taxi_trip, pickup_zone_key and dropoff_zone_key both point to dim_zone. What is this pattern called?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'A role-playing dimension',
+          explanation: 'One physical dimension serves multiple semantic roles via distinct foreign keys and query aliases.',
+        },
+        {
+          label: 'B',
+          text: 'A degenerate dimension',
+          explanation: 'A degenerate dimension is an identifier such as invoice_number stored directly in the fact table without its own dimension table.',
+        },
+        {
+          label: 'C',
+          text: 'A junk dimension',
+          explanation: 'A junk dimension groups unrelated low-cardinality flags into one small table.',
+        },
+        {
+          label: 'D',
+          text: 'A snowflake dimension',
+          explanation: 'Snowflaking splits one dimension into normalized parent-child sub-tables.',
+        },
+      ],
+    },
+    {
+      id: 'q3-drill-across-fanout',
+      prompt: 'Why should you avoid directly joining fact_orders to fact_support_tickets on customer_id?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'DuckDB refuses joins between two fact tables.',
+          explanation: 'SQL engines execute the join silently, which is why the bug is so dangerous.',
+        },
+        {
+          label: 'B',
+          text: 'A customer with 5 orders and 3 tickets produces 15 rows, multiplying sums by 3x and 5x.',
+          explanation: 'Joining two unrelated many-to-one facts creates a Cartesian fan-out; aggregate each fact separately by customer_id first (drill-across).',
+        },
+        {
+          label: 'C',
+          text: 'Support tickets cannot reference conformed dimensions.',
+          explanation: 'Both facts share conformed dim_customer and dim_date dimensions cleanly.',
+        },
+        {
+          label: 'D',
+          text: 'It converts additive measures into semi-additive measures.',
+          explanation: 'Fan-out duplicates rows rather than changing measure additivity.',
+        },
+      ],
+    },
+    {
+      id: 'q4-star-vs-snowflake',
+      prompt: 'When does a flat star dimension usually outperform a snowflaked dimension in analytics warehouses?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Only when the dimension has zero string columns.',
+          explanation: 'Columnar compression handles repeated dimension strings efficiently.',
+        },
+        {
+          label: 'B',
+          text: 'Only in OLTP databases serving concurrent point updates.',
+          explanation: 'OLTP workloads favor 3NF rather than flat star dimensions.',
+        },
+        {
+          label: 'C',
+          text: 'Never; snowflaked schemas always execute faster.',
+          explanation: 'Snowflaking introduces extra join stages and metadata overhead.',
+        },
+        {
+          label: 'D',
+          text: 'Almost always, because fewer join hops simplify BI queries and columnar dictionary encoding compresses repeated parent attributes cheaply.',
+          explanation: 'Flat star dimensions minimize join fan-in while keeping storage overhead negligible.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-C (bus matrix aligns processes and conformed dimensions), 2-A (role-playing dimension), 3-B (direct fact-to-fact join
+    causes Cartesian fan-out), 4-D (fewer joins with cheap dictionary compression).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Kimball Group: Dimensional Modeling Techniques',
+      url: 'https://www.kimballgroup.com/data-warehouse-business-intelligence-resources/kimball-techniques/dimensional-modeling-techniques/',
+      note: 'Canonical reference covering enterprise bus matrices, conformed dimensions, and star schema patterns.',
+    },
+    {
+      title: 'data-engineering-community/data-engineering-wiki: Dimensional Modeling',
+      url: 'https://github.com/data-engineering-community/data-engineering-wiki',
+      note: 'Practical notes comparing star schemas, snowflake layouts, and drill-across queries.',
+    },
+    {
+      title: 'dbt Labs: How We Structure Our dbt Projects (Marts)',
+      url: 'https://docs.getdbt.com/best-practices/how-we-structure/4-marts',
+      note: 'Modern analytics engineering conventions for organizing fact and dimension marts.',
+    },
+  ]}
+/>

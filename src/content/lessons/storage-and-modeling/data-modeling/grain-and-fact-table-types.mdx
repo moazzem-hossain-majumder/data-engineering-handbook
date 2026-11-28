@@ -1,0 +1,289 @@
+---
+title: Grain Discipline and Fact Table Types
+description: Declare exact fact grain before modeling keys, classify additive vs semi-additive vs non-additive measures, and choose among the three fact families.
+track: storage-and-modeling
+module: data-modeling
+moduleNumber: 7
+order: 3
+difficulty: intermediate
+estimatedMinutes: 25
+prerequisites:
+  - kimball-dimensional-modeling
+tags:
+  - grain
+  - fact-tables
+  - semi-additive
+  - periodic-snapshot
+  - accumulating-snapshot
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+An analyst sums `world_bank_indicators.population` across 2015 through 2023 and reports to leadership that the planet holds 69 billion people. Another joins `retail_orders` to `retail_order_items` and computes `SUM(orders.total)` across line items, inflating quarterly revenue by five times. Every catastrophic warehouse bug starts the same way: mixing incompatible grains or summing measures across dimensions where addition makes no physical sense.
+
+## Core idea
+
+Always write the **grain declaration** in plain English before picking a single column or key: _"One row in this table represents..."_ Everything else (foreign keys, deduplication rules, and measure additivity) derives mechanically from that sentence.
+
+Classify every numeric column by **additivity** across dimensions:
+
+1. **Additive measures:** Can be summed safely across _every_ dimension (`quantity`, `fare_amount`, `tip_amount`).
+2. **Semi-additive measures:** Can be summed across entity dimensions (countries, products, warehouses) at a single point in time, **never** across the time dimension (`population`, bank account balances, inventory on hand). Always slice to a single snapshot date or use `LAST_VALUE` / `ROW_NUMBER()` over time.
+3. **Non-additive measures:** Cannot be summed across _any_ dimension (`unit_price`, `internet_users_pct`, conversion rates, temperatures). Store the underlying numerator and denominator (`gdp_usd`, `population`, `views`) and divide only _after_ summing.
+
+Every fact table belongs to one of three structural families:
+
+| Fact Family               | Grain                                 | Update Pattern                          | Dataset Example                                         |
+| :------------------------ | :------------------------------------ | :-------------------------------------- | :------------------------------------------------------ |
+| **Transaction**           | One row per discrete event            | Insert-only append                      | `retail_order_items` (line item)                        |
+| **Periodic Snapshot**     | One row per entity per fixed interval | Append one slice per day/year           | `world_bank_indicators` (`country_code, year`)          |
+| **Accumulating Snapshot** | One row per entity lifecycle          | Update milestone dates as stages finish | Customer order milestones (`first`, `second`, `latest`) |
+
+```mermaid
+flowchart TD
+  Grain["1. Declare Grain First"] --> Tx["Transaction Fact (one row per line item)"]
+  Grain --> PS["Periodic Snapshot (one row per entity per period)"]
+  Grain --> AS["Accumulating Snapshot (one row per entity lifecycle)"]
+  PS --> Semi["Contains semi-additive stock measures (SUM across entities, never time)"]
+  AS --> Milestones["Contains milestone timestamps and lag durations"]
+```
+
+## Worked example
+
+First, let's expose the semi-additive and non-additive pitfalls on the `world_bank_indicators` periodic snapshot (`(country_code, year)` grain). Notice how summing `population` across all nine years (2015 to 2023) produces a nonsensical 9x number, whereas filtering `year = 2023` gives true population and dividing `SUM(gdp_usd) / SUM(population)` yields true population-weighted GDP per capita:
+
+```sql
+SELECT
+  income_group,
+  ROUND(SUM(population) FILTER (WHERE year = 2023) / 1e6, 1) AS pop_2023_m,
+  ROUND(SUM(population) / 1e6, 1) AS wrong_9yr_pop_sum_m,
+  ROUND(SUM(gdp_usd) FILTER (WHERE year = 2023) / 1e12, 2) AS gdp_2023_t,
+  CAST(ROUND(SUM(gdp_usd) FILTER (WHERE year = 2023) / SUM(population) FILTER (WHERE year = 2023), 0) AS BIGINT) AS weighted_gdp_per_cap
+FROM world_bank_indicators
+WHERE population IS NOT NULL AND gdp_usd IS NOT NULL
+GROUP BY income_group
+ORDER BY gdp_2023_t DESC;
+```
+
+DuckDB output:
+
+```text
+income_group        | pop_2023_m | wrong_9yr_pop_sum_m | gdp_2023_t | weighted_gdp_per_cap
+--------------------+------------+---------------------+------------+---------------------
+High income         |     1384.3 |             12274.1 |      68.42 |                49429
+Upper middle income |     3046.9 |             26968.7 |      30.80 |                10110
+Lower middle income |     2869.7 |             24510.4 |       6.66 |                 2320
+Low income          |      622.8 |              5323.6 |       0.49 |                  785
+```
+
+Second, let's build an **accumulating snapshot** table at the grain of _one row per customer_ from `retail_orders`, capturing milestone dates (`first_order_date`, `second_order_date`, `latest_order_date`) and lag (`days_to_repeat`):
+
+```sql
+WITH ranked_orders AS (
+  SELECT
+    customer_id,
+    invoice_at,
+    total,
+    ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY invoice_at, invoice_id) AS order_seq
+  FROM retail_orders
+)
+SELECT
+  customer_id,
+  MIN(invoice_at)::DATE AS first_order_date,
+  MAX(CASE WHEN order_seq = 2 THEN invoice_at END)::DATE AS second_order_date,
+  MAX(invoice_at)::DATE AS latest_order_date,
+  DATEDIFF('day', MIN(invoice_at), MAX(CASE WHEN order_seq = 2 THEN invoice_at END)) AS days_to_repeat,
+  COUNT(*) AS lifetime_orders,
+  ROUND(SUM(total), 2) AS lifetime_spend
+FROM ranked_orders
+GROUP BY customer_id
+ORDER BY customer_id
+LIMIT 5;
+```
+
+DuckDB output:
+
+```text
+customer_id | first_order_date | second_order_date | latest_order_date | days_to_repeat | lifetime_orders | lifetime_spend
+------------+------------------+-------------------+-------------------+----------------+-----------------+---------------
+          1 | 2022-03-11       | 2022-06-13        | 2025-08-07        |             94 |               7 |          39.62
+          2 | 2021-01-01       | 2021-02-11        | 2024-07-13        |             41 |               7 |          37.62
+          3 | 2022-03-11       | 2022-04-21        | 2025-09-20        |             41 |               7 |          39.62
+          4 | 2021-01-02       | 2021-04-06        | 2025-10-03        |             94 |               7 |          39.62
+          5 | 2021-12-08       | 2022-03-12        | 2025-05-06        |             94 |               7 |          40.62
+```
+
+Key lines explained:
+
+- `SUM(population) FILTER (WHERE year = 2023)`: respects semi-additivity by isolating a single point-in-time slice before summing across countries.
+- `SUM(gdp_usd) / SUM(population)`: computes a true weighted ratio instead of taking an unweighted `AVG()` of country-level ratios, where tiny island nations would receive equal weight to populous countries.
+- `MAX(CASE WHEN order_seq = 2 THEN invoice_at END)`: populates a milestone column cleanly, leaving `NULL` when a customer has not yet completed a second order.
+
+## Common mistakes
+
+- **Mixing order-header and line-item measures in one table:** Symptom: copying `retail_orders.total` onto every row of `retail_order_items` causes `SUM(total)` to overcount multi-item invoices by 5x to 14x. Fix: keep line-level measures (`unit_price * quantity`) at line grain and compute header fees/totals separately or allocate them cleanly at the declared grain.
+- **Averaging pre-computed percentages in BI tools:** Symptom: averaging `internet_users_pct` across countries gives Tuvalu and India identical 1-row weight in global connectivity metrics. Fix: store raw numerator counts or compute weighted sums (`SUM(users) / SUM(population)`).
+- **Inserting a new row per stage into an accumulating snapshot:** Symptom: creating separate rows when an order is placed, packed, and delivered turns an accumulating snapshot into a transaction table and breaks single-row `DATEDIFF` lag queries. Fix: keep exactly one row per entity lifecycle and `MERGE` milestone timestamps in place.
+- **Summing inventory or headcount snapshots across dates:** Symptom: weekly inventory balances double-count the same warehouse stock across days. Fix: take the latest snapshot (`ROW_NUMBER()` or explicit date filter) or average balances (`AVG`) across the reporting window.
+
+## Practice
+
+Practice declaring grains, handling semi-additive balances, and constructing snapshot tables across these modeling and SQL challenges:
+
+- <a href={withBase('/problems/mod-05-grain-declaration-order-lines/')}>Declare Fact Grain for Multi-Item Orders</a>: separate order-header measures from line-item transaction grain.
+- <a href={withBase('/problems/mod-08-periodic-snapshot-inventory/')}>Model a Daily Inventory Periodic Snapshot</a>: design a periodic snapshot fact table with semi-additive stock balances.
+- <a href={withBase('/problems/mod-09-accumulating-snapshot-fulfillment/')}>Build an Order Fulfillment Accumulating Snapshot</a>: model milestone foreign keys and inter-stage lag metrics.
+- <a href={withBase('/problems/sql-81-world-bank-semi-additive-population/')}>Aggregate Semi-Additive World Bank Population</a>: roll up 2023 snapshots and weighted ratios safely in DuckDB.
+- <a href={withBase('/problems/sql-88-retail-accumulating-customer-milestones/')}>Query Customer Lifecycle Milestones in Retail Orders</a>: compute first, second, and latest order timestamps per
+  customer.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="modeling-grain-and-facts"
+  questions={[
+    {
+      id: 'q1-semi-additive-example',
+      prompt: 'Which measure is semi-additive (summable across entities at one timestamp, never across time)?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Retail order line quantity sold',
+          explanation: 'Units sold are fully additive across products, stores, and time.',
+        },
+        {
+          label: 'B',
+          text: 'End-of-day bank account balance',
+          explanation: 'You can sum balances across all customer accounts on Dec 31, yet summing Dec 30 + Dec 31 doubles the money.',
+        },
+        {
+          label: 'C',
+          text: 'Click-through rate percentage',
+          explanation: 'Rates and percentages are non-additive across every dimension.',
+        },
+        {
+          label: 'D',
+          text: 'Taxi trip fare_amount',
+          explanation: 'Trip fares are fully additive across zones, vendors, and days.',
+        },
+      ],
+    },
+    {
+      id: 'q2-accumulating-vs-tx',
+      prompt: 'When should you choose an accumulating snapshot fact table over a transaction fact table?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'When tracking high-frequency clickstream events with no defined end state.',
+          explanation: 'High-volume append-only events belong in a transaction fact table.',
+        },
+        {
+          label: 'B',
+          text: 'When capturing uniform nightly snapshots of warehouse stock.',
+          explanation: 'Uniform recurring intervals belong in a periodic snapshot fact table.',
+        },
+        {
+          label: 'C',
+          text: 'When tracking a bounded workflow (placed -> paid -> shipped -> delivered) and measuring cycle time between milestones.',
+          explanation: 'Accumulating snapshots keep one row per workflow instance and update milestone dates as stages complete.',
+        },
+        {
+          label: 'D',
+          text: 'When you want to avoid primary keys.',
+          explanation: 'Every fact table still requires an explicit grain and unique key.',
+        },
+      ],
+    },
+    {
+      id: 'q3-non-additive-ratio',
+      prompt: 'How should a fact table support accurate global GDP per capita slicing across any combination of countries?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Store gdp_usd and population separately so queries compute SUM(gdp_usd) / SUM(population) after aggregation.',
+          explanation: 'Summing numerator and denominator independently produces exact weighted ratios at any rollup level.',
+        },
+        {
+          label: 'B',
+          text: 'Store pre-computed gdp_per_capita and aggregate with AVG(gdp_per_capita).',
+          explanation: 'Averaging pre-computed country ratios ignores population differences across countries.',
+        },
+        {
+          label: 'C',
+          text: 'Store pre-computed gdp_per_capita and aggregate with SUM(gdp_per_capita).',
+          explanation: 'Summing ratios produces nonsensical totals.',
+        },
+        {
+          label: 'D',
+          text: 'Drop population from the fact table.',
+          explanation: 'Removing the denominator makes weighted ratios impossible.',
+        },
+      ],
+    },
+    {
+      id: 'q4-grain-rule',
+      prompt: 'What is the first step before choosing columns or foreign keys for a new fact table?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Pick a partitioning strategy in Parquet.',
+          explanation: 'Physical storage tuning comes after logical grain modeling.',
+        },
+        {
+          label: 'B',
+          text: 'Normalize every text field to 5NF.',
+          explanation: 'Fact modeling focuses on grain and star dimensions.',
+        },
+        {
+          label: 'C',
+          text: 'Build the BI dashboard charts first.',
+          explanation: 'Dashboards depend on stable fact grain, not vice versa.',
+        },
+        {
+          label: 'D',
+          text: 'State the exact grain in plain words ("one row per ...") so every key and measure matches one atomic level.',
+          explanation: 'Clear grain prevents mixed-granularity fan-out and double-counted measures.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (end-of-day balance is semi-additive), 2-C (accumulating snapshot tracks bounded workflow milestones), 3-A (store
+    numerator and denominator separately), 4-D (declare grain first).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Kimball Group: Fact Table Core Concepts & Three Fact Types',
+      url: 'https://www.kimballgroup.com/data-warehouse-business-intelligence-resources/kimball-techniques/dimensional-modeling-techniques/',
+      note: 'Detailed guidance on grain declaration, additive rules, and periodic vs. accumulating snapshots.',
+    },
+    {
+      title: 'dbt Labs: Modularity and Grain Discipline',
+      url: 'https://docs.getdbt.com/best-practices/how-we-structure/1-guide-overview',
+      note: 'Practical conventions for enforcing one-row-per-entity grain with unique and not-null tests.',
+    },
+    {
+      title: 'data-engineering-community/data-engineering-wiki: Fact Tables',
+      url: 'https://github.com/data-engineering-community/data-engineering-wiki',
+      note: 'Open community examples covering transaction, periodic, and accumulating fact modeling.',
+    },
+  ]}
+/>

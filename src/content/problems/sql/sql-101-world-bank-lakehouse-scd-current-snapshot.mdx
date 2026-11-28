@@ -1,0 +1,66 @@
+---
+id: sql-101-world-bank-lakehouse-scd-current-snapshot
+title: Lakehouse Current Snapshot with Non-NULL Carry-Forward
+type: sql
+difficulty: advanced
+module: warehouses-and-lakehouses
+tags:
+  - scd
+  - carry-forward
+  - arg-max
+  - world-bank
+datasets:
+  - world_bank_indicators
+prompt: 'Materialize a Silver current-snapshot dimension per country_code across 2015-2023 in world_bank_indicators that carries forward the latest non-null gdp_usd when recent years are NULL. Group by country_code to compute country_name (ARG_MAX(country_name, year)), income_group (ARG_MAX(income_group, year)), latest_population (ARG_MAX(population, year)), gdp_as_of_year (MAX(year) FILTER (WHERE gdp_usd IS NOT NULL)), and latest_known_gdp_usd (ROUND(ARG_MAX(gdp_usd, year) FILTER (WHERE gdp_usd IS NOT NULL), 2)). Filter with HAVING MAX(year) FILTER (WHERE gdp_usd IS NOT NULL) < 2023 to isolate countries requiring carry-forward, ordered by country_code ASC.'
+starterCode: |
+  SELECT
+    country_code,
+    ARG_MAX(country_name, year) AS country_name,
+    ARG_MAX(income_group, year) AS income_group
+  FROM world_bank_indicators
+  -- Add latest_population, gdp_as_of_year, latest_known_gdp_usd, and HAVING filter < 2023
+  GROUP BY country_code;
+hints:
+  - 'Use ARG_MAX(gdp_usd, year) FILTER (WHERE gdp_usd IS NOT NULL) to fetch the GDP value from the most recent year that reported non-null GDP.'
+  - 'Use MAX(year) FILTER (WHERE gdp_usd IS NOT NULL) AS gdp_as_of_year to record which year supplied that carried-forward figure.'
+  - 'Filter HAVING MAX(year) FILTER (WHERE gdp_usd IS NOT NULL) < 2023 and order by country_code ASC.'
+expectedQuery: |
+  SELECT
+    country_code,
+    ARG_MAX(country_name, year) AS country_name,
+    ARG_MAX(income_group, year) AS income_group,
+    ARG_MAX(population, year) AS latest_population,
+    MAX(year) FILTER (WHERE gdp_usd IS NOT NULL) AS gdp_as_of_year,
+    ROUND(ARG_MAX(gdp_usd, year) FILTER (WHERE gdp_usd IS NOT NULL), 2) AS latest_known_gdp_usd
+  FROM world_bank_indicators
+  GROUP BY country_code
+  HAVING MAX(year) FILTER (WHERE gdp_usd IS NOT NULL) < 2023
+  ORDER BY country_code ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    country_code,
+    ARG_MAX(country_name, year) AS country_name,
+    ARG_MAX(income_group, year) AS income_group,
+    ARG_MAX(population, year) AS latest_population,
+    MAX(year) FILTER (WHERE gdp_usd IS NOT NULL) AS gdp_as_of_year,
+    ROUND(ARG_MAX(gdp_usd, year) FILTER (WHERE gdp_usd IS NOT NULL), 2) AS latest_known_gdp_usd
+  FROM world_bank_indicators
+  GROUP BY country_code
+  HAVING MAX(year) FILTER (WHERE gdp_usd IS NOT NULL) < 2023
+  ORDER BY country_code ASC;
+explanation: Using ARG_MAX with FILTER (WHERE col IS NOT NULL) carries forward the last observed non-null attribute from a lakehouse history table without erasing valid older measurements when the newest partition has NULLs.
+---
+
+Taking only `WHERE year = 2023` from a lakehouse history table leaves `NULL` gaps whenever an upstream country feed lags. Using `ARG_MAX(..., year) FILTER (WHERE col IS NOT NULL)` materializes a clean current snapshot with carry-forward provenance (`gdp_as_of_year`).
+
+Aggregate `world_bank_indicators` by `country_code` and isolate countries whose latest non-null GDP came prior to 2023 (`HAVING MAX(year) FILTER (WHERE gdp_usd IS NOT NULL) < 2023`):
+
+- `country_code`
+- `country_name`: `ARG_MAX(country_name, year)`
+- `income_group`: `ARG_MAX(income_group, year)`
+- `latest_population`: `ARG_MAX(population, year)`
+- `gdp_as_of_year`: `MAX(year) FILTER (WHERE gdp_usd IS NOT NULL)`
+- `latest_known_gdp_usd`: `ROUND(ARG_MAX(gdp_usd, year) FILTER (WHERE gdp_usd IS NOT NULL), 2)`
+
+Order by `country_code ASC`.

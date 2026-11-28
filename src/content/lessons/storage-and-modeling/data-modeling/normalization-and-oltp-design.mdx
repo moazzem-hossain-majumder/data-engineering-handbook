@@ -1,0 +1,271 @@
+---
+title: Normalization and OLTP Design (1NF to BCNF)
+description: Eliminate insert, update, and delete anomalies in transactional schemas using 1NF, 2NF, 3NF, and Boyce-Codd Normal Form.
+track: storage-and-modeling
+module: data-modeling
+moduleNumber: 7
+order: 1
+difficulty: beginner
+estimatedMinutes: 20
+prerequisites:
+  - databases
+tags:
+  - normalization
+  - oltp
+  - 3nf
+  - bcnf
+  - anomalies
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+An application engineer stores customer orders, track titles, artist names, and genre labels inside one flat spreadsheet-style table. When Iron Maiden updates its legal band name, an `UPDATE` statement has to touch 213 rows across 21 albums instead of one row, and deleting a discontinued single wipes out the only copy of an entire genre label. Transactional (OLTP) databases use normalization to keep every fact stored in one authoritative place so concurrent inserts, updates, and deletes stay fast and consistent.
+
+## Core idea
+
+Normalization decomposes unnormalized tables along functional dependencies (`A -> B`, meaning knowing `A` uniquely determines `B`) to remove three classic write anomalies:
+
+- **Insertion anomaly:** You cannot add a new artist or genre until they publish at least one track.
+- **Update anomaly:** Changing `artist_name` or `customer.country` requires scanning and locking dozens of duplicated rows; missing one row leaves contradictory values.
+- **Deletion anomaly:** Deleting the last order line for a track accidentally destroys the track's catalog metadata.
+
+Each normal form closes one structural loophole:
+
+1. **First Normal Form (1NF):** Every column holds atomic values, there are no repeating column groups (`item1, item2, item3`), and every row has a unique primary key.
+2. **Second Normal Form (2NF):** The table is in 1NF and every non-key attribute depends on the _entire_ primary key rather than only part of a composite key. In an order-line table keyed by `(invoice_id, track_id)`, storing `invoice_at` or `track_name` violates 2NF because each depends on only half of the key.
+3. **Third Normal Form (3NF):** The table is in 2NF and contains zero transitive dependencies (`PK -> A -> B`, where `A` is a non-key attribute). In `retail_tracks`, `track_id -> album_id -> artist_id -> artist_name` embeds album and artist attributes onto every track row.
+4. **Boyce-Codd Normal Form (BCNF):** For every non-trivial functional dependency `X -> Y`, `X` must be a superkey. BCNF closes rare 3NF edge cases where overlapping composite candidate keys let a non-superkey column determine part of another candidate key.
+
+```mermaid
+flowchart LR
+  Cust["retail_customers (PK: customer_id)"] -->|"1 to N"| Ord["retail_orders (PK: invoice_id, FK: customer_id)"]
+  Ord -->|"1 to N"| Line["retail_order_items (PK: invoice_line_id, FK: invoice_id, track_id)"]
+  Trk["retail_tracks (PK: track_id)"] -->|"1 to N"| Line
+  Art["artists (artist_id)"] -->|"1 to N"| Alb["albums (album_id)"]
+  Alb -->|"1 to N"| Trk
+```
+
+In the Chinook retail dataset (`retail_customers`, `retail_orders`, `retail_order_items`, `retail_tracks`), orders and line items follow 3NF cleanly, while `retail_tracks` is intentionally pre-joined with album, artist, and genre columns for analytical convenience.
+
+## Worked example
+
+Let's inspect the Chinook retail tables in DuckDB to see both sides of normalization: first, quantifying the repeated artist and album dependencies inside the flattened `retail_tracks` export; second, auditing referential integrity across the normalized transactional foreign keys (`retail_order_items` -> `retail_orders` -> `retail_customers`).
+
+```sql
+SELECT
+  artist_id,
+  artist_name,
+  COUNT(DISTINCT album_id) AS albums,
+  COUNT(*) AS repeated_track_rows
+FROM retail_tracks
+GROUP BY artist_id, artist_name
+ORDER BY repeated_track_rows DESC
+LIMIT 5;
+```
+
+Running this query reveals how flattening `artists` and `albums` onto `retail_tracks` repeats identical `(artist_id, artist_name)` strings across hundreds of rows:
+
+```text
+artist_id | artist_name  | albums | repeated_track_rows
+----------+--------------+--------+--------------------
+       90 | Iron Maiden  |     21 |                 213
+      150 | U2           |     10 |                 135
+       22 | Led Zeppelin |     14 |                 114
+       50 | Metallica    |     10 |                 112
+      149 | Lost         |      4 |                  92
+```
+
+In a normalized 3NF OLTP schema, `Iron Maiden` lives once in `artists(artist_id, artist_name)` and links via `album_id` instead of duplicating the string 213 times. Next, verify that the normalized transaction tables preserve clean parent-child foreign keys with zero orphan rows:
+
+```sql
+SELECT
+  COUNT(*) AS line_items,
+  COUNT(*) FILTER (WHERE o.invoice_id IS NULL) AS orphan_orders,
+  COUNT(*) FILTER (WHERE t.track_id IS NULL) AS orphan_tracks,
+  COUNT(*) FILTER (WHERE c.customer_id IS NULL) AS orphan_customers
+FROM retail_order_items oi
+LEFT JOIN retail_orders o ON oi.invoice_id = o.invoice_id
+LEFT JOIN retail_tracks t ON oi.track_id = t.track_id
+LEFT JOIN retail_customers c ON o.customer_id = c.customer_id;
+```
+
+Resulting audit counts:
+
+```text
+line_items | orphan_orders | orphan_tracks | orphan_customers
+-----------+---------------+---------------+-----------------
+      2240 |             0 |             0 |                0
+```
+
+Key lines explained:
+
+- `COUNT(*) AS repeated_track_rows`: measures the fan-out of transitive dependencies (`track_id -> album_id -> artist_id -> artist_name`) inside an analytics-flattened catalog table.
+- `LEFT JOIN ... FILTER (WHERE parent.pk IS NULL)`: audits foreign-key integrity after ingestion, catching orphan line items when source CDC streams arrive out of order.
+- `retail_orders` storing `billing_city` and `billing_country` separately from `retail_customers.city`: intentional point-in-time snapshot semantics, not a 3NF mistake, because past invoice addresses must stay frozen even if a customer later moves.
+
+## Common mistakes
+
+- **Storing comma-separated IDs or JSON arrays in an OLTP column:** Symptom: `"Rock,Metal"` in a single `genre` string forces slow wildcard `LIKE` scans and breaks foreign-key constraints (violating 1NF). Fix: create a normalized junction table `(track_id, genre_id)` with proper foreign keys.
+- **Putting order-header totals or customer names on line-item rows:** Symptom: updating a customer's email requires locking thousands of `order_items` rows, and summing `order_total` across line items overcounts revenue by the item count per order (violating 2NF/3NF). Fix: keep order attributes on `orders`, line quantities on `order_items`, and customer details on `customers`.
+- **Over-normalizing analytical marts to 5NF:** Symptom: BI queries join 14 tiny lookup tables (`cities -> states -> countries -> regions`) to render one revenue chart. Fix: normalize transactional OLTP systems to 3NF/BCNF, then purposefully denormalize analytical dimensions into star schemas in your warehouse.
+- **Confusing frozen invoice snapshots with transitive redundancy:** Symptom: dropping `billing_country` from `retail_orders` and pulling `retail_customers.country` retroactively rewrites historical regional tax totals whenever a customer relocates. Fix: preserve point-in-time transaction attributes on the order header.
+
+## Practice
+
+Apply 3NF entity decomposition and referential integrity audits in these modeling and SQL exercises:
+
+- <a href={withBase('/problems/mod-01-oltp-retail-3nf/')}>Normalize Retail Catalog and Order Tables to 3NF</a>: decompose flattened product and invoice attributes into anomaly-free OLTP tables.
+- <a href={withBase('/problems/sql-63-retail-fk-orphan-and-cardinality-audit/')}>Audit Retail Foreign Keys and Cardinality</a>: write DuckDB SQL checks verifying zero orphan keys and 1-to-N parent
+  relationships.
+- <a href={withBase('/problems/mod-taxi-star-schema/')}>Dimensional Star Schema for NYC Yellow Taxi Trips</a>: contrast 3NF transactional entities against an analytical star schema.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="modeling-normalization-oltp"
+  questions={[
+    {
+      id: 'q1-transitive-3nf',
+      prompt: 'Which dependency inside a table keyed by track_id violates Third Normal Form (3NF)?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'track_id -> unit_price',
+          explanation: 'unit_price depends directly on the primary key track_id.',
+        },
+        {
+          label: 'B',
+          text: 'track_id -> album_id -> artist_name',
+          explanation: 'artist_name depends on non-key attribute album_id (and artist_id) rather than directly on track_id, creating a transitive dependency.',
+        },
+        {
+          label: 'C',
+          text: 'track_id -> milliseconds',
+          explanation: 'Track duration is a direct attribute of track_id.',
+        },
+        {
+          label: 'D',
+          text: 'track_id -> bytes',
+          explanation: 'File size in bytes depends directly on track_id.',
+        },
+      ],
+    },
+    {
+      id: 'q2-2nf-composite-key',
+      prompt: 'An order_lines table uses composite primary key (invoice_id, track_id). Which column violates 2NF if stored here?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'invoice_at (timestamp of the invoice)',
+          explanation: 'invoice_at depends only on invoice_id, part of the composite key, which violates 2NF and causes update anomalies.',
+        },
+        {
+          label: 'B',
+          text: 'quantity (units of this track on this invoice)',
+          explanation: 'quantity depends on the full composite key (invoice_id, track_id).',
+        },
+        {
+          label: 'C',
+          text: 'line_discount_amount',
+          explanation: 'A per-line discount depends on the specific (invoice_id, track_id) combination.',
+        },
+        {
+          label: 'D',
+          text: 'unit_price_charged',
+          explanation: 'The actual price charged for that line depends on both the invoice time and track.',
+        },
+      ],
+    },
+    {
+      id: 'q3-deletion-anomaly',
+      prompt: 'What is a deletion anomaly in an unnormalized catalog table?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Deleting a column breaks downstream views.',
+          explanation: 'Schema migration errors are distinct from row-level normalization anomalies.',
+        },
+        {
+          label: 'B',
+          text: 'A DELETE statement runs slowly without an index.',
+          explanation: 'Missing indexes affect latency, not data integrity.',
+        },
+        {
+          label: 'C',
+          text: 'Deleting the only order row for a track accidentally removes the only record of that track or artist.',
+          explanation: 'Mixing entity lifecycles in one table ties catalog survival to transaction survival.',
+        },
+        {
+          label: 'D',
+          text: 'Soft-delete flags hide rows from SELECT * queries.',
+          explanation: 'Soft deletes are a lifecycle design pattern, not a normalization anomaly.',
+        },
+      ],
+    },
+    {
+      id: 'q4-billing-address-snapshot',
+      prompt: 'Why is keeping billing_country on retail_orders alongside country on retail_customers often intentional rather than a bad 3NF flaw?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Because SQL prohibits foreign keys between orders and customers.',
+          explanation: 'Orders explicitly reference retail_customers via customer_id.',
+        },
+        {
+          label: 'B',
+          text: 'Because VARCHAR columns ignore 3NF rules.',
+          explanation: 'Normal forms apply equally to all data types.',
+        },
+        {
+          label: 'C',
+          text: 'Because billing_country is always NULL.',
+          explanation: 'Invoice records store populated billing countries.',
+        },
+        {
+          label: 'D',
+          text: 'Invoices must preserve the billing address at purchase time even if the customer later moves.',
+          explanation: 'Historical snapshot attributes on transactions are semantically independent of the customer current-state table.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (transitive dependency through album_id), 2-A (invoice_at depends only on part of the composite key), 3-C (deleting
+    a transaction deletes unrelated entity metadata), 4-D (invoices preserve point-in-time billing state).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'data-engineering-community/data-engineering-wiki: Data Modeling & Normalization',
+      url: 'https://github.com/data-engineering-community/data-engineering-wiki',
+      note: 'Community handbook comparing transactional 3NF normalization with analytical warehouse models.',
+    },
+    {
+      title: 'PostgreSQL Documentation: Constraints and Foreign Keys',
+      url: 'https://www.postgresql.org/docs/current/ddl-constraints.html',
+      note: 'How relational OLTP engines enforce primary keys, uniqueness, and referential integrity at write time.',
+    },
+    {
+      title: 'lerocha/chinook-database',
+      url: 'https://github.com/lerocha/chinook-database',
+      note: 'Reference 3NF digital media store schema used across the retail_* dataset tables.',
+    },
+  ]}
+/>

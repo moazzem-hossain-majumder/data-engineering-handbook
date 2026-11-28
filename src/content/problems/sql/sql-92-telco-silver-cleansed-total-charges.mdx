@@ -1,0 +1,77 @@
+---
+id: sql-92-telco-silver-cleansed-total-charges
+title: Silver Cleansing for NULL Total Charges
+type: sql
+difficulty: beginner
+module: warehouses-and-lakehouses
+tags:
+  - medallion
+  - data-cleansing
+  - nulls
+  - telco
+datasets:
+  - telco_customer_churn
+prompt: 'Build a Silver cleansing CTE over telco_customer_churn that imputes NULL total_charges using COALESCE(total_charges, ROUND(monthly_charges * tenure_months, 2)) AS cleansed_total_charges and flags total_charges IS NULL AS was_imputed. Aggregate by contract_type to return contract_type, subscriber_count, imputed_rows (COUNT(*) FILTER (WHERE was_imputed)), raw_avg_total (ROUND(AVG(total_charges), 2)), and cleansed_avg_total (ROUND(AVG(cleansed_total_charges), 2)), ordered by subscriber_count DESC, contract_type ASC.'
+starterCode: |
+  WITH silver_telco AS (
+    SELECT
+      contract_type,
+      total_charges
+      -- Add cleansed_total_charges and was_imputed flag
+    FROM telco_customer_churn
+  )
+  SELECT
+    contract_type,
+    COUNT(*) AS subscriber_count
+  FROM silver_telco
+  GROUP BY contract_type;
+hints:
+  - 'Inside silver_telco, define COALESCE(total_charges, ROUND(monthly_charges * tenure_months, 2)) AS cleansed_total_charges and (total_charges IS NULL) AS was_imputed.'
+  - 'AVG(total_charges) skips the 11 tenure=0 NULL rows, whereas AVG(cleansed_total_charges) includes their 0.0 values.'
+  - 'Round both averages to 2 decimals and order by subscriber_count DESC, contract_type ASC.'
+expectedQuery: |
+  WITH silver_telco AS (
+    SELECT
+      contract_type,
+      total_charges,
+      COALESCE(total_charges, ROUND(monthly_charges * tenure_months, 2)) AS cleansed_total_charges,
+      total_charges IS NULL AS was_imputed
+    FROM telco_customer_churn
+  )
+  SELECT
+    contract_type,
+    COUNT(*) AS subscriber_count,
+    COUNT(*) FILTER (WHERE was_imputed) AS imputed_rows,
+    ROUND(AVG(total_charges), 2) AS raw_avg_total,
+    ROUND(AVG(cleansed_total_charges), 2) AS cleansed_avg_total
+  FROM silver_telco
+  GROUP BY contract_type
+  ORDER BY subscriber_count DESC, contract_type ASC;
+orderByMatters: true
+solution: |
+  WITH silver_telco AS (
+    SELECT
+      contract_type,
+      total_charges,
+      COALESCE(total_charges, ROUND(monthly_charges * tenure_months, 2)) AS cleansed_total_charges,
+      total_charges IS NULL AS was_imputed
+    FROM telco_customer_churn
+  )
+  SELECT
+    contract_type,
+    COUNT(*) AS subscriber_count,
+    COUNT(*) FILTER (WHERE was_imputed) AS imputed_rows,
+    ROUND(AVG(total_charges), 2) AS raw_avg_total,
+    ROUND(AVG(cleansed_total_charges), 2) AS cleansed_avg_total
+  FROM silver_telco
+  GROUP BY contract_type
+  ORDER BY subscriber_count DESC, contract_type ASC;
+explanation: Silver cleansing replaces blank-string billing artifacts (NULL total_charges at tenure_months = 0) with deterministic zero-month charges while tracking imputation counts for downstream Gold metrics.
+---
+
+In `telco_customer_churn`, 11 brand-new subscribers (`tenure_months = 0`) arrive from Bronze with `total_charges IS NULL`. Leaving those values as `NULL` causes `AVG(total_charges)` to silently drop new signups.
+
+1. In a `silver_telco` CTE, impute `cleansed_total_charges = COALESCE(total_charges, ROUND(monthly_charges * tenure_months, 2))` and record `was_imputed = (total_charges IS NULL)`.
+2. Aggregate by `contract_type` and return `contract_type`, `subscriber_count`, `imputed_rows`, `raw_avg_total` (`ROUND(AVG(total_charges), 2)`), and `cleansed_avg_total` (`ROUND(AVG(cleansed_total_charges), 2)`).
+
+Order by `subscriber_count DESC, contract_type ASC`.

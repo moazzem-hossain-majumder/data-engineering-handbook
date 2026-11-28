@@ -1,0 +1,78 @@
+---
+id: sql-90-taxi-bus-matrix-role-playing-zones
+title: Role-Playing Zone Dimensions for Origin-Destination Matrix
+type: sql
+difficulty: advanced
+module: data-modeling
+tags:
+  - role-playing-dimension
+  - bus-matrix
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+  - nyc_taxi_zones
+prompt: "Build an origin-destination borough matrix using role-playing joins from nyc_yellow_taxi (t) to two aliases of nyc_taxi_zones: pu on t.pu_location_id = pu.location_id and dz on t.do_location_id = dz.location_id. Exclude rows where either pu.borough or dz.borough is in ('Unknown', 'N/A'). Group by pickup_borough (pu.borough) and dropoff_borough (dz.borough), returning pickup_borough, dropoff_borough, is_inter_borough (pu.borough <> dz.borough), trip_count, total_revenue (ROUND(SUM(t.total_amount), 2)), and avg_fare (ROUND(AVG(t.fare_amount), 2)), ordered by trip_count DESC, pickup_borough ASC, dropoff_borough ASC."
+starterCode: |
+  SELECT
+    pu.borough AS pickup_borough,
+    dz.borough AS dropoff_borough,
+    COUNT(*) AS trip_count
+  FROM nyc_yellow_taxi t
+  JOIN nyc_taxi_zones pu
+    ON t.pu_location_id = pu.location_id
+  -- Add role-playing JOIN to nyc_taxi_zones dz on do_location_id, filter Unknown/N/A, and compute metrics
+  GROUP BY pu.borough, dz.borough;
+hints:
+  - 'Alias nyc_taxi_zones twice: pu for pickup (t.pu_location_id = pu.location_id) and dz for dropoff (t.do_location_id = dz.location_id).'
+  - "Exclude unknown boroughs on both ends: pu.borough NOT IN ('Unknown', 'N/A') AND dz.borough NOT IN ('Unknown', 'N/A')."
+  - 'Compute pu.borough <> dz.borough AS is_inter_borough and sort by trip_count DESC, pickup_borough ASC, dropoff_borough ASC.'
+expectedQuery: |
+  SELECT
+    pu.borough AS pickup_borough,
+    dz.borough AS dropoff_borough,
+    pu.borough <> dz.borough AS is_inter_borough,
+    COUNT(*) AS trip_count,
+    ROUND(SUM(t.total_amount), 2) AS total_revenue,
+    ROUND(AVG(t.fare_amount), 2) AS avg_fare
+  FROM nyc_yellow_taxi t
+  JOIN nyc_taxi_zones pu
+    ON t.pu_location_id = pu.location_id
+  JOIN nyc_taxi_zones dz
+    ON t.do_location_id = dz.location_id
+  WHERE pu.borough NOT IN ('Unknown', 'N/A')
+    AND dz.borough NOT IN ('Unknown', 'N/A')
+  GROUP BY pu.borough, dz.borough
+  ORDER BY trip_count DESC, pickup_borough ASC, dropoff_borough ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    pu.borough AS pickup_borough,
+    dz.borough AS dropoff_borough,
+    pu.borough <> dz.borough AS is_inter_borough,
+    COUNT(*) AS trip_count,
+    ROUND(SUM(t.total_amount), 2) AS total_revenue,
+    ROUND(AVG(t.fare_amount), 2) AS avg_fare
+  FROM nyc_yellow_taxi t
+  JOIN nyc_taxi_zones pu
+    ON t.pu_location_id = pu.location_id
+  JOIN nyc_taxi_zones dz
+    ON t.do_location_id = dz.location_id
+  WHERE pu.borough NOT IN ('Unknown', 'N/A')
+    AND dz.borough NOT IN ('Unknown', 'N/A')
+  GROUP BY pu.borough, dz.borough
+  ORDER BY trip_count DESC, pickup_borough ASC, dropoff_borough ASC;
+explanation: A single physical dimension table (nyc_taxi_zones) acts as two independent role-playing dimensions (pickup zone and dropoff zone) via distinct table aliases without duplicating storage.
+---
+
+When a fact table carries two foreign keys pointing to the same conformed lookup (`pu_location_id` and `do_location_id`), Kimball modeling reuses the single dimension table as **role-playing dimensions** via distinct query aliases.
+
+Join `nyc_yellow_taxi` (`t`) to `nyc_taxi_zones` twice (`pu` for pickup, `dz` for dropoff), excluding `'Unknown'` and `'N/A'` in either borough, and return:
+
+- `pickup_borough`: `pu.borough`
+- `dropoff_borough`: `dz.borough`
+- `is_inter_borough`: `pu.borough <> dz.borough`
+- `trip_count`
+- `total_revenue`: `ROUND(SUM(t.total_amount), 2)`
+- `avg_fare`: `ROUND(AVG(t.fare_amount), 2)`
+
+Order by `trip_count DESC, pickup_borough ASC, dropoff_borough ASC`.

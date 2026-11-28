@@ -1,0 +1,175 @@
+---
+id: py-28-isolation-anomaly-classifier
+title: Classify Transaction Schedule Isolation Anomalies
+type: python
+difficulty: intermediate
+module: databases
+tags:
+  - transactions
+  - isolation-levels
+  - acid
+  - databases
+prompt: Implement classify_isolation_anomalies(schedule) to inspect interleaved transaction operations and report whether dirty_read, non_repeatable_read, or lost_update occurred.
+starterCode: |
+  def classify_isolation_anomalies(
+      schedule: list[tuple[str, str, str | None, object | None]],
+  ) -> dict[str, bool]:
+      # Track uncommitted writes, per-key commit versions, and transaction read snapshots
+      raise NotImplementedError
+hints:
+  - "Maintain per-key commit_seq integers, uncommitted[key][txn] values, and each transaction's clean read history per key."
+  - 'A dirty_read occurs when txn reads key and observes a value matching an active uncommitted write from another transaction.'
+  - 'A non_repeatable_read occurs when two clean reads by the same txn on key differ after another transaction committed a write; a lost_update occurs when txn commits a write to key after commit_seq[key] advanced since txn read key.'
+solution: |
+  def classify_isolation_anomalies(
+      schedule: list[tuple[str, str, str | None, object | None]],
+  ) -> dict[str, bool]:
+      dirty_read = False
+      non_repeatable_read = False
+      lost_update = False
+
+      commit_seq: dict[str, int] = {}
+      uncommitted: dict[str, dict[str, object | None]] = {}
+      clean_reads: dict[tuple[str, str], tuple[object | None, int]] = {}
+      read_seq_for_write: dict[tuple[str, str], int] = {}
+      txn_writes: dict[str, set[str]] = {}
+      own_write_after_read: set[tuple[str, str]] = set()
+
+      for step in schedule:
+          if len(step) != 4:
+              raise ValueError(f"Expected 4-tuple operation, got {step!r}")
+          txn, op, key, val = step
+          if not isinstance(txn, str) or not txn:
+              raise ValueError(f"Invalid transaction id: {txn!r}")
+
+          if op == "read":
+              if not isinstance(key, str) or not key:
+                  raise ValueError(f"Read operation requires a key name, got {key!r}")
+              cur_seq = commit_seq.get(key, 0)
+              pending = uncommitted.get(key, {})
+              is_dirty = any(
+                  other != txn and other_val == val
+                  for other, other_val in pending.items()
+              )
+              if is_dirty:
+                  dirty_read = True
+              else:
+                  pair = (txn, key)
+                  if pair in clean_reads and pair not in own_write_after_read:
+                      prev_val, prev_seq = clean_reads[pair]
+                      if val != prev_val and cur_seq > prev_seq:
+                          non_repeatable_read = True
+                  clean_reads[pair] = (val, cur_seq)
+                  own_write_after_read.discard(pair)
+                  if key not in txn_writes.get(txn, set()):
+                      read_seq_for_write[pair] = cur_seq
+
+          elif op == "write":
+              if not isinstance(key, str) or not key:
+                  raise ValueError(f"Write operation requires a key name, got {key!r}")
+              uncommitted.setdefault(key, {})[txn] = val
+              txn_writes.setdefault(txn, set()).add(key)
+              if (txn, key) in clean_reads:
+                  own_write_after_read.add((txn, key))
+
+          elif op == "commit":
+              for w_key in txn_writes.get(txn, set()):
+                  cur_seq = commit_seq.get(w_key, 0)
+                  pair = (txn, w_key)
+                  if pair in read_seq_for_write and cur_seq > read_seq_for_write[pair]:
+                      lost_update = True
+                  commit_seq[w_key] = cur_seq + 1
+                  if w_key in uncommitted:
+                      uncommitted[w_key].pop(txn, None)
+              txn_writes.pop(txn, None)
+
+          elif op == "abort":
+              for w_key in txn_writes.get(txn, set()):
+                  if w_key in uncommitted:
+                      uncommitted[w_key].pop(txn, None)
+                  read_seq_for_write.pop((txn, w_key), None)
+                  own_write_after_read.discard((txn, w_key))
+              txn_writes.pop(txn, None)
+
+          else:
+              raise ValueError(f"Unsupported operation {op!r}")
+
+      return {
+          "dirty_read": dirty_read,
+          "non_repeatable_read": non_repeatable_read,
+          "lost_update": lost_update,
+      }
+tests: |
+  def test_detects_dirty_read_and_aborted_write_does_not_cause_lost_update():
+      schedule = [
+          ("T1", "read", "x", 10),
+          ("T2", "read", "x", 10),
+          ("T1", "write", "x", 99),
+          ("T2", "read", "x", 99),
+          ("T1", "abort", None, None),
+          ("T2", "write", "x", 20),
+          ("T2", "commit", None, None),
+      ]
+      assert classify_isolation_anomalies(schedule) == {
+          "dirty_read": True,
+          "non_repeatable_read": False,
+          "lost_update": False,
+      }
+
+  def test_detects_non_repeatable_read_and_lost_update():
+      non_rep = [
+          ("T1", "read", "balance", 100),
+          ("T2", "write", "balance", 150),
+          ("T2", "commit", None, None),
+          ("T1", "read", "balance", 150),
+          ("T1", "commit", None, None),
+      ]
+      assert classify_isolation_anomalies(non_rep) == {
+          "dirty_read": False,
+          "non_repeatable_read": True,
+          "lost_update": False,
+      }
+
+      lost = [
+          ("T1", "read", "counter", 1),
+          ("T2", "read", "counter", 1),
+          ("T1", "write", "counter", 2),
+          ("T1", "commit", None, None),
+          ("T2", "write", "counter", 3),
+          ("T2", "commit", None, None),
+      ]
+      assert classify_isolation_anomalies(lost) == {
+          "dirty_read": False,
+          "non_repeatable_read": False,
+          "lost_update": True,
+      }
+
+  def test_serializable_and_read_own_write_schedules_are_clean():
+      clean = [
+          ("T1", "read", "x", 1),
+          ("T1", "write", "x", 2),
+          ("T1", "read", "x", 2),
+          ("T1", "commit", None, None),
+          ("T2", "read", "x", 2),
+          ("T2", "write", "x", 3),
+          ("T2", "commit", None, None),
+      ]
+      assert classify_isolation_anomalies(clean) == {
+          "dirty_read": False,
+          "non_repeatable_read": False,
+          "lost_update": False,
+      }
+explanation: Tracking uncommitted writes, per-key commit sequence numbers, and read snapshots separates dirty reads (uncommitted visibility), non-repeatable reads (committed drift between reads), and lost updates (stale read-modify-write commits).
+---
+
+Implement `classify_isolation_anomalies(schedule: list[tuple[str, str, str | None, object | None]]) -> dict[str, bool]`.
+
+Each operation in `schedule` is a 4-tuple `(txn_id, op, key, value)` where `op` is `"read"`, `"write"`, `"commit"`, or `"abort"`.
+
+Requirements:
+
+- Validate operations and raise `ValueError` for unknown `op` values or missing keys on `"read"`/`"write"`.
+- Return `{"dirty_read": bool, "non_repeatable_read": bool, "lost_update": bool}` according to these rules:
+  - `"dirty_read"`: A transaction reads `key` and observes a value matching an active uncommitted `"write"` from a different transaction.
+  - `"non_repeatable_read"`: A transaction performs two clean reads (not dirty reads and without writing `key` itself in between) of `key` and sees a different value after another transaction committed a write to `key`.
+  - `"lost_update"`: A transaction reads `key`, writes `key`, and commits after a different transaction already committed a write to `key` subsequent to that read.

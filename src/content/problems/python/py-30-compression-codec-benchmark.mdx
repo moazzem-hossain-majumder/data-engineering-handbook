@@ -1,0 +1,119 @@
+---
+id: py-30-compression-codec-benchmark
+title: Benchmark Parquet Compression Codecs in Memory
+type: python
+difficulty: intermediate
+module: file-formats-and-storage
+tags:
+  - parquet
+  - compression
+  - pyarrow
+  - storage
+datasets:
+  - telco_customer_churn
+prompt: Implement benchmark_parquet_codecs(parquet_path, codecs) to serialize a PyArrow table into in-memory BytesIO buffers under each requested codec and return sorted byte sizes and ratios relative to uncompressed Parquet.
+starterCode: |
+  import io
+  import pyarrow.parquet as pq
+
+
+  def benchmark_parquet_codecs(
+      parquet_path: str,
+      codecs: list[str],
+  ) -> list[dict[str, object]]:
+      # Read table once, measure uncompressed ("none") baseline in BytesIO, then benchmark each codec
+      raise NotImplementedError
+hints:
+  - 'Validate that codecs is non-empty, read table = pq.read_table(parquet_path), and measure uncompressed_bytes by writing with compression="none" to io.BytesIO().'
+  - 'For each unique normalized codec (codec.strip().lower()), write to a fresh io.BytesIO() buffer with pq.write_table(table, buf, compression=codec_name).'
+  - 'Compute ratio_vs_uncompressed = round(byte_size / uncompressed_bytes, 4) and sort results by (byte_size, codec) ascending.'
+solution: |
+  import io
+  import pyarrow.parquet as pq
+
+
+  def benchmark_parquet_codecs(
+      parquet_path: str,
+      codecs: list[str],
+  ) -> list[dict[str, object]]:
+      if not codecs:
+          raise ValueError("codecs must contain at least one codec name")
+
+      normalized_codecs: list[str] = []
+      seen: set[str] = set()
+      for raw in codecs:
+          name = raw.strip().lower()
+          if not name:
+              raise ValueError("Codec name must not be empty")
+          if name not in seen:
+              seen.add(name)
+              normalized_codecs.append(name)
+
+      table = pq.read_table(parquet_path)
+
+      baseline_buf = io.BytesIO()
+      pq.write_table(table, baseline_buf, compression="none")
+      uncompressed_bytes = len(baseline_buf.getvalue())
+
+      results: list[dict[str, object]] = []
+      for codec in normalized_codecs:
+          buf = io.BytesIO()
+          pq.write_table(table, buf, compression=codec)
+          byte_size = len(buf.getvalue())
+          results.append(
+              {
+                  "codec": codec,
+                  "byte_size": byte_size,
+                  "ratio_vs_uncompressed": round(byte_size / uncompressed_bytes, 4),
+              }
+          )
+
+      results.sort(key=lambda item: (int(item["byte_size"]), str(item["codec"])))
+      return results
+tests: |
+  import os
+
+
+  def test_telco_codec_benchmark_ordering_and_ratios():
+      path = os.path.join(os.environ.get("DATA_DIR", "/data"), "telco_customer_churn.parquet")
+      rows = benchmark_parquet_codecs(path, ["none", "snappy", "gzip", "zstd"])
+      assert len(rows) == 4
+      assert [r["byte_size"] for r in rows] == sorted(r["byte_size"] for r in rows)
+
+      by_codec = {r["codec"]: r for r in rows}
+      assert by_codec["none"]["ratio_vs_uncompressed"] == 1.0
+      assert by_codec["zstd"]["byte_size"] < by_codec["snappy"]["byte_size"] < by_codec["none"]["byte_size"]
+      assert by_codec["gzip"]["ratio_vs_uncompressed"] < 0.7
+      for r in rows:
+          expected_ratio = round(r["byte_size"] / by_codec["none"]["byte_size"], 4)
+          assert r["ratio_vs_uncompressed"] == expected_ratio
+
+
+  def test_deduplicates_codecs_and_rejects_empty_list():
+      path = os.path.join(os.environ.get("DATA_DIR", "/data"), "telco_customer_churn.parquet")
+      rows = benchmark_parquet_codecs(path, [" ZSTD ", "zstd", "snappy"])
+      assert len(rows) == 2
+      assert {r["codec"] for r in rows} == {"zstd", "snappy"}
+
+      raised = False
+      try:
+          benchmark_parquet_codecs(path, [])
+      except ValueError:
+          raised = True
+      assert raised
+explanation: Writing Parquet buffers in memory isolates compression trade-offs across columnar data, showing how zstd and gzip shrink encoded columns far more tightly than snappy at a modest CPU cost.
+---
+
+Implement `benchmark_parquet_codecs(parquet_path: str, codecs: list[str]) -> list[dict[str, object]]`.
+
+Requirements:
+
+- Raise `ValueError` if `codecs` is empty or contains a blank codec string after `.strip()`.
+- Normalize codec names with `.strip().lower()` and deduplicate repeated entries.
+- Read `/data/telco_customer_churn.parquet` (`parquet_path`) once with `pq.read_table(parquet_path)`.
+- Measure `uncompressed_bytes` by writing the table to an `io.BytesIO()` buffer with `pq.write_table(table, buf, compression="none")`.
+- For each codec, write the table to a fresh `io.BytesIO()` buffer using `pq.write_table(..., compression=codec)` and compute:
+  - `"codec"`: normalized codec name (`str`)
+  - `"byte_size"`: buffer byte length (`int`)
+  - `"ratio_vs_uncompressed"`: `round(byte_size / uncompressed_bytes, 4)`
+- Return the list sorted ascending by `(byte_size, codec)`.

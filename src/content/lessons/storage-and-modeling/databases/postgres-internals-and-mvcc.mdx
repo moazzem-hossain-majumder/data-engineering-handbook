@@ -1,0 +1,313 @@
+---
+title: Postgres Internals and MVCC
+description: Look inside PostgreSQL 8 KB heap pages, CTIDs, MVCC tuple visibility, autovacuum bloat prevention, and TOAST storage for oversized fields.
+track: storage-and-modeling
+module: databases
+moduleNumber: 5
+order: 2
+difficulty: intermediate
+estimatedMinutes: 20
+prerequisites:
+  - oltp-vs-olap
+tags:
+  - postgresql
+  - mvcc
+  - vacuum
+  - toast
+  - internals
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+A busy PostgreSQL orders table handles 40 million updates a day while keeping only 10 million active rows, yet disk usage swells to 180 GB and simple `SELECT COUNT(*)` queries crawl for minutes. No rows were added, so why did the table grow 15x? PostgreSQL uses Multi-Version Concurrency Control (MVCC): every `UPDATE` writes a brand-new row version instead of overwriting bytes in place, leaving dead tuple versions behind until `VACUUM` reclaims the space. Without tuning `autovacuum` and understanding tuple visibility, production OLTP primaries suffer severe bloat or even emergency shutdowns from transaction ID wraparound.
+
+## Core idea
+
+PostgreSQL stores table data as an unordered **heap** split into fixed 8 KB pages. Each page starts with a 24-byte header followed by an array of 4-byte line pointers (`lp`) growing downward, while actual row tuples grow upward from the end of the page. Every tuple carries a physical address called a **`ctid`** formatted as `(page_number, item_index)`, such as `(0, 4)`, plus hidden system transaction headers:
+
+- **`xmin`:** the transaction ID (XID) that inserted this tuple version.
+- **`xmax`:** `0` if the tuple is still live, or the XID that deleted or updated it.
+
+When a transaction opens a snapshot, PostgreSQL never places read locks on rows. Instead, it evaluates each tuple's `xmin` and `xmax` against the transaction's snapshot boundary and the Commit Log (`pg_xact`). Readers never block writers, and writers never block readers, because each snapshot sees its own consistent slice of committed versions.
+
+```mermaid
+flowchart LR
+  Old["Old Tuple (ctid 0,1 | xmin=100, xmax=105)"] -->|"UPDATE sets xmax=105"| New["New Tuple (ctid 0,4 | xmin=105, xmax=0)"]
+  SnapOld["Reader Snapshot (before XID 105)"] -->|"Sees xmax=105 as future"| Old
+  SnapNew["Reader Snapshot (XID >= 105)"] -->|"Skips dead (0,1), reads (0,4)"| New
+  New -->|"Once all snapshots >= 105 finish"| Vac["VACUUM reclaims (0,1) free space"]
+```
+
+Three internal mechanisms decide whether MVCC stays fast or degrades:
+
+1. **HOT updates (Heap-Only Tuples):** If an `UPDATE` modifies only unindexed columns and the same 8 KB page still has free space (configured via `fillfactor` below `100`), PostgreSQL links `(0,1) -> (0,4)` inside the heap page without touching any B-tree index!
+2. **`VACUUM` vs. `VACUUM FULL`:** Routine `VACUUM` (and background `autovacuum`) marks dead tuple space reusable inside existing pages and updates the Free Space Map and Visibility Map without blocking reads or writes. `VACUUM FULL` rewrites the entire table into compact new pages under an `ACCESS EXCLUSIVE` lock, stalling all queries until finished. `VACUUM` also freezes old `xmin` values (`age(relfrozenxid)`) before 32-bit transaction IDs wrap around every ~2 billion transactions.
+3. **TOAST (The Oversized-Attribute Storage Technique):** Because heap tuples cannot span multiple 8 KB pages, any variable-length column pushing a row over ~2 KB is compressed (LZ4 or `pglz`) and, if still oversized, chunked out-of-line into a companion `pg_toast` table. Queries skipping that wide column avoid reading TOAST chunks completely.
+
+## Worked example
+
+We can verify both MVCC tuple versioning physics in Python using real records from `telco_customer_churn.parquet` and referential key health across normalized retail tables in DuckDB.
+
+First, simulate an 8 KB heap page holding three customer tuples inserted at transaction `100`, followed by transaction `105` updating the first customer's `monthly_charges`:
+
+```python
+import os
+import pyarrow.parquet as pq
+
+data_dir = os.environ.get("DATA_DIR", "public/data")
+rows = (
+    pq.read_table(
+        os.path.join(data_dir, "telco_customer_churn.parquet"),
+        columns=["customer_id", "contract_type", "monthly_charges"],
+    )
+    .slice(0, 3)
+    .to_pylist()
+)
+
+heap_page = [
+    {
+        "ctid": f"(0,{idx})",
+        "xmin": 100,
+        "xmax": None,
+        "customer_id": r["customer_id"],
+        "monthly_charges": r["monthly_charges"],
+    }
+    for idx, r in enumerate(rows, start=1)
+]
+
+# Transaction 105 updates customer 1: mark old version xmax=105, append new tuple (0,4)
+heap_page[0]["xmax"] = 105
+heap_page.append(
+    {
+        "ctid": "(0,4)",
+        "xmin": 105,
+        "xmax": None,
+        "customer_id": rows[0]["customer_id"],
+        "monthly_charges": round(rows[0]["monthly_charges"] + 5.0, 2),
+    }
+)
+
+
+def visible_at_snapshot(tup: dict, snap_xid: int, active_xids: set[int]) -> bool:
+    if tup["xmin"] >= snap_xid or tup["xmin"] in active_xids:
+        return False
+    if tup["xmax"] is not None and snap_xid > tup["xmax"] and tup["xmax"] not in active_xids:
+        return False
+    return True
+
+
+snap_before = [
+    f"{t['ctid']}:{t['customer_id']}={t['monthly_charges']}"
+    for t in heap_page
+    if visible_at_snapshot(t, 105, set())
+]
+snap_after = [
+    f"{t['ctid']}:{t['customer_id']}={t['monthly_charges']}"
+    for t in heap_page
+    if visible_at_snapshot(t, 106, set())
+]
+dead_tuples = [t["ctid"] for t in heap_page if t["xmax"] is not None and 106 > t["xmax"]]
+
+print("Snapshot before XID 105:", snap_before)
+print("Snapshot before XID 106:", snap_after)
+print("Dead tuples reclaimable by VACUUM:", dead_tuples)
+```
+
+Executing against `public/data/telco_customer_churn.parquet` prints the exact concurrent visibility split:
+
+```text
+Snapshot before XID 105: ['(0,1):7590-VHVEG=29.85', '(0,2):5575-GNVDE=56.95', '(0,3):3668-QPYBK=53.85']
+Snapshot before XID 106: ['(0,2):5575-GNVDE=56.95', '(0,3):3668-QPYBK=53.85', '(0,4):7590-VHVEG=34.85']
+Dead tuples reclaimable by VACUUM: ['(0,1)']
+```
+
+Next, run a foreign-key orphan audit across `retail_orders`, `retail_customers`, `retail_order_items`, and `retail_tracks` to verify that committed transactional snapshots preserve zero broken links:
+
+```sql
+SELECT 'orders_without_customer' AS audit_check, COUNT(*) AS orphan_rows
+FROM retail_orders o
+LEFT JOIN retail_customers c ON o.customer_id = c.customer_id
+WHERE c.customer_id IS NULL
+UNION ALL
+SELECT 'order_items_without_track' AS audit_check, COUNT(*) AS orphan_rows
+FROM retail_order_items oi
+LEFT JOIN retail_tracks t ON oi.track_id = t.track_id
+WHERE t.track_id IS NULL;
+```
+
+DuckDB confirms zero dangling foreign-key references in the snapshot:
+
+```text
+audit_check               | orphan_rows
+--------------------------+------------
+orders_without_customer   |           0
+order_items_without_track |           0
+```
+
+## Common mistakes
+
+- **Holding idle-in-transaction sessions open overnight:** Symptom: a forgotten Python script opens `BEGIN`, reads one row, and sleeps for 6 hours, pinning the global oldest XID horizon and preventing `autovacuum` from cleaning dead tuples across the entire database. Fix: configure `idle_in_transaction_session_timeout` and always wrap connections in short-lived context managers.
+- **Running `VACUUM FULL` during peak traffic:** Symptom: an engineer tries to shrink disk usage on a live table with `VACUUM FULL`, blocking every read and write for 40 minutes via an `ACCESS EXCLUSIVE` lock. Fix: tune `autovacuum_vacuum_scale_factor` lower (such as `0.02` on huge tables) or use `pg_repack` for online compaction.
+- **Caching `ctid` as a persistent row identifier:** Symptom: storing `ctid` in an external system breaks after the next `UPDATE` or `VACUUM` moves the tuple to a different slot or page. Fix: always key external references on an explicit primary key (`customer_id` or UUID).
+- **Keeping default `fillfactor = 100` on update-heavy tables:** Symptom: every non-indexed column update overflows the full 8 KB page, disabling HOT updates and causing massive B-tree index churn. Fix: lower `fillfactor` to `70` or `80` on update-heavy tables so HOT updates stay on-page.
+
+## Practice
+
+Audit normalized foreign keys, analyze consistent cohort snapshots, and classify transaction anomalies:
+
+- <a href={withBase('/problems/sql-63-retail-fk-orphan-and-cardinality-audit/')}>Audit Retail Foreign-Key Orphans and Join Cardinality</a>: verify relational integrity across `retail_customers`,
+  `retail_orders`, and `retail_order_items`.
+- <a href={withBase('/problems/sql-64-telco-mvcc-snapshot-churn-cohort/')}>Compute Telco Snapshot Churn Cohorts</a>: aggregate consistent point-in-time metrics over `telco_customer_churn`.
+- <a href={withBase('/problems/py-28-isolation-anomaly-classifier/')}>Classify Concurrent Transaction Isolation Anomalies</a>: detect dirty reads, lost updates, and write skew from transaction
+  histories.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="db-postgres-internals-mvcc"
+  questions={[
+    {
+      id: 'q1-mvcc-update',
+      prompt: 'How does PostgreSQL execute an UPDATE on an existing row under MVCC?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'It overwrites the old bytes directly inside the same ctid slot.',
+          explanation: 'In-place overwrites would destroy earlier versions needed by concurrent snapshot readers.',
+        },
+        {
+          label: 'B',
+          text: 'It locks all SELECT queries on the table until commit.',
+          explanation: 'MVCC ensures readers do not block writers and writers do not block readers.',
+        },
+        {
+          label: 'C',
+          text: 'It sets xmax on the old tuple version and writes a new tuple version with xmin equal to the updating XID.',
+          explanation: 'Both versions coexist temporarily so older snapshots still see the pre-update state.',
+        },
+        {
+          label: 'D',
+          text: 'It moves every updated row automatically into pg_toast.',
+          explanation: 'TOAST only stores oversized column values exceeding ~2 KB.',
+        },
+      ],
+    },
+    {
+      id: 'q2-hot-update',
+      prompt: 'Which condition is required for a PostgreSQL Heap-Only Tuple (HOT) update?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'The primary key value must change during the UPDATE.',
+          explanation: 'Changing an indexed column forces B-tree index entries to be updated, preventing HOT.',
+        },
+        {
+          label: 'B',
+          text: 'No indexed columns change and the same 8 KB heap page has enough free space for the new tuple.',
+          explanation: 'HOT chains tuples within the same page so existing B-tree index pointers stay valid without new index entries.',
+        },
+        {
+          label: 'C',
+          text: 'autovacuum must be disabled.',
+          explanation: 'HOT benefits from autovacuum pruning dead intra-page chains promptly.',
+        },
+        {
+          label: 'D',
+          text: 'The table must use hash partitioning.',
+          explanation: 'HOT operates at the single heap-page level regardless of partitioning.',
+        },
+      ],
+    },
+    {
+      id: 'q3-vacuum-vs-full',
+      prompt: 'Why is routine VACUUM safe on production OLTP primaries whereas VACUUM FULL causes outages?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'VACUUM runs concurrently with reads and writes while marking dead tuple slots reusable; VACUUM FULL takes an ACCESS EXCLUSIVE lock to rewrite the table.',
+          explanation: 'Use routine autovacuum tuning or online tools like pg_repack instead of VACUUM FULL during live traffic.',
+        },
+        {
+          label: 'B',
+          text: 'VACUUM deletes uncommitted rows immediately without checking active snapshots.',
+          explanation: 'VACUUM respects the oldest active transaction snapshot and only removes dead tuples invisible to everyone.',
+        },
+        {
+          label: 'C',
+          text: 'VACUUM shrinks physical file size back to the OS on every run while VACUUM FULL does not.',
+          explanation: 'The reverse is true: standard VACUUM leaves pages reusable internally, while VACUUM FULL rewrites and truncates the OS file.',
+        },
+        {
+          label: 'D',
+          text: 'VACUUM FULL only inspects TOAST tables.',
+          explanation: 'VACUUM FULL rewrites both the main heap and all indexes.',
+        },
+      ],
+    },
+    {
+      id: 'q4-toast-trigger',
+      prompt: 'When does PostgreSQL move column data into a companion TOAST table?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Whenever a table exceeds 1,000 rows.',
+          explanation: 'Row count never triggers TOAST; individual tuple width does.',
+        },
+        {
+          label: 'B',
+          text: 'On every INTEGER and BOOLEAN column by default.',
+          explanation: 'Fixed-width 4-byte and 1-byte types stay inline in the main heap tuple.',
+        },
+        {
+          label: 'C',
+          text: 'Only when a query executes SELECT *.',
+          explanation: 'TOAST placement happens at INSERT/UPDATE write time, not query time.',
+        },
+        {
+          label: 'D',
+          text: 'When variable-length attributes push the tuple size past ~2 KB so it fits inside an 8 KB heap page.',
+          explanation: 'PostgreSQL compresses wide values first and stores remaining oversized chunks out-of-line in pg_toast.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-C (UPDATE sets xmax and writes a new version), 2-B (HOT needs unindexed column changes and same-page space), 3-A
+    (VACUUM runs online while VACUUM FULL takes an exclusive lock), 4-D (TOAST handles tuples exceeding ~2 KB).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'PostgreSQL Documentation: MVCC and Transaction Isolation',
+      url: 'https://www.postgresql.org/docs/current/mvcc.html',
+      note: 'Official reference for snapshot visibility, xmin/xmax tuple headers, and concurrency behavior.',
+    },
+    {
+      title: 'PostgreSQL Documentation: Routine Vacuuming and TOAST',
+      url: 'https://www.postgresql.org/docs/current/routine-vacuuming.html',
+      note: 'Explains autovacuum thresholds, transaction ID wraparound prevention, and visibility maps.',
+    },
+    {
+      title: 'postgres/postgres (src/backend/access/heap)',
+      url: 'https://github.com/postgres/postgres',
+      note: 'Upstream PostgreSQL source code implementing heapam, vacuumlazy, and HOT page pruning.',
+    },
+  ]}
+/>

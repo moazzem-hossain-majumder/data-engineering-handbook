@@ -1,0 +1,158 @@
+---
+id: py-35-cumulative-activity-bitmap
+title: Update 28-Day Cumulative Activity Arrays and Bitmaps Idempotently
+type: python
+difficulty: advanced
+module: data-modeling
+tags:
+  - cumulative-tables
+  - retention
+  - bitmask
+  - data-modeling
+prompt: Implement update_cumulative_activity(prior_rows, active_actors_today, current_date) to maintain trailing 28-day activity arrays, 28-bit bitmasks, today flags, and 7-day rolling active day counts idempotently for date current_date.
+starterCode: |
+  from datetime import date, timedelta
+
+
+  def update_cumulative_activity(
+      prior_rows: list[dict[str, object]],
+      active_actors_today: set[str],
+      current_date: str,
+  ) -> list[dict[str, object]]:
+      # Prune dates outside [current_date - 27 days, current_date], update current_date idempotently, and compute metrics
+      raise NotImplementedError
+hints:
+  - 'Parse YYYY-MM-DD strings with date.fromisoformat(); raise ValueError if any prior row has snapshot_date > current_date.'
+  - 'For idempotency on date d, drop dates >= current_date or < current_date - 27 days from prior dates_active, then add current_date only if actor_id is in active_actors_today.'
+  - 'Encode bit (27 - delta_days) in activity_bitmap_28d so current_date is 1 << 27 and days_active_last_7 counts active dates within [current_date - 6 days, current_date].'
+solution: |
+  from datetime import date, timedelta
+
+
+  def update_cumulative_activity(
+      prior_rows: list[dict[str, object]],
+      active_actors_today: set[str],
+      current_date: str,
+  ) -> list[dict[str, object]]:
+      cur_dt = date.fromisoformat(current_date)
+      win_28_start = cur_dt - timedelta(days=27)
+      win_7_start = cur_dt - timedelta(days=6)
+
+      actor_dates: dict[str, set[date]] = {}
+      for row in prior_rows:
+          actor_id = str(row["actor_id"])
+          snap_raw = row.get("snapshot_date")
+          if snap_raw is not None:
+              snap_dt = date.fromisoformat(str(snap_raw))
+              if snap_dt > cur_dt:
+                  raise ValueError(
+                      f"Prior snapshot_date {snap_raw!r} is newer than current_date {current_date!r}"
+                  )
+          raw_dates = row.get("dates_active") or []
+          kept: set[date] = set()
+          for d_str in raw_dates:
+              dt = date.fromisoformat(str(d_str))
+              if win_28_start <= dt < cur_dt:
+                  kept.add(dt)
+          actor_dates[actor_id] = kept
+
+      for actor_id in active_actors_today:
+          actor_dates.setdefault(str(actor_id), set()).add(cur_dt)
+
+      results: list[dict[str, object]] = []
+      for actor_id in sorted(actor_dates):
+          dts = sorted(actor_dates[actor_id])
+          bitmap = 0
+          for dt in dts:
+              delta = (cur_dt - dt).days
+              bitmap |= 1 << (27 - delta)
+
+          is_active_today = cur_dt in actor_dates[actor_id]
+          days_active_last_7 = sum(1 for dt in dts if dt >= win_7_start)
+
+          results.append(
+              {
+                  "actor_id": actor_id,
+                  "snapshot_date": current_date,
+                  "dates_active": [dt.isoformat() for dt in dts],
+                  "is_active_today": is_active_today,
+                  "days_active_last_7": days_active_last_7,
+                  "activity_bitmap_28d": bitmap,
+              }
+          )
+
+      return results
+tests: |
+  def test_cumulative_window_shift_bitmap_and_idempotent_rerun():
+      prior = [
+          {
+              "actor_id": "a1",
+              "snapshot_date": "2026-11-27",
+              "dates_active": ["2026-10-31", "2026-11-22", "2026-11-27"],
+          },
+          {
+              "actor_id": "a2",
+              "snapshot_date": "2026-11-27",
+              "dates_active": ["2026-11-10"],
+          },
+      ]
+      day1 = update_cumulative_activity(prior, {"a1", "a3"}, "2026-11-28")
+      by_id = {r["actor_id"]: r for r in day1}
+
+      assert by_id["a1"]["dates_active"] == ["2026-11-22", "2026-11-27", "2026-11-28"]
+      assert by_id["a1"]["is_active_today"] is True
+      assert by_id["a1"]["days_active_last_7"] == 3
+      assert by_id["a1"]["activity_bitmap_28d"] == ((1 << 27) | (1 << 26) | (1 << 21))
+
+      assert by_id["a2"]["dates_active"] == ["2026-11-10"]
+      assert by_id["a2"]["is_active_today"] is False
+      assert by_id["a2"]["days_active_last_7"] == 0
+      assert by_id["a2"]["activity_bitmap_28d"] == (1 << (27 - 18))
+
+      assert by_id["a3"]["dates_active"] == ["2026-11-28"]
+      assert by_id["a3"]["days_active_last_7"] == 1
+      assert by_id["a3"]["activity_bitmap_28d"] == (1 << 27)
+
+      # Re-running the exact same date produces identical state (idempotent)
+      rerun = update_cumulative_activity(day1, {"a1", "a3"}, "2026-11-28")
+      assert rerun == day1
+
+
+  def test_day_29_expiration_and_future_snapshot_rejection():
+      prior = [
+          {
+              "actor_id": "dormant",
+              "snapshot_date": "2026-11-28",
+              "dates_active": ["2026-11-01"],
+          }
+      ]
+      next_day = update_cumulative_activity(prior, set(), "2026-11-29")
+      assert next_day[0]["dates_active"] == []
+      assert next_day[0]["is_active_today"] is False
+      assert next_day[0]["days_active_last_7"] == 0
+      assert next_day[0]["activity_bitmap_28d"] == 0
+
+      raised = False
+      try:
+          update_cumulative_activity(next_day, set(), "2026-11-28")
+      except ValueError:
+          raised = True
+      assert raised
+explanation: Anchoring the 28-day window to current_date rather than blindly bit-shifting on every run guarantees idempotent retries and backfills while enabling O(1) weekly and monthly retention bitmask queries.
+---
+
+Implement `update_cumulative_activity(prior_rows: list[dict[str, object]], active_actors_today: set[str], current_date: str) -> list[dict[str, object]]`.
+
+Requirements:
+
+- Parse ISO `"YYYY-MM-DD"` dates via `datetime.date.fromisoformat`. If any row in `prior_rows` has `snapshot_date > current_date`, raise `ValueError`.
+- Maintain the union of actors from `prior_rows` and `active_actors_today`, sorted ascending by `"actor_id"`.
+- For each actor, rebuild `"dates_active"` idempotently for `current_date`:
+  - Retain only prior active dates strictly before `current_date` and within the 28-day window (`current_date - 27 days <= d < current_date`).
+  - Add `current_date` if `actor_id in active_actors_today`.
+  - Store `"dates_active"` as sorted ISO date strings.
+- Compute:
+  - `"snapshot_date"`: `current_date`
+  - `"is_active_today"`: `bool` (`current_date` present in `"dates_active"`)
+  - `"days_active_last_7"`: integer count of active dates in `[current_date - 6 days, current_date]`
+  - `"activity_bitmap_28d"`: 28-bit `int` where bit `27 - (current_date - d).days` is `1` for each active date `d`

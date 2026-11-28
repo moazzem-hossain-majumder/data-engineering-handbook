@@ -1,0 +1,63 @@
+---
+id: sql-62-telco-point-lookup-vs-olap-scan
+title: OLAP Segment Scan Across Subscriber Contracts
+type: sql
+difficulty: beginner
+module: databases
+tags:
+  - olap
+  - aggregation
+  - telco
+datasets:
+  - telco_customer_churn
+prompt: 'Replace N+1 OLTP point lookups with an OLAP columnar scan across telco_customer_churn grouped by contract_type and internet_service. Return contract_type, internet_service, subscriber_count, churned_count, churn_rate_pct (ROUND(100.0 * churned_count / subscriber_count, 2)), and avg_monthly_charges (ROUND(AVG(monthly_charges), 2)), ordered by churn_rate_pct DESC, contract_type ASC, internet_service ASC.'
+starterCode: |
+  SELECT
+    contract_type,
+    internet_service,
+    COUNT(*) AS subscriber_count
+  FROM telco_customer_churn
+  -- Add churned_count, churn_rate_pct, and avg_monthly_charges
+  GROUP BY contract_type, internet_service;
+hints:
+  - 'Use COUNT(*) FILTER (WHERE churned) AS churned_count to count churned subscribers in one scan.'
+  - 'Compute ROUND(100.0 * COUNT(*) FILTER (WHERE churned) / COUNT(*), 2) AS churn_rate_pct.'
+  - 'Add ROUND(AVG(monthly_charges), 2) AS avg_monthly_charges and order by churn_rate_pct DESC, contract_type ASC, internet_service ASC.'
+expectedQuery: |
+  SELECT
+    contract_type,
+    internet_service,
+    COUNT(*) AS subscriber_count,
+    COUNT(*) FILTER (WHERE churned) AS churned_count,
+    ROUND(100.0 * COUNT(*) FILTER (WHERE churned) / COUNT(*), 2) AS churn_rate_pct,
+    ROUND(AVG(monthly_charges), 2) AS avg_monthly_charges
+  FROM telco_customer_churn
+  GROUP BY contract_type, internet_service
+  ORDER BY churn_rate_pct DESC, contract_type ASC, internet_service ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    contract_type,
+    internet_service,
+    COUNT(*) AS subscriber_count,
+    COUNT(*) FILTER (WHERE churned) AS churned_count,
+    ROUND(100.0 * COUNT(*) FILTER (WHERE churned) / COUNT(*), 2) AS churn_rate_pct,
+    ROUND(AVG(monthly_charges), 2) AS avg_monthly_charges
+  FROM telco_customer_churn
+  GROUP BY contract_type, internet_service
+  ORDER BY churn_rate_pct DESC, contract_type ASC, internet_service ASC;
+explanation: Columnar OLAP engines read only the four referenced columns (contract_type, internet_service, churned, monthly_charges) across all 7,043 rows in one vectorized scan rather than fetching entire rows by primary key.
+---
+
+OLTP row stores excel at fetching one subscriber by `customer_id`, whereas OLAP analytical engines scan a handful of columns across thousands of rows to compute cohort metrics.
+
+Aggregate `telco_customer_churn` by `(contract_type, internet_service)` and return:
+
+- `contract_type`
+- `internet_service`
+- `subscriber_count`
+- `churned_count`
+- `churn_rate_pct`: `ROUND(100.0 * churned_count / subscriber_count, 2)`
+- `avg_monthly_charges`: `ROUND(AVG(monthly_charges), 2)`
+
+Order by `churn_rate_pct DESC, contract_type ASC, internet_service ASC`.

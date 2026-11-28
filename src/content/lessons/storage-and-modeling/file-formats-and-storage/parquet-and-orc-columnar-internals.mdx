@@ -1,0 +1,280 @@
+---
+title: Parquet and ORC Columnar Internals
+description: Dissect Parquet row groups, column chunks, data pages, footer metadata, dictionary/RLE encodings, min-max zone maps, and how ORC stripes compare.
+track: storage-and-modeling
+module: file-formats-and-storage
+moduleNumber: 6
+order: 3
+difficulty: intermediate
+estimatedMinutes: 25
+prerequisites:
+  - avro-and-row-interchange
+tags:
+  - parquet
+  - orc
+  - columnar
+  - zone-maps
+  - dictionary-encoding
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+A 100 GB Parquet dataset sits on object storage. An analyst runs `SELECT project, SUM(views) FROM wikimedia_pageviews WHERE views >= 50000 GROUP BY project` and DuckDB finishes in under a second after reading only 2 MB of data across the network. Understanding _why_ Parquet skipped 99.9% of the bytes lets you sort, size, and query analytical tables deliberately instead of accidentally destroying predicate pushdown with unsorted inputs or tiny row groups.
+
+## Core idea
+
+**Apache Parquet** achieves massive I/O savings by organizing data in a three-level physical hierarchy capped by a self-describing **footer** (`FileMetaData` located at the end of the file between two `PAR1` magic headers):
+
+1. **Row Groups (horizontal slices, typically 128 MB to 1 GB):** break a file into contiguous batches of rows so readers can process groups in parallel and skip entire row groups safely.
+2. **Column Chunks (vertical slices inside each row group):** store every value for one single column together. Because the footer records exact byte offsets and lengths for every column chunk, reading `SELECT project, views` uses HTTP range requests to fetch only those two columns (**column pruning / projection pushdown**).
+3. **Data Pages (~1 MB each):** the atomic unit of encoding and compression inside a column chunk. Nullable and nested fields use Google Dremel **definition levels** and **repetition levels** bit-packed right inside pages rather than storing wide null pointers.
+
+```mermaid
+flowchart TD
+  File["Parquet File (PAR1 ... Footer PAR1)"] --> RG0["Row Group 0 (128 MB)"]
+  File --> RG1["Row Group 1 (128 MB)"]
+  RG0 --> C1["Column Chunk: project (Dictionary + RLE)"]
+  RG0 --> C2["Column Chunk: views (Zone Map: min=52, max=119606)"]
+  Footer["Footer Metadata (Offsets + Min/Max Stats)"] -->|"Prunes RG1 if max is below 50000"| RG0
+```
+
+Before generic compression (Zstd/Snappy) ever touches disk bytes, Parquet encodes each column using type-aware schemes:
+
+- **Dictionary Encoding + Bit-Packing:** maps repeated values (like `project` having only `'en'` and `'en.m'`) to tiny integer dictionary IDs (`0`, `1`). If distinct values exceed dictionary page size limits, Parquet transparently falls back to `PLAIN` encoding.
+- **Run-Length Encoding (RLE):** collapses streaks of identical values (`(value=0, count=17762)` when sorted by `project`) into a few bytes!
+- **Delta Encoding:** stores monotonic integers or sorted timestamps as differences (`base + delta`).
+
+Every row group and page also records **`min`, `max`, and `null_count` statistics** (**zone maps**) in metadata. When a query asks `WHERE pickup_at >= TIMESTAMP '2024-01-25'`, the engine checks each row group's `[min, max]` bounds and skips decompressing any row group whose `max` falls before `'2024-01-25'` (**predicate pushdown**). Keep inputs sorted by frequent filter columns so `[min, max]` ranges across row groups stay narrow and non-overlapping!
+
+**Apache ORC** uses the exact same physical insight with slightly different names: horizontal **stripes** (~250 MB) split into column streams, plus fine-grained **10,000-row row-group indexes** and Bloom filters inside each stripe, making ORC especially strong in Hive and Trino ACID pipelines while Parquet dominates across Spark, DuckDB, Snowflake, BigQuery, and Iceberg/Delta Lake.
+
+## Worked example
+
+First, measure dictionary cardinality ratios across `wikimedia_pageviews` in DuckDB alongside top mobile page hits:
+
+```sql
+SELECT
+  project,
+  COUNT(*) AS total_rows,
+  COUNT(DISTINCT page_title) AS distinct_pages,
+  ROUND(100.0 * COUNT(DISTINCT page_title) / COUNT(*), 2) AS uniqueness_pct,
+  MAX(views) AS max_views,
+  SUM(views) AS total_views
+FROM wikimedia_pageviews
+GROUP BY project
+ORDER BY total_views DESC;
+```
+
+Output shows why `project` compresses fiercely while `page_title` carries 76%+ distinct keys:
+
+```text
+project | total_rows | distinct_pages | uniqueness_pct | max_views | total_views
+--------+------------+----------------+----------------+-----------+------------
+en.m    |      17762 |          17762 |          100.0 |    119606 |     2844429
+en      |       7238 |           7238 |          100.0 |    111949 |     1165373
+```
+
+Now inspect the actual physical Parquet footer of `public/data/wikimedia_pageviews.parquet` in Python using PyArrow, reading per-column encodings, byte sizes, and executing a 2-column pruned read:
+
+```python
+import os
+import pyarrow.parquet as pq
+
+data_dir = os.environ.get("DATA_DIR", "public/data")
+pf = pq.ParquetFile(os.path.join(data_dir, "wikimedia_pageviews.parquet"))
+rg = pf.metadata.row_group(0)
+
+for idx in range(rg.num_columns):
+    col = rg.column(idx)
+    encs = ",".join(str(e) for e in col.encodings)
+    print(
+        f"{col.path_in_schema:15s} | enc={encs:26s} | "
+        f"uncomp={col.total_uncompressed_size:6d} | comp={col.total_compressed_size:6d}"
+    )
+
+pruned = pf.read(columns=["project", "views"])
+print(f"Projected columns={pruned.column_names}, rows={pruned.num_rows}, in-memory_bytes={pruned.nbytes}")
+```
+
+Actual metadata output directly from `public/data/wikimedia_pageviews.parquet`:
+
+```text
+hour_utc        | enc=PLAIN,RLE,RLE_DICTIONARY   | uncomp=   175 | comp=   202
+project         | enc=PLAIN,RLE,RLE_DICTIONARY   | uncomp=  1342 | comp=  1072
+page_title      | enc=PLAIN,RLE,RLE_DICTIONARY   | uncomp=427488 | comp=250901
+views           | enc=PLAIN,RLE,RLE_DICTIONARY   | uncomp= 11155 | comp=  4107
+response_bytes  | enc=PLAIN,RLE,RLE_DICTIONARY   | uncomp=   175 | comp=   202
+Projected columns=['project', 'views'], rows=25000, in-memory_bytes=388649
+```
+
+Look at those real byte numbers: `hour_utc` (25,000 identical timestamps) occupies just `175` uncompressed bytes via `RLE_DICTIONARY`, and `project` takes only `1,072` compressed bytes across 25,000 rows, while `page_title` uses `250,901` bytes (`97.9%` of the entire file!). By requesting `columns=["project", "views"]`, `pf.read` fetches just `5,179` compressed column bytes instead of scanning `page_title`!
+
+## Common mistakes
+
+- **Writing unsorted data before expecting zone-map predicate pushdown:** Symptom: every row group's `min(pickup_at)` is Jan 1 and `max(pickup_at)` is Jan 31 because rows arrived in shuffled hash order, forcing DuckDB or Spark to scan 100% of row groups on `WHERE pickup_at >= '2024-01-30'`. Fix: sort records by your primary filter timestamp or partition key prior to writing Parquet row groups.
+- **Setting tiny row-group sizes (e.g., 5,000 rows per group):** Symptom: dictionary and RLE encoders restart every 5,000 rows, footer metadata balloons, and S3 range reads issue thousands of tiny HTTP GETs. Fix: stick to default row-group sizes around 100,000 to 1,000,000 rows (128 MB uncompressed target).
+- **Filtering high-cardinality UUID strings and expecting min-max zone maps to skip row groups:** Symptom: random UUIDv4 values span `"000..."` to `"fff..."` in every single row group, defeating min-max pruning completely. Fix: enable Parquet **Bloom filters** on point-lookup ID columns (`customer_id`, `trace_id`) or sort by prefix/cluster keys.
+- **Applying `CAST` or string functions to filter columns (`WHERE CAST(views AS VARCHAR) LIKE '119%'`):** Symptom: wrapping the column disables zone-map pushdown even when data is neatly sorted. Fix: keep filter columns bare (`WHERE views >= 100000`).
+
+## Practice
+
+Explore Parquet column pruning, dictionary cardinality ratios, and zone-map range filtering on Wikipedia and NYC Taxi datasets:
+
+- <a href={withBase('/problems/sql-71-wikimedia-columnar-top-pages/')}>Query Top Wikimedia Pages Using Projected Columns</a>: aggregate top traffic records from `wikimedia_pageviews` while touching
+  minimal columns.
+- <a href={withBase('/problems/sql-75-wikimedia-dictionary-cardinality-ratios/')}>Compute Column Dictionary Cardinality Ratios</a>: measure distinct-to-total ratios that determine dictionary and RLE
+  encoding efficiency.
+- <a href={withBase('/problems/py-31-parquet-column-pruning-reader/')}>Implement a Column-Pruning Parquet Reader</a>: inspect footer offsets and project only required columns with PyArrow.
+- <a href={withBase('/problems/sql-76-taxi-parquet-zone-map-range-filtering/')}>Filter NYC Taxi Trips with Zone-Map-Friendly Predicates</a>: write sargable timestamp and fare range bounds for
+  row-group pruning.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="fmt-parquet-orc-internals"
+  questions={[
+    {
+      id: 'q1-footer-first',
+      prompt: 'Why does a Parquet reader always read the end of the file (the footer) before fetching column data pages?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Parquet stores actual row data in reverse order from bottom to top.',
+          explanation: 'Row groups run top to bottom; only the FileMetaData index sits at the end.',
+        },
+        {
+          label: 'B',
+          text: 'The footer holds the schema, column chunk byte offsets, and row-group min/max statistics needed to prune row groups and seek directly to projected columns.',
+          explanation: 'Placing metadata in the footer lets writers stream row groups without buffering the entire file before knowing byte offsets.',
+        },
+        {
+          label: 'C',
+          text: 'Parquet stores Zstd decompression keys exclusively in the footer.',
+          explanation: 'Codecs are standard open algorithms recorded per column chunk.',
+        },
+        {
+          label: 'D',
+          text: 'Row-group sizes must be guessed from the last row.',
+          explanation: 'Exact row counts and byte sizes per row group are recorded in the footer.',
+        },
+      ],
+    },
+    {
+      id: 'q2-rle-dict-efficiency',
+      prompt: 'Why did the hour_utc column across 25,000 rows in wikimedia_pageviews.parquet occupy only 175 uncompressed bytes?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Every row shared the same timestamp, so RLE_DICTIONARY encoded one dictionary entry plus a single run-length count of 25,000.',
+          explanation: 'Repeated or sorted low-cardinality columns compress orders of magnitude before Zstd even runs.',
+        },
+        {
+          label: 'B',
+          text: 'Parquet strips timestamp columns automatically during writes.',
+          explanation: 'All 25,000 timestamps reconstruct identically on read.',
+        },
+        {
+          label: 'C',
+          text: 'DuckDB stores timestamps as 1-bit flags.',
+          explanation: 'Timestamps remain 64-bit values logically; RLE eliminates repeating identical values physically.',
+        },
+        {
+          label: 'D',
+          text: 'hour_utc was stored outside the file in a CSV sidecar.',
+          explanation: 'All columns live inside the single self-contained Parquet file.',
+        },
+      ],
+    },
+    {
+      id: 'q3-zone-map-unsorted',
+      prompt: "When does a Parquet min/max zone map fail to skip row groups on WHERE pickup_at >= TIMESTAMP '2024-01-28'?",
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'When the file uses ZSTD compression.',
+          explanation: 'Zone maps live in metadata and work cleanly with any compression codec.',
+        },
+        {
+          label: 'B',
+          text: 'When the table has fewer than 50 columns.',
+          explanation: 'Column count never disables zone maps.',
+        },
+        {
+          label: 'C',
+          text: 'When rows are written in random unsorted order so every row group spans Jan 1 through Jan 31.',
+          explanation: "Sorting by pickup_at narrows each row group's [min, max] window so earlier groups skip completely.",
+        },
+        {
+          label: 'D',
+          text: 'When projecting only 2 columns in SELECT.',
+          explanation: 'Column projection complements zone-map pruning rather than blocking it.',
+        },
+      ],
+    },
+    {
+      id: 'q4-parquet-vs-orc',
+      prompt: 'Which feature distinguishes Apache ORC internal indexing inside a stripe from standard Parquet row groups?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'ORC stores data in row-oriented JSON lines.',
+          explanation: 'ORC is a binary columnar format just like Parquet.',
+        },
+        {
+          label: 'B',
+          text: 'ORC omits all min/max statistics.',
+          explanation: 'ORC stores statistics at file, stripe, and 10,000-row stride levels.',
+        },
+        {
+          label: 'C',
+          text: 'ORC cannot compress numeric columns.',
+          explanation: 'ORC applies delta, bit-packing, and RLE encodings across numeric columns.',
+        },
+        {
+          label: 'D',
+          text: 'ORC splits large ~250 MB stripes into 10,000-row stride indexes with per-stride min/max/Bloom stats for fine-grained intra-stripe skipping.',
+          explanation: 'Parquet achieves similar granularity through page indexes alongside row-group statistics.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (footer holds offsets and min/max stats for pruning), 2-A (RLE_DICTIONARY collapses 25,000 identical timestamps),
+    3-C (unsorted writes widen every row group\'s min/max bounds), 4-D (ORC stripes include 10,000-row stride indexes).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Apache Parquet Format Specification (Encodings and File Layout)',
+      url: 'https://parquet.apache.org/docs/file-format/',
+      note: 'Canonical specification of row groups, column chunks, Dremel definition levels, and encodings.',
+    },
+    {
+      title: 'apache/parquet-format',
+      url: 'https://github.com/apache/parquet-format',
+      note: 'Upstream Thrift definitions and encoding specs for Apache Parquet.',
+    },
+    {
+      title: 'Apache ORC Specification',
+      url: 'https://orc.apache.org/specification/ORCv1/',
+      note: 'Explains ORC stripes, 10,000-row stride indexes, RLE v2, and built-in Bloom filters.',
+    },
+  ]}
+/>

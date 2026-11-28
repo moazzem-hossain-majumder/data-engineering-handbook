@@ -1,0 +1,68 @@
+---
+id: sql-77-retail-star-schema-genre-revenue
+title: Star Schema Genre Revenue Fact Rollup
+type: sql
+difficulty: beginner
+module: data-modeling
+tags:
+  - star-schema
+  - kimball
+  - retail
+datasets:
+  - retail_orders
+  - retail_order_items
+  - retail_tracks
+prompt: 'Join the line-item fact table retail_order_items (oi) to the order header retail_orders (o) on invoice_id and the track dimension retail_tracks (t) on track_id. Aggregate by t.genre_name to return genre_name, order_count (COUNT(DISTINCT o.invoice_id)), units_sold (SUM(oi.quantity)), and total_revenue (ROUND(SUM(oi.unit_price * oi.quantity), 2)), ordered by total_revenue DESC, genre_name ASC.'
+starterCode: |
+  SELECT
+    t.genre_name,
+    SUM(oi.quantity) AS units_sold
+  FROM retail_order_items oi
+  JOIN retail_orders o
+    ON oi.invoice_id = o.invoice_id
+  -- Join retail_tracks t on track_id, add order_count and total_revenue
+  GROUP BY t.genre_name;
+hints:
+  - 'Join retail_tracks t ON oi.track_id = t.track_id alongside retail_orders o ON oi.invoice_id = o.invoice_id.'
+  - 'Use COUNT(DISTINCT o.invoice_id) AS order_count because an order can contain multiple tracks from the same genre.'
+  - 'Compute ROUND(SUM(oi.unit_price * oi.quantity), 2) AS total_revenue and order by total_revenue DESC, t.genre_name ASC.'
+expectedQuery: |
+  SELECT
+    t.genre_name,
+    COUNT(DISTINCT o.invoice_id) AS order_count,
+    SUM(oi.quantity) AS units_sold,
+    ROUND(SUM(oi.unit_price * oi.quantity), 2) AS total_revenue
+  FROM retail_order_items oi
+  JOIN retail_orders o
+    ON oi.invoice_id = o.invoice_id
+  JOIN retail_tracks t
+    ON oi.track_id = t.track_id
+  GROUP BY t.genre_name
+  ORDER BY total_revenue DESC, t.genre_name ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    t.genre_name,
+    COUNT(DISTINCT o.invoice_id) AS order_count,
+    SUM(oi.quantity) AS units_sold,
+    ROUND(SUM(oi.unit_price * oi.quantity), 2) AS total_revenue
+  FROM retail_order_items oi
+  JOIN retail_orders o
+    ON oi.invoice_id = o.invoice_id
+  JOIN retail_tracks t
+    ON oi.track_id = t.track_id
+  GROUP BY t.genre_name
+  ORDER BY total_revenue DESC, t.genre_name ASC;
+explanation: Keeping additive revenue measures at the atomic invoice-line grain in retail_order_items prevents fan-out when rolling up by track dimension attributes such as genre_name.
+---
+
+In Kimball dimensional modeling, keeping atomic line-item revenue (`unit_price * quantity`) at the `retail_order_items` grain allows clean star-schema joins to `retail_orders` and `retail_tracks`.
+
+Join `retail_order_items` (`oi`), `retail_orders` (`o`), and `retail_tracks` (`t`), and aggregate by `t.genre_name`:
+
+- `genre_name`
+- `order_count`: `COUNT(DISTINCT o.invoice_id)`
+- `units_sold`: `SUM(oi.quantity)`
+- `total_revenue`: `ROUND(SUM(oi.unit_price * oi.quantity), 2)`
+
+Order by `total_revenue DESC, genre_name ASC`.

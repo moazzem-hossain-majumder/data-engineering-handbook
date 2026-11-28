@@ -1,0 +1,271 @@
+---
+title: Replication, Lag, and Failover
+description: Compare physical WAL streaming against logical replication, manage synchronous vs. asynchronous lag, and handle read-replica stale reads and failovers safely.
+track: storage-and-modeling
+module: databases
+moduleNumber: 5
+order: 6
+difficulty: intermediate
+estimatedMinutes: 20
+prerequisites:
+  - postgres-internals-and-mvcc
+tags:
+  - replication
+  - wal
+  - failover
+  - read-replicas
+  - postgresql
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+A customer updates their shipping address on checkout, immediately refreshes the order confirmation page served by a read replica, and still sees the old address. Meanwhile, an overnight BI query running for 25 minutes on that same read replica gets abruptly killed by PostgreSQL (`canceling statement due to conflict with recovery`), or worse, an automatic failover promotes a lagging replica during a network blip and loses the last 12 seconds of paid orders. Replication looks effortless in diagrams, yet lag semantics, query conflicts, and split-brain failover rules determine whether production survives hardware loss intact.
+
+## Core idea
+
+PostgreSQL offers two fundamentally different replication architectures driven by its Write-Ahead Log (WAL):
+
+- **Physical WAL Streaming Replication:** ships exact binary WAL byte blocks from the primary's `walsender` process to each standby's `walreceiver`, replaying page-level disk mutations byte for byte. All databases, schemas, roles, and DDL statements replicate identically across the whole cluster, and physical standbys can serve read-only queries (`hot_standby = on`). The limitation is coupling: primary and standby must share the exact same PostgreSQL major version and CPU architecture, and replicas accept zero local writes.
+- **Logical Replication:** decodes WAL entries through a replication slot (`pgoutput`) into row-level `INSERT`, `UPDATE`, and `DELETE` changes published per table (`CREATE PUBLICATION` / `CREATE SUBSCRIPTION`). Logical replication crosses major versions for zero-downtime upgrades, filters specific tables, and lets subscribers maintain separate extra indexes. However, standard logical replication does not automatically replicate DDL (`ALTER TABLE`) or sequence values (`SERIAL` counters).
+
+```mermaid
+flowchart LR
+  Primary["Primary DB (Writes + WAL LSN 0/1A40800)"] -->|"Physical WAL Stream (Byte-for-Byte)"| Standby["Hot Standby Replica (LSN 0/1800000)"]
+  Primary -->|"Logical Replication Slot (pgoutput Row Changes)"| Analytics["Separate Version / Analytical Target"]
+  Standby -.->|"Reads may lag behind Primary"| Stale["Stale Read Risk (Read-Your-Writes Gap)"]
+```
+
+Every replication topology chooses a durability-versus-latency point between two commit modes:
+
+1. **Asynchronous replication (default):** primary commits locally and replies success to the client before shipping WAL bytes. Write latency stays tiny, yet if the primary's disk fails before WAL reaches a replica, committed rows since the replica's last received LSN are lost (**RPO > 0**).
+2. **Synchronous replication (`synchronous_commit = on` / `remote_apply`):** primary waits until at least one designated standby acknowledges WAL flush (or replay under `remote_apply`). RPO drops to zero, at the cost of cross-AZ network round-trip latency on every commit and blocked writes if all sync standbys go offline without failover quorum.
+
+During unplanned failovers, automatic orchestrators (such as Patroni backed by etcd/Consul) must elect only the most up-to-date standby via leader leases and fence the old primary (**STONITH** or connection termination) so two primaries never accept conflicting writes simultaneously (**split-brain**).
+
+## Worked example
+
+First, compute byte-level WAL replication lag in Python from standard PostgreSQL hexadecimal Log Sequence Numbers (`segment/offset`, such as `0/1A40800` vs `0/1800000`):
+
+```python
+def lsn_to_bytes(lsn: str) -> int:
+    hi, lo = lsn.split("/")
+    return int(hi, 16) * (2**32) + int(lo, 16)
+
+
+primary_lsn = "0/1A40800"
+replica_lsn = "0/1800000"
+lag_bytes = lsn_to_bytes(primary_lsn) - lsn_to_bytes(replica_lsn)
+print(f"Primary LSN: {primary_lsn}, Replica LSN: {replica_lsn}, Lag: {lag_bytes} bytes ({lag_bytes / (1024 * 1024):.2f} MiB)")
+```
+
+Executing that LSN check yields the exact unapplied WAL backlog:
+
+```text
+Primary LSN: 0/1A40800, Replica LSN: 0/1800000, Lag: 2361344 bytes (2.25 MiB)
+```
+
+Second, simulate an asynchronous read-replica lag audit in SQL against `world_bank_indicators`. Suppose `primary_2022` holds newly reported `internet_users_pct` indicators while a lagged `replica_2023` snapshot is missing recent country updates:
+
+```sql
+WITH primary_2022 AS (
+  SELECT country_code, region
+  FROM world_bank_indicators
+  WHERE year = 2022 AND internet_users_pct IS NOT NULL
+),
+replica_2023 AS (
+  SELECT country_code
+  FROM world_bank_indicators
+  WHERE year = 2023 AND internet_users_pct IS NOT NULL
+)
+SELECT
+  p.region,
+  COUNT(*) AS primary_countries,
+  COUNT(r.country_code) AS replica_countries,
+  COUNT(*) - COUNT(r.country_code) AS missing_on_replica
+FROM primary_2022 p
+LEFT JOIN replica_2023 r ON p.country_code = r.country_code
+GROUP BY p.region
+ORDER BY missing_on_replica DESC, primary_countries DESC;
+```
+
+Running this anti-check in DuckDB pinpoints the two lagging regions where a read routed to the replica returns incomplete coverage:
+
+```text
+region                     | primary_countries | replica_countries | missing_on_replica
+---------------------------+-------------------+-------------------+-------------------
+Sub-Saharan Africa         |                45 |                44 |                  1
+Latin America & Caribbean  |                33 |                32 |                  1
+Europe & Central Asia      |                51 |                51 |                  0
+East Asia & Pacific        |                26 |                26 |                  0
+Middle East & North Africa |                19 |                19 |                  0
+South Asia                 |                 6 |                 6 |                  0
+North America              |                 2 |                 2 |                  0
+```
+
+## Common mistakes
+
+- **Reading immediately from an async replica right after a user write:** Symptom: a user creates an account or updates a profile on the primary and gets a 404 or stale value when the next HTTP request hits a lagging read replica. Fix: pin post-write user sessions to the primary for a short sticky window, or wait until the replica reaches `replay_lsn >= write_lsn`.
+- **Running multi-hour analytical reports on a hot standby without conflict settings:** Symptom: `VACUUM` on the primary deletes dead tuples still visible to a long-running query on the replica, causing PostgreSQL to cancel the replica query after `max_standby_streaming_delay` (default 30 seconds). Fix: enable `hot_standby_feedback = on` cautiously (mindful that it can retain primary bloat), raise `max_standby_streaming_delay`, or move heavy OLAP queries to an analytical warehouse.
+- **Assuming logical replication syncs DDL and sequence values:** Symptom: running `ALTER TABLE orders ADD COLUMN coupon_code TEXT` on a publisher breaks logical replication immediately because the subscriber table lacks the new column, or failing over leaves `SERIAL` sequences behind. Fix: deploy schema DDL to subscribers _before_ publishers and sync sequences explicitly during cutovers.
+- **Promoting a standby without fencing the old primary:** Symptom: during an asymmetric network split, both old and new primaries accept writes for minutes, corrupting data divergence (**split-brain**). Fix: use consensus-backed failover tools (like Patroni with distributed locks) that demote or power off unreachable primaries before promoting a replica.
+
+## Practice
+
+Inspect hierarchical support rollups, run primary-vs-replica anti-checks, and parse WAL LSN progress:
+
+- <a href={withBase('/problems/sql-67-retail-customer-support-rep-self-rollup/')}>Roll Up Retail Customers and Revenue by Support Rep</a>: aggregate customer counts and order volume across support
+  representatives.
+- <a href={withBase('/problems/sql-69-world-bank-replication-lag-anti-check/')}>Audit Primary vs. Replica Country Coverage via Anti-Check</a>: isolate rows present on primary snapshots that are
+  missing on lagging replicas.
+- <a href={withBase('/problems/py-26-wal-lsn-cdc-replay/')}>Compute WAL LSN Lag and Replay Idempotent CDC Events</a>: convert hex LSN positions to byte offsets and apply ordered log updates.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="db-replication-failover"
+  questions={[
+    {
+      id: 'q1-physical-vs-logical',
+      prompt: 'When should you choose PostgreSQL logical replication over physical WAL streaming replication?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'When you need automatic replication of every CREATE/ALTER TABLE DDL command.',
+          explanation: 'Physical WAL streaming replicates DDL automatically; logical replication does not.',
+        },
+        {
+          label: 'B',
+          text: 'When upgrading across major PostgreSQL versions with minimal downtime or replicating a subset of tables to a different schema/index layout.',
+          explanation: 'Logical decoding emits row changes independent of physical page formats and major-version internals.',
+        },
+        {
+          label: 'C',
+          text: 'When you want an exact byte-for-byte cluster clone including all roles.',
+          explanation: 'Whole-cluster binary cloning is physical streaming replication.',
+        },
+        {
+          label: 'D',
+          text: 'When you want to disable primary key requirements on subscriber tables.',
+          explanation: 'Logical replication UPDATE and DELETE replay requires a replica identity (typically the primary key).',
+        },
+      ],
+    },
+    {
+      id: 'q2-async-rpo',
+      prompt: 'What is the trade-off of default asynchronous replication during an ungraceful primary crash?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Commits return fast without waiting on network acks, but WAL records not yet shipped to the standby can be lost upon failover.',
+          explanation: 'Zero-RPO durability requires synchronous replication across at least one standby.',
+        },
+        {
+          label: 'B',
+          text: 'Every INSERT waits on all replicas across every region before returning.',
+          explanation: 'Waiting on remote replicas describes synchronous_commit = remote_apply, not async replication.',
+        },
+        {
+          label: 'C',
+          text: 'Replicas refuse all SELECT queries permanently.',
+          explanation: 'Async hot standbys serve read queries continuously.',
+        },
+        {
+          label: 'D',
+          text: 'Split-brain happens on every normal COMMIT.',
+          explanation: 'Split-brain only threatens uncoordinated failovers, not routine commits.',
+        },
+      ],
+    },
+    {
+      id: 'q3-conflict-with-recovery',
+      prompt: 'Why does a 15-minute SELECT on a hot standby sometimes fail with "canceling statement due to conflict with recovery"?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Read replicas prohibit GROUP BY queries.',
+          explanation: 'Hot standbys support full analytical SELECT queries.',
+        },
+        {
+          label: 'B',
+          text: 'The replica ran out of disk space for WAL.',
+          explanation: 'Replication conflicts stem from tuple cleanup on the primary colliding with long replica snapshots.',
+        },
+        {
+          label: 'C',
+          text: 'The primary vacuumed dead tuples that the replica query still needed, and WAL replay waited past max_standby_streaming_delay.',
+          explanation: 'Either move heavy analytics off the OLTP replica or carefully tune standby delay and hot_standby_feedback.',
+        },
+        {
+          label: 'D',
+          text: 'Logical replication slots overflowed.',
+          explanation: 'Query recovery conflicts affect physical hot standbys replaying WAL.',
+        },
+      ],
+    },
+    {
+      id: 'q4-split-brain',
+      prompt: 'What prevents split-brain corruption during automated primary failover?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Setting synchronous_commit = off.',
+          explanation: 'Disabling synchronous commit weakens durability rather than preventing dual primaries.',
+        },
+        {
+          label: 'B',
+          text: 'Promoting two replicas simultaneously so clients pick whichever answers first.',
+          explanation: 'Promoting two writable primaries directly causes split-brain.',
+        },
+        {
+          label: 'C',
+          text: 'Using Read Uncommitted isolation.',
+          explanation: 'Isolation settings do not govern cluster leader election.',
+        },
+        {
+          label: 'D',
+          text: 'Distributed consensus leader leases paired with fencing (STONITH) of the unreachable old primary before promoting one standby.',
+          explanation: 'Only a quorum-backed leader election plus fencing guarantees one active primary at any instant.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (logical replication crosses major versions and filters tables), 2-A (async risks losing unshipped tail commits),
+    3-C (primary vacuum replay conflicts past max_standby_streaming_delay), 4-D (quorum leases and fencing prevent split-brain).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'PostgreSQL Documentation: High Availability, Load Balancing, and Replication',
+      url: 'https://www.postgresql.org/docs/current/high-availability.html',
+      note: 'Comprehensive reference comparing streaming replication, synchronous commit modes, and hot standby tuning.',
+    },
+    {
+      title: 'PostgreSQL Documentation: Logical Replication',
+      url: 'https://www.postgresql.org/docs/current/logical-replication.html',
+      note: 'Details publications, subscriptions, replica identity requirements, and upgrade restrictions.',
+    },
+    {
+      title: 'zalando/patroni',
+      url: 'https://github.com/zalando/patroni',
+      note: 'Production high-availability template for PostgreSQL implementing consensus leases and safe failover.',
+    },
+  ]}
+/>

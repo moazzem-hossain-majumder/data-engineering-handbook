@@ -1,0 +1,65 @@
+---
+id: sql-66-github-partition-pruning-hourly-rollups
+title: Partition-Pruned Hourly Rollup on GitHub Events
+type: sql
+difficulty: intermediate
+module: databases
+tags:
+  - partitioning
+  - rollups
+  - github
+datasets:
+  - github_events
+prompt: "Query github_events using an explicit range-pruning predicate for the 2024-01-15 15:00 UTC hour (created_at >= TIMESTAMP '2024-01-15 15:00:00' AND created_at < TIMESTAMP '2024-01-15 16:00:00'). Group by hour_bucket (DATE_TRUNC('hour', created_at)) and event_type, returning hour_bucket, event_type, event_count, distinct_actors, distinct_repos, and total_commits (COALESCE(SUM(commit_count), 0)), ordered by event_count DESC, event_type ASC."
+starterCode: |
+  SELECT
+    DATE_TRUNC('hour', created_at) AS hour_bucket,
+    event_type,
+    COUNT(*) AS event_count
+  FROM github_events
+  -- Add range-pruning WHERE clause and distinct_actors, distinct_repos, total_commits
+  GROUP BY hour_bucket, event_type;
+hints:
+  - "Filter with created_at >= TIMESTAMP '2024-01-15 15:00:00' AND created_at < TIMESTAMP '2024-01-15 16:00:00' so partition metadata or B-tree bounds can prune."
+  - 'Compute COUNT(DISTINCT actor_id) AS distinct_actors, COUNT(DISTINCT repo_id) AS distinct_repos, and COALESCE(SUM(commit_count), 0) AS total_commits.'
+  - 'Order by event_count DESC, event_type ASC.'
+expectedQuery: |
+  SELECT
+    DATE_TRUNC('hour', created_at) AS hour_bucket,
+    event_type,
+    COUNT(*) AS event_count,
+    COUNT(DISTINCT actor_id) AS distinct_actors,
+    COUNT(DISTINCT repo_id) AS distinct_repos,
+    COALESCE(SUM(commit_count), 0) AS total_commits
+  FROM github_events
+  WHERE created_at >= TIMESTAMP '2024-01-15 15:00:00'
+    AND created_at < TIMESTAMP '2024-01-15 16:00:00'
+  GROUP BY hour_bucket, event_type
+  ORDER BY event_count DESC, event_type ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    DATE_TRUNC('hour', created_at) AS hour_bucket,
+    event_type,
+    COUNT(*) AS event_count,
+    COUNT(DISTINCT actor_id) AS distinct_actors,
+    COUNT(DISTINCT repo_id) AS distinct_repos,
+    COALESCE(SUM(commit_count), 0) AS total_commits
+  FROM github_events
+  WHERE created_at >= TIMESTAMP '2024-01-15 15:00:00'
+    AND created_at < TIMESTAMP '2024-01-15 16:00:00'
+  GROUP BY hour_bucket, event_type
+  ORDER BY event_count DESC, event_type ASC;
+explanation: Half-open timestamp bounds on the partition key enable PostgreSQL declarative partition pruning and Parquet row-group skipping before building the hourly rollup aggregates.
+---
+
+Range-partitioned event tables skip unrelated hourly or daily partitions only when queries constrain the raw timestamp column with direct comparison operators.
+
+Filter `github_events` using:
+
+```sql
+created_at >= TIMESTAMP '2024-01-15 15:00:00'
+AND created_at < TIMESTAMP '2024-01-15 16:00:00'
+```
+
+Roll up by `hour_bucket = DATE_TRUNC('hour', created_at)` and `event_type`, returning `hour_bucket`, `event_type`, `event_count`, `distinct_actors`, `distinct_repos`, and `total_commits` (`COALESCE(SUM(commit_count), 0)`), ordered by `event_count DESC, event_type ASC`.

@@ -1,0 +1,74 @@
+---
+id: sql-89-github-cumulative-actor-activity
+title: Cumulative Actor Engagement Fact Rollup
+type: sql
+difficulty: advanced
+module: data-modeling
+tags:
+  - cumulative-table
+  - engagement
+  - github
+datasets:
+  - github_events
+prompt: "Build an actor-grain cumulative engagement table from github_events keeping high-activity actors with COUNT(*) >= 10. Group by actor_id and actor_login, returning actor_id, actor_login, total_events, distinct_repos (COUNT(DISTINCT repo_id)), push_events (COUNT(*) FILTER (WHERE event_type = 'PushEvent')), pr_events (COUNT(*) FILTER (WHERE event_type = 'PullRequestEvent')), first_seen_at (MIN(created_at)), last_seen_at (MAX(created_at)), and active_span_seconds (DATE_DIFF('second', MIN(created_at), MAX(created_at))), ordered by total_events DESC, actor_id ASC."
+starterCode: |
+  SELECT
+    actor_id,
+    actor_login,
+    COUNT(*) AS total_events
+  FROM github_events
+  -- Add distinct_repos, push_events, pr_events, first_seen_at, last_seen_at, active_span_seconds, and HAVING COUNT(*) >= 10
+  GROUP BY actor_id, actor_login;
+hints:
+  - "Use COUNT(*) FILTER (WHERE event_type = 'PushEvent') and COUNT(*) FILTER (WHERE event_type = 'PullRequestEvent') for event-type splits."
+  - "Compute DATE_DIFF('second', MIN(created_at), MAX(created_at)) AS active_span_seconds."
+  - 'Filter HAVING COUNT(*) >= 10 and order by total_events DESC, actor_id ASC.'
+expectedQuery: |
+  SELECT
+    actor_id,
+    actor_login,
+    COUNT(*) AS total_events,
+    COUNT(DISTINCT repo_id) AS distinct_repos,
+    COUNT(*) FILTER (WHERE event_type = 'PushEvent') AS push_events,
+    COUNT(*) FILTER (WHERE event_type = 'PullRequestEvent') AS pr_events,
+    MIN(created_at) AS first_seen_at,
+    MAX(created_at) AS last_seen_at,
+    DATE_DIFF('second', MIN(created_at), MAX(created_at)) AS active_span_seconds
+  FROM github_events
+  GROUP BY actor_id, actor_login
+  HAVING COUNT(*) >= 10
+  ORDER BY total_events DESC, actor_id ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    actor_id,
+    actor_login,
+    COUNT(*) AS total_events,
+    COUNT(DISTINCT repo_id) AS distinct_repos,
+    COUNT(*) FILTER (WHERE event_type = 'PushEvent') AS push_events,
+    COUNT(*) FILTER (WHERE event_type = 'PullRequestEvent') AS pr_events,
+    MIN(created_at) AS first_seen_at,
+    MAX(created_at) AS last_seen_at,
+    DATE_DIFF('second', MIN(created_at), MAX(created_at)) AS active_span_seconds
+  FROM github_events
+  GROUP BY actor_id, actor_login
+  HAVING COUNT(*) >= 10
+  ORDER BY total_events DESC, actor_id ASC;
+explanation: Actor-grain cumulative summaries compress raw clickstream or webhook feeds into entity profiles tracking event mix, repository breadth, and session duration.
+---
+
+Compacting event streams into entity-level cumulative tables powers bot detection, user scoring, and activity retention dashboards without re-scanning raw logs.
+
+Aggregate `github_events` by `(actor_id, actor_login)` for actors with `COUNT(*) >= 10` and return:
+
+- `actor_id`
+- `actor_login`
+- `total_events`
+- `distinct_repos`: `COUNT(DISTINCT repo_id)`
+- `push_events`: `COUNT(*) FILTER (WHERE event_type = 'PushEvent')`
+- `pr_events`: `COUNT(*) FILTER (WHERE event_type = 'PullRequestEvent')`
+- `first_seen_at`: `MIN(created_at)`
+- `last_seen_at`: `MAX(created_at)`
+- `active_span_seconds`: `DATE_DIFF('second', MIN(created_at), MAX(created_at))`
+
+Order by `total_events DESC, actor_id ASC`.

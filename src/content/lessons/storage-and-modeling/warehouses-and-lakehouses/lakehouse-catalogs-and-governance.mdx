@@ -1,0 +1,255 @@
+---
+title: Lakehouse Catalogs and Governance
+description: Compare Hive Metastore, Unity Catalog, and Iceberg REST / Apache Polaris catalogs for multi-engine table interoperability, RBAC, and auditability.
+track: storage-and-modeling
+module: warehouses-and-lakehouses
+moduleNumber: 8
+order: 6
+difficulty: intermediate
+estimatedMinutes: 20
+prerequisites:
+  - apache-iceberg-internals
+tags:
+  - catalogs
+  - unity-catalog
+  - polaris
+  - governance
+  - interoperability
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Your team stores Gold tables cleanly in Parquet and Iceberg on cloud object storage, yet three serious governance failures still hit production: Spark jobs and DuckDB analytics notebooks read stale paths because one team hardcoded raw S3 prefixes instead of consulting a catalog; engineers share broad bucket-level IAM keys instead of table-level permissions; and BI reports show different numbers across Snowflake and Databricks because format conversion copies lagged behind. A modern **lakehouse catalog** acts as the single authoritative brain for table pointers, atomic commits, fine-grained access control, and cross-engine interoperability.
+
+## Core idea
+
+Three catalog generations define how modern data stacks resolve and govern lakehouse tables:
+
+1. **Hive Metastore (HMS):** Legacy Java Thrift service backed by a relational database (`MySQL`/`Postgres`) mapping `database.table` to S3 folder paths and partition directories. HMS lacks fine-grained row/column RBAC, relies on bucket-wide IAM permissions, and creates a bottleneck when thousands of partitions are listed or altered.
+2. **Unity Catalog (and AWS Glue / Lake Formation):** Modern unified governance layer introducing a **three-level namespace** (`catalog.schema.table`), centralized **RBAC**, dynamic **row/column masking**, automated **column-level lineage**, and short-lived **credential vending** (granting compute engines temporary scoped S3 tokens per table without exposing raw bucket keys).
+3. **Iceberg REST Catalog & Apache Polaris:** Vendor-neutral open HTTP specification (`RESTCatalog`) implemented by Apache Polaris, Nessie, Tabular, and Unity Catalog. Every engine (Spark, Flink, Trino, DuckDB, Snowflake) speaks the exact same REST API to commit atomic snapshot pointers, enforce policies, and discover metadata safely.
+
+**Cross-engine interoperability (Delta UniForm & Apache XTable):** Rather than copying terabytes of Parquet files between Delta and Iceberg engines, metadata translation layers (**Delta UniForm**, **Apache XTable**) write lightweight dual metadata (`_delta_log` + Iceberg `metadata.json`) pointing to the **exact same underlying Parquet files**, letting Snowflake, Trino, DuckDB, and Spark query one physical copy with zero ETL duplication.
+
+```mermaid
+flowchart TD
+  Engines["Query Engines (Spark / DuckDB / Trino / Snowflake)"] -->|"Open REST API / Credential Vending"| Cat["Lakehouse Catalog (Unity / Apache Polaris / Iceberg REST)"]
+  Cat -->|"Enforces RBAC, lineage, atomic CAS commits"| Meta["Metadata Layer (Iceberg metadata.json / Delta UniForm)"]
+  Meta -->|"Single shared copy of data"| Parq["Cloud Parquet Files (S3 / GCS / ADLS)"]
+```
+
+## Worked example
+
+In a governed lakehouse, downstream engines query curated Gold catalog views rather than scraping raw Parquet partitions with ad-hoc file paths. Let's inspect a governed Gold current-snapshot benchmark over `world_bank_indicators` in DuckDB: extracting each country's latest non-null economic snapshot (`ROW_NUMBER()`) and rolling up internet adoption and total GDP across World Bank income tiers:
+
+```sql
+WITH country_latest AS (
+  SELECT
+    country_code,
+    country_name,
+    income_group,
+    year,
+    gdp_usd,
+    population,
+    internet_users_pct,
+    ROW_NUMBER() OVER (PARTITION BY country_code ORDER BY year DESC) AS rn
+  FROM world_bank_indicators
+  WHERE gdp_usd IS NOT NULL AND population IS NOT NULL
+)
+SELECT
+  income_group,
+  COUNT(*) AS countries,
+  ROUND(AVG(internet_users_pct), 1) AS avg_internet_pct,
+  ROUND(SUM(gdp_usd) / 1e12, 2) AS total_gdp_trillions
+FROM country_latest
+WHERE rn = 1
+GROUP BY income_group
+ORDER BY total_gdp_trillions DESC;
+```
+
+DuckDB output:
+
+```text
+income_group        | countries | avg_internet_pct | total_gdp_trillions
+--------------------+-----------+------------------+--------------------
+High income         |        84 |             91.0 |               68.44
+Upper middle income |        59 |             78.4 |               30.91
+Lower middle income |        47 |             55.3 |                6.66
+Low income          |        23 |             20.9 |                0.55
+```
+
+Because a lakehouse catalog registers `gold.world_bank_latest_country` centrally with explicit column contracts and row-level policies, both a Spark ML notebook and an ad-hoc DuckDB query read identical figures (`84` High-income countries totaling `$68.44T`) without duplicating Parquet files or hardcoding S3 URIs.
+
+Key lines explained:
+
+- `ROW_NUMBER() OVER (PARTITION BY country_code ORDER BY year DESC)`: resolves each country's latest valid snapshot consistently inside the governed Gold model rather than leaving every BI tool to filter `year = 2023` independently (note `4` countries missing 2023 metrics fall back cleanly to their latest reported year, raising total GDP slightly from `$68.42T` to `$68.44T`).
+- Single physical Parquet table + open catalog pointer: eliminates shadow CSV exports and multi-engine sync lag.
+- Credential vending at catalog level: analysts query `gold.world_bank_latest_country` without ever receiving raw read access to `s3://company-bronze-pii/`.
+
+## Common mistakes
+
+- **Allowing engines to read raw S3 paths (`read_parquet('s3://bucket/table/*.parquet')`) instead of querying through the catalog:** Symptom: queries read uncommitted temporary files, orphan files awaiting `VACUUM`, or stale versions from before a `DELETE`, bypassing row/column security entirely. Fix: disable direct bucket IAM permissions for analysts and route all reads through catalog credential vending.
+- **Duplicating datasets across Snowflake, Databricks, and DuckDB via nightly S3 copy jobs:** Symptom: storage bills double and finance asks why Tuesday's numbers differ by 6 hours between two warehouses. Fix: standardize on open Iceberg REST or Delta UniForm metadata pointing multiple engines at one physical Parquet source.
+- **Granting table-wide access on Bronze PII tables instead of governing column masking in the catalog:** Symptom: interns testing SQL in dev notebooks expose raw customer emails and phone numbers. Fix: apply dynamic column masking and row filters centrally in the catalog (or isolate masked Silver views).
+- **Skipping catalog audit logging:** Symptom: during a security or compliance review, nobody can prove which user or service principal queried a sensitive dataset last month. Fix: persist catalog query-audit and lineage logs into an immutable governance table.
+
+## Practice
+
+Build governed Gold views, multi-tier benchmarks, and latest-snapshot lakehouse rollups across these SQL problems:
+
+- <a href={withBase('/problems/sql-94-wikimedia-medallion-gold-rank-rollups/')}>Rank Top Wikimedia Gold Pages by Traffic Share</a>: build reproducible Gold analytical rollups over
+  `wikimedia_pageviews`.
+- <a href={withBase('/problems/sql-95-world-bank-gold-income-tier-benchmark/')}>Compute Gold World Bank Income-Tier Benchmarks</a>: aggregate standardized country indicators across economic tiers.
+- <a href={withBase('/problems/sql-101-world-bank-lakehouse-scd-current-snapshot/')}>Query Latest Lakehouse Country Snapshots Safely</a>: resolve latest valid country states without stale duplicate
+  years.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="lakehouse-catalogs-governance"
+  questions={[
+    {
+      id: 'q1-direct-s3-bypass',
+      prompt: 'Why is reading Parquet files directly via s3://bucket/path/*.parquet dangerous on a live Delta or Iceberg table?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'S3 encrypts Parquet files only when accessed via HTTP.',
+          explanation: 'Storage encryption applies regardless of access method.',
+        },
+        {
+          label: 'B',
+          text: 'Wildcard reads include uncommitted, rolled-back, and tombstoned files awaiting VACUUM while bypassing catalog RBAC policies.',
+          explanation: 'Only the table catalog and transaction metadata know which Parquet files belong to the committed current snapshot.',
+        },
+        {
+          label: 'C',
+          text: 'Wildcard reads drop all numeric columns.',
+          explanation: 'Columns still appear, yet rows from deleted or uncommitted writes contaminate results.',
+        },
+        {
+          label: 'D',
+          text: 'Parquet headers vanish without Hive Metastore.',
+          explanation: 'Parquet footers live inside each file, though snapshot membership lives in the catalog metadata.',
+        },
+      ],
+    },
+    {
+      id: 'q2-credential-vending',
+      prompt: 'How does catalog credential vending improve lakehouse security compared with static bucket-wide IAM keys?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'The catalog verifies user permissions first and issues short-lived, table-scoped object storage tokens only for authorized files.',
+          explanation: 'Users never hold broad long-lived bucket credentials and cannot sidestep table-level access controls.',
+        },
+        {
+          label: 'B',
+          text: 'It converts all SQL queries into static HTML pages.',
+          explanation: 'Credential vending issues scoped storage access tokens dynamically.',
+        },
+        {
+          label: 'C',
+          text: 'It stores user passwords inside Parquet file footers.',
+          explanation: 'Parquet files store data and column statistics, never user credentials.',
+        },
+        {
+          label: 'D',
+          text: 'It disables TLS encryption to speed up reads.',
+          explanation: 'Token exchange and object reads occur over encrypted HTTPS connections.',
+        },
+      ],
+    },
+    {
+      id: 'q3-uniform-xtable',
+      prompt: 'What problem do Delta UniForm and Apache XTable solve in multi-engine organizations?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'They replace SQL with Python-only queries.',
+          explanation: 'Both enable standard SQL across multiple engines.',
+        },
+        {
+          label: 'B',
+          text: 'They double-encrypt Parquet columns.',
+          explanation: 'They translate table metadata formats, not encryption keys.',
+        },
+        {
+          label: 'C',
+          text: 'They generate compatible Iceberg/Delta/Hudi metadata over one shared set of Parquet files, eliminating ETL data copies between engines.',
+          explanation: 'Engines read whichever metadata spec they prefer while sharing identical underlying Parquet data.',
+        },
+        {
+          label: 'D',
+          text: 'They merge Bronze and Gold layers into one table.',
+          explanation: 'They handle format interoperability while preserving medallion governance.',
+        },
+      ],
+    },
+    {
+      id: 'q4-iceberg-rest-polaris',
+      prompt: 'Why is the Iceberg REST Catalog specification (implemented by Apache Polaris and others) strategically important?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'It forces every company to migrate exclusively to one commercial cloud.',
+          explanation: 'REST catalogs work across AWS, GCP, Azure, and on-premise storage.',
+        },
+        {
+          label: 'B',
+          text: 'It stores all table data inside JSON strings.',
+          explanation: 'Data still lives efficiently in Parquet/ORC on object storage.',
+        },
+        {
+          label: 'C',
+          text: 'It removes snapshot isolation from commits.',
+          explanation: 'REST endpoints coordinate atomic CAS snapshot swaps cleanly.',
+        },
+        {
+          label: 'D',
+          text: 'It gives diverse engines (Spark, Flink, Trino, DuckDB, Snowflake) one vendor-neutral HTTP protocol for atomic commits and governance.',
+          explanation: 'Open REST standardization avoids lock-in to a single proprietary metastore protocol.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (wildcard reads include tombstoned files and bypass RBAC), 2-A (short-lived scoped tokens per authorized table), 3-C
+    (cross-format metadata without copying Parquet), 4-D (vendor-neutral REST protocol across engines).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Apache Iceberg Docs: REST Catalog Specification',
+      url: 'https://iceberg.apache.org/concepts/catalog/',
+      note: 'Overview of atomic catalog commits, REST catalog endpoints, and multi-engine snapshot coordination.',
+    },
+    {
+      title: 'unitycatalog/unitycatalog (Open Source Unity Catalog)',
+      url: 'https://github.com/unitycatalog/unitycatalog',
+      note: 'Open-source implementation of three-level namespaces, credential vending, and Iceberg REST compatibility.',
+    },
+    {
+      title: 'apache/polaris (Apache Polaris Catalog)',
+      url: 'https://github.com/apache/polaris',
+      note: 'Open-source Iceberg REST catalog supporting multi-engine governance and role-based access control.',
+    },
+  ]}
+/>

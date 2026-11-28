@@ -1,0 +1,91 @@
+---
+id: mod-17-iceberg-hidden-partitioning
+title: Apache Iceberg Hidden Partitioning and Write-Sort Layout
+type: modeling
+difficulty: intermediate
+module: warehouses-and-lakehouses
+tags:
+  - iceberg
+  - hidden-partitioning
+  - compaction
+  - lakehouse
+dataset: github_events
+prompt: 'Design an Apache Iceberg table DDL for github_events using hidden partitioning (days(created_at), bucket(16, repo_id)) and write-order sorting to eliminate Hive partition-column leaks and small-file explosions.'
+starterCode: |
+  CREATE TABLE lakehouse.silver.github_events (
+    ...
+  )
+  USING iceberg
+  PARTITIONED BY (
+    ...
+  )
+  TBLPROPERTIES (
+    ...
+  );
+
+  -- Configure write-sort order and maintenance compaction:
+hints:
+  - 'Use Iceberg partition transforms days(created_at) and bucket(16, repo_id) directly inside PARTITIONED BY without adding a separate physical event_date column.'
+  - 'Pair partitioning with ALTER TABLE ... WRITE ORDERED BY (event_type, repo_id, created_at) so Parquet files within each partition contain tight min/max row-group bounds.'
+  - 'Set target Parquet file size (write.target-file-size-bytes) and ZSTD compression in TBLPROPERTIES, plus periodic Iceberg rewrite_data_files compaction for streaming/micro-batch writers.'
+solution: |
+  CREATE TABLE lakehouse.silver.github_events (
+    event_id STRING NOT NULL,
+    event_type STRING NOT NULL,
+    created_at TIMESTAMP NOT NULL,
+    actor_id BIGINT NOT NULL,
+    actor_login STRING NOT NULL,
+    repo_id BIGINT NOT NULL,
+    repo_name STRING NOT NULL,
+    org_login STRING,
+    is_public BOOLEAN NOT NULL,
+    payload_action STRING,
+    commit_count BIGINT,
+    ref_type STRING
+  )
+  USING iceberg
+  PARTITIONED BY (
+    days(created_at),
+    bucket(16, repo_id)
+  )
+  TBLPROPERTIES (
+    'format-version' = '2',
+    'write.format.default' = 'parquet',
+    'write.parquet.compression-codec' = 'zstd',
+    'write.target-file-size-bytes' = '268435456',         -- 256 MB target data files
+    'write.distribution-mode' = 'range',
+    'history.expire.max-snapshot-age-ms' = '604800000'    -- 7-day snapshot retention
+  );
+
+  -- Enforce intra-partition sort order to maximize Parquet min/max column statistics pruning:
+  ALTER TABLE lakehouse.silver.github_events
+  WRITE ORDERED BY (event_type, repo_id, created_at);
+
+  -- Safe User Query (no artificial event_date column needed):
+  -- Iceberg converts timestamp predicates automatically via the days(created_at) transform
+  -- and hashes repo_id = 123456 into 1 of 16 buckets:
+  SELECT event_type, COUNT(*) AS event_count
+  FROM lakehouse.silver.github_events
+  WHERE created_at >= TIMESTAMP '2024-01-15 00:00:00'
+    AND created_at <  TIMESTAMP '2024-01-16 00:00:00'
+    AND repo_id = 123456
+  GROUP BY event_type;
+
+  -- Scheduled Compaction Procedure (merges micro-batch small files into ~256 MB sorted files):
+  CALL lakehouse.system.rewrite_data_files(
+    table => 'silver.github_events',
+    strategy => 'sort',
+    sort_order => 'event_type ASC, repo_id ASC, created_at ASC',
+    options => map('target-file-size-bytes', '268435456')
+  );
+rubric:
+  - 'Uses Iceberg hidden partitioning transforms PARTITIONED BY (days(created_at), bucket(16, repo_id)) without exposing redundant Hive partition columns.'
+  - 'Configures WRITE ORDERED BY (or sort order) aligned with common event_type and repo_id filter predicates.'
+  - 'Sets explicit Parquet ZSTD compression and 128-512 MB target file size properties.'
+  - 'Explains how Iceberg hidden partitioning avoids broken Hive predicate pruning and includes rewrite_data_files compaction against small-file proliferation.'
+explanation: 'Legacy Hive tables forced engineers to materialize duplicate event_date columns and remember to filter on both created_at and event_date, or risk accidental full-table scans. Iceberg hidden partitioning derives partition bounds in metadata manifests automatically from timestamp queries, while bucket(16, repo_id) bounds partition fan-out and WRITE ORDERED BY plus rewrite_data_files keep file counts low and min/max statistics sharp.'
+---
+
+Your team previously stored `github_events` in a Hive-partitioned Parquet directory layout partitioned by `event_date` and `repo_id`. Analysts kept forgetting to add `event_date` filters alongside `created_at` predicates (triggering full-lake scans), while partitioning by raw `repo_id` created millions of tiny 50 KB files.
+
+Design an Apache Iceberg v2 DDL using hidden partitioning (`days(created_at)`, `bucket(16, repo_id)`), write-sort ordering, and compaction configuration to solve both issues.

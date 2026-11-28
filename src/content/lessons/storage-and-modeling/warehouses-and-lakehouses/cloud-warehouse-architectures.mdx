@@ -1,0 +1,265 @@
+---
+title: Cloud Warehouse Architectures and Clustering
+description: Compare compute-storage decoupling across BigQuery, Snowflake, Redshift RA3, and Databricks SQL, and optimize micro-partition pruning via clustering.
+track: storage-and-modeling
+module: warehouses-and-lakehouses
+moduleNumber: 8
+order: 1
+difficulty: intermediate
+estimatedMinutes: 20
+prerequisites:
+  - file-formats-and-storage
+  - data-modeling
+tags:
+  - cloud-warehouses
+  - snowflake
+  - bigquery
+  - redshift
+  - clustering
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Legacy on-premise MPP data warehouses coupled local disks tightly to CPU nodes: doubling storage for cold historical logs forced you to buy twice as many expensive compute servers. Modern cloud data warehouses store immutable columnar files on durable object storage (`S3`, `GCS`, `Azure Blob`) and spin up stateless compute clusters on demand. Yet without deliberate sorting and clustering keys, a query filtering a single contract type still scans every micro-partition in a multi-terabyte table.
+
+## Core idea
+
+All four leading cloud analytical engines decouple storage from compute while caching hot blocks close to execution threads:
+
+1. **Snowflake:** Stores tables as immutable **micro-partitions** (~16 MB uncompressed, ~50–500 MB before columnar compression) on cloud object storage. The Cloud Services layer tracks min/max column statistics per micro-partition so queries skip irrelevant files before launching compute. Stateless **Virtual Warehouses** scale independently for ingestion vs. BI dashboards and cache scanned columns on local NVMe SSDs.
+2. **Google BigQuery:** Separates **Colossus** (distributed file system storing Capacitor columnar files) from **Dremel** (stateless tree-execution engine scheduling compute **slots** across shared pools) via Google's high-bisection Jupiter network, including an in-memory distributed **shuffle tier** for massive joins without spilling to slow object storage.
+3. **Amazon Redshift (RA3):** Separates managed S3 storage from **RA3** compute nodes equipped with large local NVMe caches, automatically prefetching hot blocks while offloading cold history to S3.
+4. **Databricks SQL (Photon):** Combines cloud object storage (`Delta` / `Iceberg`) with a vectorized C++ execution engine (**Photon**) and local NVMe **Delta Cache** on elastic SQL warehouses.
+
+```mermaid
+flowchart TD
+  Client["SQL Query (filter: contract_type = 'Two year')"] --> Meta["Metadata Pruning Layer (min/max per micro-partition)"]
+  Meta -->|"Prune 10 of 15 micro-partitions"| Compute["Stateless Compute Workers (Virtual Warehouse / Dremel Slots / Photon)"]
+  Compute --> Cache["Local NVMe SSD Cache"]
+  Cache -->|"Cache miss"| Obj["Cloud Object Storage (S3 / GCS / Colossus)"]
+```
+
+**Why clustering keys matter:** Columnar engines prune micro-partitions using `[min, max]` metadata per chunk. When rows arrive in random ingestion order, every chunk contains `'Two year'` and `'Month-to-month'` contracts, forcing full-table scans (`15/15` chunks). Sorting or clustering rows physically by `(contract_type, internet_service)` narrows each micro-partition's min/max span so pruning skips two-thirds of the table immediately.
+
+**Pricing and scaling mechanics:** Compute-storage decoupling directly alters cost tuning across engines. Snowflake bills per-second per-warehouse size (`XS` to `6XL`), so suspending idle BI warehouses after 60 seconds eliminates idle compute spend while keeping S3 storage cheap. BigQuery offers either on-demand per-byte-scanned pricing (rewarding tight partition pruning and selective column projection) or predictable reserved slot commitments (`Editions`) for steady concurrency. Databricks SQL Photon clusters and Redshift RA3 provisioned/serverless pools rely on fast local NVMe caching so repeated BI queries hit SSD bandwidth rather than paying round-trip object-storage latency.
+
+## Worked example
+
+Let's simulate 500-row micro-partitions in DuckDB over `telco_customer_churn` (`7,043` rows across `15` partitions) and measure how many partitions contain `'Two year'` rows before vs. after clustering by `(contract_type, internet_service, customer_id)`:
+
+```sql
+WITH unsorted_parts AS (
+  SELECT
+    (ROW_NUMBER() OVER () - 1) // 500 AS part_id,
+    contract_type
+  FROM telco_customer_churn
+),
+sorted_parts AS (
+  SELECT
+    (ROW_NUMBER() OVER (ORDER BY contract_type, internet_service, customer_id) - 1) // 500 AS part_id,
+    contract_type
+  FROM telco_customer_churn
+),
+unsorted_stats AS (
+  SELECT
+    'unsorted_ingest' AS layout,
+    COUNT(DISTINCT part_id) AS total_micro_partitions,
+    COUNT(DISTINCT CASE WHEN contract_type = 'Two year' THEN part_id END) AS scanned_for_two_year
+  FROM unsorted_parts
+),
+sorted_stats AS (
+  SELECT
+    'clustered_by_contract' AS layout,
+    COUNT(DISTINCT part_id) AS total_micro_partitions,
+    COUNT(DISTINCT CASE WHEN contract_type = 'Two year' THEN part_id END) AS scanned_for_two_year
+  FROM sorted_parts
+)
+SELECT * FROM unsorted_stats
+UNION ALL
+SELECT * FROM sorted_stats;
+```
+
+DuckDB output:
+
+```text
+layout                | total_micro_partitions | scanned_for_two_year
+----------------------+------------------------+---------------------
+unsorted_ingest       |                     15 |                   15
+clustered_by_contract |                     15 |                    5
+```
+
+Clustering drops micro-partitions touched by `WHERE contract_type = 'Two year'` from **15 down to 5** (a **67% reduction** in scanned storage I/O) without changing a single row of data or adding any index structure.
+
+Key lines explained:
+
+- `(ROW_NUMBER() OVER () - 1) // 500`: assigns sequential 500-row chunk IDs mirroring how cloud warehouses slice ingestion batches into fixed-size immutable micro-partitions.
+- `ORDER BY contract_type, internet_service, customer_id`: co-locates identical `contract_type` values inside contiguous chunks so `[min, max]` metadata cleanly isolates `'Two year'` rows into partitions 10–14.
+- Column ordering inside the clustering key: place the lowest-cardinality, highest-frequency filter column (`contract_type`) first, or switch to multi-dimensional Z-ordering when queries filter independently on two columns.
+
+## Common mistakes
+
+- **Clustering a small table under 1 GB:** Symptom: paying recurring Snowflake Automatic Clustering credits or BigQuery re-clustering jobs on a 20 MB dimension table that already fits in one micro-partition. Fix: reserve explicit clustering keys for multi-hundred-gigabyte or terabyte fact tables where queries routinely hit high-selectivity filters.
+- **Putting a unique timestamp or UUID as the first clustering column:** Symptom: `CLUSTER BY (event_id, event_date)` destroys range locality on `event_date` because random UUIDs scatter every date across every micro-partition. Fix: order clustering columns coarsest-to-finest (`DATE_TRUNC('day', event_ts), tenant_id`).
+- **Running ETL ingestion and BI dashboards on the same Snowflake Virtual Warehouse:** Symptom: a heavy Monday morning dbt backfill fills local SSD cache and steals CPU memory, stalling executive dashboards. Fix: isolate compute workloads onto separate sized Virtual Warehouses (`WH_INGEST`, `WH_TRANSFORM`, `WH_BI`) pointing at the exact same storage.
+- **Ignoring `SELECT *` costs on columnar cloud storage:** Symptom: querying `SELECT *` from a 150-column BigQuery table reads 150 Capacitor column streams even when the dashboard only plots 3 columns. Fix: project only needed columns and enforce partition filters on big fact tables.
+
+## Practice
+
+Optimize micro-partition pruning, clustering locality, and warehouse Gold aggregations across these problems:
+
+- <a href={withBase('/problems/mod-18-snowflake-clustering-micro-partitions/')}>Design Snowflake Clustering Keys for Micro-Partition Pruning</a>: select optimal clustering key order for multi-filter
+  query workloads.
+- <a href={withBase('/problems/sql-93-retail-gold-monthly-country-kpi/')}>Build Monthly Country Retail KPI Rollups</a>: write partition-friendly Gold aggregations over `retail_orders` and
+  `retail_order_items`.
+- <a href={withBase('/problems/sql-100-telco-clustering-zorder-locality/')}>Measure Telco Micro-Partition Pruning Locality</a>: evaluate chunk overlap reduction across candidate sort orders in DuckDB.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="lakehouse-cloud-warehouses"
+  questions={[
+    {
+      id: 'q1-compute-storage-separation',
+      prompt: 'What operational advantage comes from decoupling compute from object storage in cloud warehouses?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Tables no longer need column data types.',
+          explanation: 'Cloud warehouses still enforce strict schemas on columnar files.',
+        },
+        {
+          label: 'B',
+          text: 'Multiple isolated compute clusters can read the same data concurrently and scale up or suspend independently of stored terabytes.',
+          explanation: 'ETL, BI, and ML teams run separate compute clusters without duplicating data or paying for idle compute while storing history.',
+        },
+        {
+          label: 'C',
+          text: 'Network bandwidth between storage and compute drops to zero.',
+          explanation: 'Cold reads fetch columnar blocks from object storage over cloud networks into local SSD caches.',
+        },
+        {
+          label: 'D',
+          text: 'SQL queries run without metadata.',
+          explanation: 'Metadata services are essential for locating files and pruning micro-partitions.',
+        },
+      ],
+    },
+    {
+      id: 'q2-micro-partition-pruning',
+      prompt: 'How do Snowflake micro-partitions skip irrelevant data during a WHERE contract_type = Two year query?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Cloud Services inspects stored min/max metadata per micro-partition and excludes chunks whose range cannot contain Two year.',
+          explanation: 'Zone-map min/max pruning eliminates non-matching micro-partitions before workers read Parquet or proprietary columnar bytes.',
+        },
+        {
+          label: 'B',
+          text: 'Snowflake builds global B-tree row pointers like Postgres.',
+          explanation: 'Micro-partitions rely on zone-map min/max ranges and search optimization metadata rather than row-level B-trees.',
+        },
+        {
+          label: 'C',
+          text: 'It scans every row in RAM first.',
+          explanation: 'Pruning happens at metadata level specifically to avoid scanning irrelevant blocks.',
+        },
+        {
+          label: 'D',
+          text: 'It converts the table to CSV.',
+          explanation: 'Micro-partitions store compressed columnar blocks.',
+        },
+      ],
+    },
+    {
+      id: 'q3-clustering-key-order',
+      prompt: 'For queries always filtering by event_date and frequently filtering by country_code, which clustering key order works best?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: '(event_uuid, event_date)',
+          explanation: 'High-cardinality UUID first destroys date co-location.',
+        },
+        {
+          label: 'B',
+          text: '(country_code, event_timestamp_ns)',
+          explanation: 'If queries always filter event_date first, putting low-selectivity country_code first scatters every date across country chunks.',
+        },
+        {
+          label: 'C',
+          text: '(event_date, country_code)',
+          explanation: 'Ordering from coarsest date bucket to secondary filter column preserves tight min/max pruning on both.',
+        },
+        {
+          label: 'D',
+          text: '(monthly_charges, event_uuid)',
+          explanation: 'Continuous floats and UUIDs create poor clustering boundaries.',
+        },
+      ],
+    },
+    {
+      id: 'q4-bigquery-architecture',
+      prompt: 'Which three components power Google BigQuery decoupled execution?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'EBS volumes, B-trees, and Hive Thrift',
+          explanation: 'EBS and Hive Thrift belong to older shared-disk or Hadoop patterns.',
+        },
+        {
+          label: 'B',
+          text: 'HDFS, MapReduce, and YARN',
+          explanation: 'BigQuery uses Google internal distributed systems rather than open-source Hadoop.',
+        },
+        {
+          label: 'C',
+          text: 'SQLite files and Redis streams',
+          explanation: 'BigQuery uses distributed columnar storage and tree execution.',
+        },
+        {
+          label: 'D',
+          text: 'Colossus distributed storage, Capacitor columnar encoding, and Dremel slot-based execution',
+          explanation: 'Colossus stores Capacitor files while Dremel slots execute parallel scans and distributed shuffles.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (independent compute scaling on shared storage), 2-A (min/max zone-map pruning), 3-C (coarsest date key before
+    country_code), 4-D (Colossus, Capacitor, Dremel).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Snowflake Documentation: Micro-partitions and Data Clustering',
+      url: 'https://docs.snowflake.com/en/user-guide/tables-clustering-micropartitions',
+      note: 'Detailed specification of Snowflake immutable micro-partitions, clustering depth, and metadata pruning.',
+    },
+    {
+      title: 'Google Cloud: BigQuery Architecture Overview (Colossus, Capacitor, Dremel)',
+      url: 'https://cloud.google.com/blog/products/data-analytics/new-blog-series-bigquery-explained-overview',
+      note: 'Official engineering breakdown of BigQuery storage, compute slots, and distributed shuffle.',
+    },
+    {
+      title: 'data-engineering-community/data-engineering-wiki: Data Warehouses',
+      url: 'https://github.com/data-engineering-community/data-engineering-wiki',
+      note: 'Community comparison covering Snowflake, BigQuery, Redshift RA3, and Databricks SQL.',
+    },
+  ]}
+/>

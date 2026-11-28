@@ -1,0 +1,78 @@
+---
+id: mod-03-nosql-session-access-patterns
+title: Single-Table NoSQL Key Design for Hourly Pageviews
+type: modeling
+difficulty: intermediate
+module: databases
+tags:
+  - nosql
+  - dynamodb
+  - access-patterns
+  - key-design
+  - ttl
+dataset: wikimedia_pageviews
+prompt: 'Design a single-table NoSQL key schema (PK, SK, GSI keys, and TTL) for wikimedia_pageviews that serves per-article hourly lookup and top-N pages per hour without full-table scatter-gather scans.'
+starterCode: |
+  -- Access Pattern 1: Get hourly view history for a specific (project, page_title) across a date range
+  -- Access Pattern 2: Get top N pages by views for a given (project, hour_utc)
+  -- Retention: Auto-expire hourly records after 30 days
+
+  -- Base Table Keys:
+  -- PK: ...
+  -- SK: ...
+  -- Attributes & TTL: ...
+
+  -- Secondary Index (GSI1) for Top-N Ranking:
+  -- GSI1PK: ...
+  -- GSI1SK: ...
+hints:
+  - 'In the base table, put project and page_title in PK and hour_utc (ISO-8601 UTC string) in SK so a single Partition Query retrieves an article hourly timeline cleanly.'
+  - 'To support Top-N pages per hour without scanning all partitions, project a GSI keyed by GSI1PK = HOUR#<project>#<hour_utc> and GSI1SK = VIEWS#<zero_padded_views>#<page_title> queried in descending order.'
+  - 'Add a numeric Unix epoch ttl_epoch attribute (created hour + 30 days) so the storage engine reaps expired hourly items asynchronously without delete write-capacity spikes.'
+solution: |
+  -- Base Table (Single-Table Design: PageviewStore)
+  -- ===========================================================
+  -- Access Pattern 1: Lookup hourly views for (project, page_title) over [start_hour, end_hour]
+  --   PK        : String  -> "PAGE#<project>#<page_title>"        e.g. "PAGE#en#Python_(programming_language)"
+  --   SK        : String  -> "HOUR#<YYYY-MM-DDTHH:00Z>"           e.g. "HOUR#2024-01-15T15:00Z"
+  --   views     : Number  -> 48210
+  --   resp_bytes: Number  -> 198422010
+  --   ttl_epoch : Number  -> 1707922800 (Unix epoch seconds = hour_utc + 30 days)
+  --
+  -- Query Pattern 1:
+  --   KEY CONDITION: PK = "PAGE#en#Python_(programming_language)"
+  --                  AND SK BETWEEN "HOUR#2024-01-15T00:00Z" AND "HOUR#2024-01-15T23:00Z"
+
+  -- Secondary Index (GSI1: HourlyTopPagesIndex)
+  -- ===========================================================
+  -- Access Pattern 2: Top N pages for a given (project, hour_utc)
+  --   GSI1PK    : String  -> "RANK#<project>#<YYYY-MM-DDTHH:00Z>"  (or append "#<shard_0_9>" at extreme write scale)
+  --   GSI1SK    : String  -> "VIEWS#<12-digit zero-padded views>#<page_title>"
+  --                          e.g. "VIEWS#000000048210#Python_(programming_language)"
+  --
+  -- Query Pattern 2 (Top 25 pages in en for 2024-01-15 15:00 UTC):
+  --   INDEX         : GSI1
+  --   KEY CONDITION : GSI1PK = "RANK#en#2024-01-15T15:00Z"
+  --   SCAN DIRECTION: Descending (ScanIndexForward = false)
+  --   LIMIT         : 25
+  --
+  -- Hot-Partition Mitigation Note:
+  --   If bulk ingestion writes >1,000 items/sec into a single GSI1PK bucket,
+  --   write-shard GSI1PK across N=8 buckets ("RANK#en#2024-01-15T15:00Z#0" .. "#7"),
+  --   query top-25 from all 8 shards in parallel, and merge-sort top 25 in the app tier.
+rubric:
+  - 'Models base PK/SK around (project, page_title) and ISO-8601 hour_utc for single-partition range queries.'
+  - 'Defines a GSI partition key scoped to (project, hour_utc) and a zero-padded (or inverted) sortable views SK for Top-N descending reads.'
+  - 'Avoids full-table scans and cross-partition scatter-gather queries for both core access patterns.'
+  - 'Includes an explicit numeric ttl_epoch attribute for automated 30-day record expiration.'
+  - 'Addresses hot-partition write contention on the hourly GSI key (e.g., bounded write sharding or pre-aggregated batch ordering).'
+explanation: 'Single-table NoSQL modeling reverses relational thinking by pre-materializing exact access paths into partition and sort keys. Zero-padding numeric view counts inside the GSI sort key enables lexicographic descending Top-N queries in a single partition read, while bounding write shards prevents single-hour ingestion spikes from throttling one storage node.'
+---
+
+You are building a low-latency serving store backed by `wikimedia_pageviews` (`hour_utc`, `project`, `page_title`, `views`, `response_bytes`) using a key-value / wide-column database (such as DynamoDB or Cassandra).
+
+Design a single-table key layout (`PK`, `SK`, secondary index keys, and `ttl_epoch`) that serves both:
+
+1. **Per-article hourly lookup**: Fetch hourly `views` and `response_bytes` for one `(project, page_title)` across any 24-hour window.
+2. **Top-N pages per hour**: Retrieve the 25 highest-viewed articles for a given `(project, hour_utc)` sorted descending by `views`.
+3. **Automatic expiration**: Purge records older than 30 days without scanning the table.

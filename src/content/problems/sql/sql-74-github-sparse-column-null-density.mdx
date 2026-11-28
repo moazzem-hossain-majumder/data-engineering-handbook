@@ -1,0 +1,117 @@
+---
+id: sql-74-github-sparse-column-null-density
+title: Sparse Column NULL-Density Audit for Parquet RLE
+type: sql
+difficulty: intermediate
+module: file-formats-and-storage
+tags:
+  - parquet
+  - compression
+  - nulls
+  - github
+datasets:
+  - github_events
+prompt: 'Measure NULL density across the four sparse nullable columns in github_events (org_login, payload_action, commit_count, ref_type) using UNION ALL. For each column return column_name, total_rows, non_null_rows, null_rows, and null_pct (ROUND(100.0 * null_rows / total_rows, 2)), ordered by null_pct DESC, column_name ASC.'
+starterCode: |
+  SELECT
+    'org_login' AS column_name,
+    COUNT(*) AS total_rows,
+    COUNT(org_login) AS non_null_rows
+  FROM github_events
+  -- Add null_rows, null_pct, and UNION ALL branches for payload_action, commit_count, and ref_type
+  ;
+hints:
+  - 'Remember COUNT(col) counts non-null values, so COUNT(*) - COUNT(col) gives null_rows.'
+  - 'Compute ROUND(100.0 * (COUNT(*) - COUNT(col)) / COUNT(*), 2) AS null_pct in each of the four SELECT branches.'
+  - 'Wrap the four UNION ALL branches in a CTE or subquery (or use an outer ORDER BY) to sort by null_pct DESC, column_name ASC.'
+expectedQuery: |
+  WITH stats AS (
+    SELECT
+      'org_login' AS column_name,
+      COUNT(*) AS total_rows,
+      COUNT(org_login) AS non_null_rows,
+      COUNT(*) - COUNT(org_login) AS null_rows
+    FROM github_events
+    UNION ALL
+    SELECT
+      'payload_action' AS column_name,
+      COUNT(*) AS total_rows,
+      COUNT(payload_action) AS non_null_rows,
+      COUNT(*) - COUNT(payload_action) AS null_rows
+    FROM github_events
+    UNION ALL
+    SELECT
+      'commit_count' AS column_name,
+      COUNT(*) AS total_rows,
+      COUNT(commit_count) AS non_null_rows,
+      COUNT(*) - COUNT(commit_count) AS null_rows
+    FROM github_events
+    UNION ALL
+    SELECT
+      'ref_type' AS column_name,
+      COUNT(*) AS total_rows,
+      COUNT(ref_type) AS non_null_rows,
+      COUNT(*) - COUNT(ref_type) AS null_rows
+    FROM github_events
+  )
+  SELECT
+    column_name,
+    total_rows,
+    non_null_rows,
+    null_rows,
+    ROUND(100.0 * null_rows / total_rows, 2) AS null_pct
+  FROM stats
+  ORDER BY null_pct DESC, column_name ASC;
+orderByMatters: true
+solution: |
+  WITH stats AS (
+    SELECT
+      'org_login' AS column_name,
+      COUNT(*) AS total_rows,
+      COUNT(org_login) AS non_null_rows,
+      COUNT(*) - COUNT(org_login) AS null_rows
+    FROM github_events
+    UNION ALL
+    SELECT
+      'payload_action' AS column_name,
+      COUNT(*) AS total_rows,
+      COUNT(payload_action) AS non_null_rows,
+      COUNT(*) - COUNT(payload_action) AS null_rows
+    FROM github_events
+    UNION ALL
+    SELECT
+      'commit_count' AS column_name,
+      COUNT(*) AS total_rows,
+      COUNT(commit_count) AS non_null_rows,
+      COUNT(*) - COUNT(commit_count) AS null_rows
+    FROM github_events
+    UNION ALL
+    SELECT
+      'ref_type' AS column_name,
+      COUNT(*) AS total_rows,
+      COUNT(ref_type) AS non_null_rows,
+      COUNT(*) - COUNT(ref_type) AS null_rows
+    FROM github_events
+  )
+  SELECT
+    column_name,
+    total_rows,
+    non_null_rows,
+    null_rows,
+    ROUND(100.0 * null_rows / total_rows, 2) AS null_pct
+  FROM stats
+  ORDER BY null_pct DESC, column_name ASC;
+explanation: Parquet stores definition levels using RLE/bit-packing instead of full values for NULL entries, making sparse wide event tables such as flattened GitHub payloads remarkably compact on disk.
+---
+
+Flattened event streams store event-specific fields (`payload_action`, `commit_count`, `ref_type`, `org_login`) in sparse columns. Unlike uncompressed CSV or JSON objects that repeat empty delimiters or keys, Parquet encodes NULL runs via compact definition-level bitmaps.
+
+Profile `org_login`, `payload_action`, `commit_count`, and `ref_type` in `github_events` using `UNION ALL` and return:
+
+- `column_name`
+- `total_rows`
+- `non_null_rows`
+- `null_rows`
+- `null_pct`: `ROUND(100.0 * null_rows / total_rows, 2)`
+
+Order by `null_pct DESC, column_name ASC`.

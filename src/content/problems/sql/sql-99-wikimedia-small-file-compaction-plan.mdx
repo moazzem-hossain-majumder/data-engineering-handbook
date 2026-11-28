@@ -1,0 +1,79 @@
+---
+id: sql-99-wikimedia-small-file-compaction-plan
+title: Small-File Bin-Pack Compaction Planner
+type: sql
+difficulty: advanced
+module: warehouses-and-lakehouses
+tags:
+  - compaction
+  - small-files
+  - lakehouse
+  - wikimedia
+datasets:
+  - wikimedia_pageviews
+prompt: "Estimate a lakehouse bin-pack compaction plan on wikimedia_pageviews grouped by project and title_bucket (UPPER(LEFT(page_title, 1)) when it falls between 'A' and 'Z', otherwise 'OTHER'). Compute row_count, total_views (SUM(views)), raw_small_files (CAST(CEIL(COUNT(*) / 200.0) AS BIGINT)), and compacted_files (CAST(CEIL(COUNT(*) / 1000.0) AS BIGINT)), returning the top 15 largest partitions ordered by row_count DESC, project ASC, title_bucket ASC."
+starterCode: |
+  SELECT
+    project,
+    CASE
+      WHEN UPPER(LEFT(page_title, 1)) BETWEEN 'A' AND 'Z' THEN UPPER(LEFT(page_title, 1))
+      ELSE 'OTHER'
+    END AS title_bucket,
+    COUNT(*) AS row_count
+  FROM wikimedia_pageviews
+  -- Add total_views, raw_small_files, compacted_files, and top-15 LIMIT
+  GROUP BY project, title_bucket;
+hints:
+  - 'Use CAST(CEIL(COUNT(*) / 200.0) AS BIGINT) for raw_small_files and CAST(CEIL(COUNT(*) / 1000.0) AS BIGINT) for compacted_files.'
+  - 'Sum views as total_views per (project, title_bucket).'
+  - 'Order by row_count DESC, project ASC, title_bucket ASC and keep LIMIT 15.'
+expectedQuery: |
+  SELECT
+    project,
+    CASE
+      WHEN UPPER(LEFT(page_title, 1)) BETWEEN 'A' AND 'Z' THEN UPPER(LEFT(page_title, 1))
+      ELSE 'OTHER'
+    END AS title_bucket,
+    COUNT(*) AS row_count,
+    SUM(views) AS total_views,
+    CAST(CEIL(COUNT(*) / 200.0) AS BIGINT) AS raw_small_files,
+    CAST(CEIL(COUNT(*) / 1000.0) AS BIGINT) AS compacted_files
+  FROM wikimedia_pageviews
+  GROUP BY project, title_bucket
+  ORDER BY row_count DESC, project ASC, title_bucket ASC
+  LIMIT 15;
+orderByMatters: true
+solution: |
+  SELECT
+    project,
+    CASE
+      WHEN UPPER(LEFT(page_title, 1)) BETWEEN 'A' AND 'Z' THEN UPPER(LEFT(page_title, 1))
+      ELSE 'OTHER'
+    END AS title_bucket,
+    COUNT(*) AS row_count,
+    SUM(views) AS total_views,
+    CAST(CEIL(COUNT(*) / 200.0) AS BIGINT) AS raw_small_files,
+    CAST(CEIL(COUNT(*) / 1000.0) AS BIGINT) AS compacted_files
+  FROM wikimedia_pageviews
+  GROUP BY project, title_bucket
+  ORDER BY row_count DESC, project ASC, title_bucket ASC
+  LIMIT 15;
+explanation: Streaming writers produce many tiny Parquet files per sub-partition; scheduling OPTIMIZE / rewrite_data_files compaction prioritizes the highest-row partitions to slash file-open metadata overhead by 5x.
+---
+
+Frequent streaming micro-batches create thousands of small Parquet files, hurting query planning and S3 `LIST`/`GET` latency. Compaction jobs (`OPTIMIZE` or `rewrite_data_files`) bin-pack micro-files into larger target files.
+
+Bucket `wikimedia_pageviews` by `(project, title_bucket)` where:
+
+- `title_bucket = CASE WHEN UPPER(LEFT(page_title, 1)) BETWEEN 'A' AND 'Z' THEN UPPER(LEFT(page_title, 1)) ELSE 'OTHER' END`
+
+Return the top 15 largest partitions with:
+
+- `project`
+- `title_bucket`
+- `row_count`
+- `total_views`: `SUM(views)`
+- `raw_small_files`: `CAST(CEIL(COUNT(*) / 200.0) AS BIGINT)`
+- `compacted_files`: `CAST(CEIL(COUNT(*) / 1000.0) AS BIGINT)`
+
+Order by `row_count DESC, project ASC, title_bucket ASC`.

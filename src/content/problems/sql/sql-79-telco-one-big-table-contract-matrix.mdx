@@ -1,0 +1,67 @@
+---
+id: sql-79-telco-one-big-table-contract-matrix
+title: One Big Table Multi-Slice Churn Matrix
+type: sql
+difficulty: beginner
+module: data-modeling
+tags:
+  - one-big-table
+  - denormalization
+  - telco
+datasets:
+  - telco_customer_churn
+prompt: 'Query telco_customer_churn as a denormalized One Big Table (OBT) sliced across three billing dimensions: contract_type, paperless_billing, and payment_method. Return contract_type, paperless_billing, payment_method, subscriber_count, churned_count, churn_rate_pct (ROUND(100.0 * churned_count / subscriber_count, 2)), and avg_monthly_charges (ROUND(AVG(monthly_charges), 2)), ordered by contract_type ASC, paperless_billing DESC, churn_rate_pct DESC, payment_method ASC.'
+starterCode: |
+  SELECT
+    contract_type,
+    paperless_billing,
+    payment_method,
+    COUNT(*) AS subscriber_count
+  FROM telco_customer_churn
+  -- Add churned_count, churn_rate_pct, and avg_monthly_charges
+  GROUP BY contract_type, paperless_billing, payment_method;
+hints:
+  - 'Count churned rows with COUNT(*) FILTER (WHERE churned) AS churned_count.'
+  - 'Compute ROUND(100.0 * COUNT(*) FILTER (WHERE churned) / COUNT(*), 2) AS churn_rate_pct and ROUND(AVG(monthly_charges), 2) AS avg_monthly_charges.'
+  - 'Sort deterministically by contract_type ASC, paperless_billing DESC, churn_rate_pct DESC, payment_method ASC.'
+expectedQuery: |
+  SELECT
+    contract_type,
+    paperless_billing,
+    payment_method,
+    COUNT(*) AS subscriber_count,
+    COUNT(*) FILTER (WHERE churned) AS churned_count,
+    ROUND(100.0 * COUNT(*) FILTER (WHERE churned) / COUNT(*), 2) AS churn_rate_pct,
+    ROUND(AVG(monthly_charges), 2) AS avg_monthly_charges
+  FROM telco_customer_churn
+  GROUP BY contract_type, paperless_billing, payment_method
+  ORDER BY contract_type ASC, paperless_billing DESC, churn_rate_pct DESC, payment_method ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    contract_type,
+    paperless_billing,
+    payment_method,
+    COUNT(*) AS subscriber_count,
+    COUNT(*) FILTER (WHERE churned) AS churned_count,
+    ROUND(100.0 * COUNT(*) FILTER (WHERE churned) / COUNT(*), 2) AS churn_rate_pct,
+    ROUND(AVG(monthly_charges), 2) AS avg_monthly_charges
+  FROM telco_customer_churn
+  GROUP BY contract_type, paperless_billing, payment_method
+  ORDER BY contract_type ASC, paperless_billing DESC, churn_rate_pct DESC, payment_method ASC;
+explanation: One Big Table (OBT) marts pre-join customer, contract, and billing attributes into one wide table so BI tools can slice arbitrary dimension combinations with zero runtime joins.
+---
+
+One Big Table (OBT) modeling trades normalization for query simplicity: every attribute sits on one wide table, letting analysts slice any dimension subset without joins.
+
+Aggregate `telco_customer_churn` by `(contract_type, paperless_billing, payment_method)` and return:
+
+- `contract_type`
+- `paperless_billing`
+- `payment_method`
+- `subscriber_count`
+- `churned_count`
+- `churn_rate_pct`: `ROUND(100.0 * churned_count / subscriber_count, 2)`
+- `avg_monthly_charges`: `ROUND(AVG(monthly_charges), 2)`
+
+Order by `contract_type ASC, paperless_billing DESC, churn_rate_pct DESC, payment_method ASC`.

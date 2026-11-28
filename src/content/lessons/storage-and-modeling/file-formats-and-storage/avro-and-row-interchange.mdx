@@ -1,0 +1,299 @@
+---
+title: Apache Avro and Binary Row Interchange
+description: Serialize streaming events compactly using Apache Avro schemas, Schema Registry ID headers, and backward, forward, and full schema evolution compatibility.
+track: storage-and-modeling
+module: file-formats-and-storage
+moduleNumber: 6
+order: 2
+difficulty: intermediate
+estimatedMinutes: 20
+prerequisites:
+  - csv-json-and-schema-less-traps
+tags:
+  - avro
+  - schema-registry
+  - schema-evolution
+  - serialization
+  - streaming
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+An upstream checkout microservice adds a new `discount_code` field to its Kafka event payload and pushes straight to production. Half of your downstream stream consumers expect the old v1 schema, while analytics ingestion pipelines want the new v2 field immediately. If messages travel as plain JSON, field keys repeat trillions of times across brokers and unannounced type edits crash downstream parsers at 2 AM. Apache Avro and Protocol Buffers solve both problems by decoupling compact binary row payloads from centrally governed schemas.
+
+## Core idea
+
+**Apache Avro** is a binary **row-oriented** serialization format built for streaming interchange (Kafka, Debezium CDC, RPC) and fast write-once row landing:
+
+- **Schema-first binary packing:** instead of writing `"track_id": 1, "unit_price": 0.99` on every message, Avro writes values strictly back-to-back in schema field order using variable-length zig-zag integers, IEEE-754 floats/doubles, and length-prefixed UTF-8 strings. Nullable fields use Avro unions (`["null", "string"]`) represented by a single compact branch index.
+- **Embedded OCF vs. Schema Registry wire format:** In an **Avro Object Container File (`.avro`)**, the JSON schema lives once in the file header, followed by compressed blocks of rows (making `.avro` files splittable across block sync markers!). Over Kafka, storing the JSON schema inside every 200-byte message would waste bandwidth, so producers register the schema in a **Schema Registry** and prepend just a 5-byte header (`1 magic byte + 4-byte schema_id`) before the binary row payload.
+
+```mermaid
+flowchart LR
+  Prod["Event Producer (Schema v2)"] -->|"Register / Fetch ID=42"| Reg["Schema Registry (Compatibility Rules)"]
+  Prod -->|"5-byte header (ID=42) + binary row bytes"| Kafka["Kafka Topic Partition"]
+  Kafka -->|"Fetch writer schema ID=42 + apply reader schema"| Cons["Consumer (v1 or v2)"]
+```
+
+Because Avro encodes _writer_ schema IDs alongside payloads, readers decode records using **schema resolution** across four compatibility modes:
+
+| Compatibility Mode         | Meaning                                 | Safe Schema Change Example                                                          |
+| :------------------------- | :-------------------------------------- | :---------------------------------------------------------------------------------- |
+| **Backward** (most common) | New reader (`v2`) reads old data (`v1`) | Add optional field **with default** (`"default": null`); delete any field           |
+| **Forward**                | Old reader (`v1`) reads new data (`v2`) | Add any field (old reader ignores it); delete only fields that had defaults in `v1` |
+| **Full**                   | Both backward and forward compatible    | Add or delete **only** fields that carry explicit defaults                          |
+| **None**                   | Compatibility checks disabled           | Breaking renames or incompatible type swaps (dangerous in shared topics)            |
+
+Avro also allows safe **type promotion** (`int -> long -> float -> double`) during reader resolution without rewriting historical messages. Notice the architectural boundary: use **Avro** on streaming message buses and write-heavy row staging, then convert batches to **Parquet** once analytical columnar scans begin.
+
+## Worked example
+
+Compare NDJSON size against a schema-framed binary row format (mirroring Avro's single-header-plus-packed-fields design) across 1,000 tracks from `retail_tracks.parquet`, then run a backward-compatibility validator on candidate schema updates:
+
+```python
+import json
+import os
+import struct
+import tempfile
+import pyarrow.parquet as pq
+
+data_dir = os.environ.get("DATA_DIR", "public/data")
+tracks = (
+    pq.read_table(
+        os.path.join(data_dir, "retail_tracks.parquet"),
+        columns=["track_id", "bytes", "unit_price", "genre_name"],
+    )
+    .slice(0, 1000)
+    .to_pylist()
+)
+
+with tempfile.TemporaryDirectory() as tmp:
+    ndjson_path = os.path.join(tmp, "tracks.ndjson")
+    bin_path = os.path.join(tmp, "tracks.bin")
+
+    schema_header = json.dumps(
+        {
+            "type": "record",
+            "name": "RetailTrack",
+            "fields": ["track_id:long", "bytes:long", "unit_price:double", "genre_name:string"],
+        }
+    ).encode("utf-8")
+
+    with open(ndjson_path, "w", encoding="utf-8") as fh:
+        for row in tracks:
+            fh.write(json.dumps(row) + "\n")
+
+    with open(bin_path, "wb") as fh:
+        # Store schema header once, then pack rows in network byte order without repeating keys
+        fh.write(struct.pack(">I", len(schema_header)) + schema_header)
+        for row in tracks:
+            genre_b = (row["genre_name"] or "").encode("utf-8")
+            fh.write(
+                struct.pack(">qqdH", row["track_id"], row["bytes"], row["unit_price"], len(genre_b))
+                + genre_b
+            )
+
+    print(f"NDJSON (1,000 tracks):         {os.path.getsize(ndjson_path)} bytes")
+    print(f"Schema-framed binary (1,000):  {os.path.getsize(bin_path)} bytes")
+
+
+def check_backward_compat(
+    old_fields: dict[str, tuple[str, bool]],
+    new_fields: dict[str, tuple[str, bool]],
+) -> list[str]:
+    issues = []
+    for name, (ftype, has_default) in new_fields.items():
+        if name not in old_fields and not has_default:
+            issues.append(f"added required field '{name}' without default")
+        elif name in old_fields and old_fields[name][0] != ftype:
+            issues.append(f"incompatible type change on '{name}': {old_fields[name][0]} -> {ftype}")
+    return issues
+
+
+v1 = {"track_id": ("long", False), "unit_price": ("double", False)}
+v2_ok = {"track_id": ("long", False), "unit_price": ("double", False), "genre_name": ("string", True)}
+v2_bad = {"track_id": ("long", False), "unit_price": ("double", False), "region": ("string", False)}
+
+print("v1 -> v2_ok issues:", check_backward_compat(v1, v2_ok))
+print("v1 -> v2_bad issues:", check_backward_compat(v1, v2_bad))
+```
+
+Running against `public/data/retail_tracks.parquet` reports the exact storage reduction and evolution verdict:
+
+```text
+NDJSON (1,000 tracks):         81242 bytes
+Schema-framed binary (1,000):  32257 bytes
+v1 -> v2_ok issues: []
+v1 -> v2_bad issues: ["added required field 'region' without default"]
+```
+
+Even without adding compression blocks yet, storing the schema once and packing typed binary fields cuts payload size by **60.3%** (`81,242 -> 32,257` bytes). Meanwhile, the compatibility check passes `v2_ok` (optional `genre_name` carries a default value when reading old `v1` records) and rejects `v2_bad` before any breaking event reaches Kafka.
+
+## Common mistakes
+
+- **Adding a non-null field without a `"default"` value under Backward Compatibility:** Symptom: deploying the new `v2` consumer crashes when it tries to read historical `v1` messages still sitting in Kafka because `v1` lacks the new required field. Fix: make every newly added Avro field nullable with `"default": null` (putting `"null"` first inside the union `["null", "string"]`!).
+- **Putting `"string"` before `"null"` in a union with `"default": null`:** Symptom: Avro rejects schema registration because the default value's type must match the _first_ branch of the union (`["null", "string"]`, not `["string", "null"]`). Fix: always place `"null"` first when defaulting a nullable field to `null`.
+- **Renaming an Avro field directly instead of using `aliases`:** Symptom: renaming `customer_id` to `account_id` under Backward Compatibility fails or loses historical values because Avro maps fields by exact name rather than numeric tag IDs like Protobuf. Fix: add `"aliases": ["customer_id"]` on the new field or maintain compatibility via a new column with defaults.
+- **Using Avro files directly as final analytical lakehouse storage:** Symptom: querying 3 columns out of 80 across 10 TB of `.avro` files still reads 100% of every row's bytes from object storage. Fix: keep Avro for streaming interchange and write compacted Parquet for analytical queries.
+
+## Practice
+
+Inspect Parquet row-group structure, audit sparse event schemas, and implement columnar projection readers:
+
+- <a href={withBase('/problems/py-29-parquet-row-group-inspector/')}>Inspect Parquet Row Groups and Column Metadata</a>: examine how analytical columnar storage contrasts with row-oriented
+  interchange.
+- <a href={withBase('/problems/sql-74-github-sparse-column-null-density/')}>Measure Sparse Column NULL Density Across GitHub Events</a>: quantify why nullable unions and typed schemas matter on sparse
+  event payloads.
+- <a href={withBase('/problems/py-31-parquet-column-pruning-reader/')}>Read Projected Parquet Columns Efficiently in Python</a>: transition row-interchange streams into projection-pruned columnar
+  reads.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="fmt-avro-row-interchange"
+  questions={[
+    {
+      id: 'q1-avro-vs-json-size',
+      prompt: 'Why is an Avro Kafka payload dramatically smaller than an identical JSON payload?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Avro drops string columns automatically.',
+          explanation: 'Avro preserves every string column with length-prefixed UTF-8 encoding.',
+        },
+        {
+          label: 'B',
+          text: 'Avro stores only a 5-byte Schema Registry ID header per message and packs values in binary order without repeating field names.',
+          explanation: 'The full JSON schema lives centrally in Schema Registry rather than on every message.',
+        },
+        {
+          label: 'C',
+          text: 'Avro uses columnar RLE across individual 1-row messages.',
+          explanation: 'Avro is row-oriented; a single message holds all columns of one row sequentially.',
+        },
+        {
+          label: 'D',
+          text: 'Avro converts all strings into 4-byte hashes.',
+          explanation: 'Strings remain lossless UTF-8 bytes.',
+        },
+      ],
+    },
+    {
+      id: 'q2-backward-compat-default',
+      prompt: 'Under BACKWARD compatibility, what happens if you add a new field discount_code to schema v2 without specifying a default value?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Schema Registry promotes it to FULL compatibility automatically.',
+          explanation: 'Missing defaults break backward reads of old v1 payloads.',
+        },
+        {
+          label: 'B',
+          text: 'Old v1 messages retroactively gain the field on Kafka brokers.',
+          explanation: 'Kafka logs are immutable; historical v1 bytes never change.',
+        },
+        {
+          label: 'C',
+          text: 'Schema Registry rejects it because a new v2 reader cannot populate discount_code when reading older v1 records.',
+          explanation: 'Make newly added fields nullable unions ["null", "string"] with "default": null.',
+        },
+        {
+          label: 'D',
+          text: 'Protobuf tag numbers resolve the mismatch.',
+          explanation: 'Avro identifies fields by name and schema resolution, not numeric field tags.',
+        },
+      ],
+    },
+    {
+      id: 'q3-union-default-order',
+      prompt: 'Why does Avro require ["null", "string"] rather than ["string", "null"] when setting "default": null?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Avro requires the type of a field default value to match the first type listed in its union array.',
+          explanation: 'With "null" first, "default": null validates cleanly across all Avro libraries.',
+        },
+        {
+          label: 'B',
+          text: 'JSON forbids arrays starting with "string".',
+          explanation: 'JSON syntax allows any string order; the Avro specification enforces first-branch matching for defaults.',
+        },
+        {
+          label: 'C',
+          text: 'Placing "string" first disables Zstd compression.',
+          explanation: 'Union order governs default validation, not compression codecs.',
+        },
+        {
+          label: 'D',
+          text: 'Nulls cannot be stored in Avro binary format otherwise.',
+          explanation: 'Both orders encode nulls via union branch index; only default matching enforces order.',
+        },
+      ],
+    },
+    {
+      id: 'q4-avro-vs-parquet-role',
+      prompt: 'Why do data platforms stream events in Avro and then convert them to Parquet in the data lake?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Parquet does not support integers or timestamps.',
+          explanation: 'Parquet supports rich logical types including integers, decimals, and timestamps.',
+        },
+        {
+          label: 'B',
+          text: 'Avro forbids reading more than 100 rows at once.',
+          explanation: 'Avro OCF files scan linearly across arbitrary row counts.',
+        },
+        {
+          label: 'C',
+          text: 'Kafka brokers refuse Parquet bytes.',
+          explanation: 'Kafka carries arbitrary bytes, though single-row messages fit row serialization naturally while columnar Parquet requires large multi-row batches.',
+        },
+        {
+          label: 'D',
+          text: 'Avro optimizes low-latency single-row append and schema evolution on streams, whereas Parquet optimizes multi-megabyte columnar analytics with column pruning and zone maps.',
+          explanation: 'Each format excels at its stage of the pipeline.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (Schema Registry ID + packed binary rows avoid repeated keys), 2-C (new fields need defaults under backward
+    compatibility), 3-A (default value must match first union type), 4-D (Avro fits row streaming while Parquet fits columnar analytics).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Apache Avro Specification: Object Container Files and Schema Resolution',
+      url: 'https://avro.apache.org/docs/current/specification/',
+      note: 'Official binary encoding, zig-zag varint, union default, and schema evolution rules.',
+    },
+    {
+      title: 'Confluent Schema Registry: Schema Evolution and Compatibility',
+      url: 'https://docs.confluent.io/platform/current/schema-registry/fundamentals/schema-evolution.html',
+      note: 'Compares BACKWARD, FORWARD, FULL, and transitive compatibility modes in production Kafka topologies.',
+    },
+    {
+      title: 'apache/avro',
+      url: 'https://github.com/apache/avro',
+      note: 'Reference Apache Avro implementation across Java, Python, C++, and Rust.',
+    },
+  ]}
+/>

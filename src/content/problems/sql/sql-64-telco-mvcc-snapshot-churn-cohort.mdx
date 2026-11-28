@@ -1,0 +1,75 @@
+---
+id: sql-64-telco-mvcc-snapshot-churn-cohort
+title: Snapshot Cohort Churn and Billed Revenue
+type: sql
+difficulty: intermediate
+module: databases
+tags:
+  - mvcc
+  - cohorts
+  - telco
+datasets:
+  - telco_customer_churn
+prompt: "Compute a single consistent snapshot report on telco_customer_churn across four tenure cohorts derived from tenure_months: '01_0-12m' (<= 12), '02_13-24m' (13..24), '03_25-48m' (25..48), and '04_49m+' (>= 49). Return tenure_cohort, subscribers, active_subscribers, churned_subscribers, churn_pct (ROUND(100.0 * churned_subscribers / subscribers, 2)), and total_billed (ROUND(SUM(COALESCE(total_charges, 0.0)), 2)), ordered by tenure_cohort ASC."
+starterCode: |
+  SELECT
+    CASE
+      WHEN tenure_months <= 12 THEN '01_0-12m'
+      WHEN tenure_months <= 24 THEN '02_13-24m'
+      WHEN tenure_months <= 48 THEN '03_25-48m'
+      ELSE '04_49m+'
+    END AS tenure_cohort,
+    COUNT(*) AS subscribers
+  FROM telco_customer_churn
+  -- Add active_subscribers, churned_subscribers, churn_pct, and total_billed
+  GROUP BY 1;
+hints:
+  - 'Use COUNT(*) FILTER (WHERE NOT churned) AS active_subscribers and COUNT(*) FILTER (WHERE churned) AS churned_subscribers.'
+  - 'Wrap total_charges in COALESCE(total_charges, 0.0) inside SUM(...) so the 11 tenure=0 NULL rows evaluate cleanly.'
+  - 'Order by tenure_cohort ASC so the numbered prefixes sort chronologically.'
+expectedQuery: |
+  SELECT
+    CASE
+      WHEN tenure_months <= 12 THEN '01_0-12m'
+      WHEN tenure_months <= 24 THEN '02_13-24m'
+      WHEN tenure_months <= 48 THEN '03_25-48m'
+      ELSE '04_49m+'
+    END AS tenure_cohort,
+    COUNT(*) AS subscribers,
+    COUNT(*) FILTER (WHERE NOT churned) AS active_subscribers,
+    COUNT(*) FILTER (WHERE churned) AS churned_subscribers,
+    ROUND(100.0 * COUNT(*) FILTER (WHERE churned) / COUNT(*), 2) AS churn_pct,
+    ROUND(SUM(COALESCE(total_charges, 0.0)), 2) AS total_billed
+  FROM telco_customer_churn
+  GROUP BY tenure_cohort
+  ORDER BY tenure_cohort ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    CASE
+      WHEN tenure_months <= 12 THEN '01_0-12m'
+      WHEN tenure_months <= 24 THEN '02_13-24m'
+      WHEN tenure_months <= 48 THEN '03_25-48m'
+      ELSE '04_49m+'
+    END AS tenure_cohort,
+    COUNT(*) AS subscribers,
+    COUNT(*) FILTER (WHERE NOT churned) AS active_subscribers,
+    COUNT(*) FILTER (WHERE churned) AS churned_subscribers,
+    ROUND(100.0 * COUNT(*) FILTER (WHERE churned) / COUNT(*), 2) AS churn_pct,
+    ROUND(SUM(COALESCE(total_charges, 0.0)), 2) AS total_billed
+  FROM telco_customer_churn
+  GROUP BY tenure_cohort
+  ORDER BY tenure_cohort ASC;
+explanation: Under MVCC snapshot isolation, a multi-metric analytical query reads one frozen transaction snapshot so active_subscribers + churned_subscribers always equals subscribers without blocking concurrent subscriber updates.
+---
+
+Multi-Version Concurrency Control (MVCC) gives analytical queries a single frozen snapshot of the table so counts and financial sums reconcile within the same query.
+
+Group `telco_customer_churn` into four `tenure_cohort` buckets:
+
+- `01_0-12m`: `tenure_months <= 12`
+- `02_13-24m`: `tenure_months BETWEEN 13 AND 24`
+- `03_25-48m`: `tenure_months BETWEEN 25 AND 48`
+- `04_49m+`: `tenure_months >= 49`
+
+Return `tenure_cohort`, `subscribers`, `active_subscribers`, `churned_subscribers`, `churn_pct` (`ROUND(100.0 * churned_subscribers / subscribers, 2)`), and `total_billed` (`ROUND(SUM(COALESCE(total_charges, 0.0)), 2)`), ordered by `tenure_cohort ASC`.

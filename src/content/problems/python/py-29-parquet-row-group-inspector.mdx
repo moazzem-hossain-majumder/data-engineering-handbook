@@ -1,0 +1,92 @@
+---
+id: py-29-parquet-row-group-inspector
+title: Inspect Parquet Row Group and Byte Metadata with PyArrow
+type: python
+difficulty: beginner
+module: file-formats-and-storage
+tags:
+  - parquet
+  - pyarrow
+  - metadata
+  - storage
+datasets:
+  - wikimedia_pageviews
+prompt: Implement inspect_parquet_metadata(parquet_path) using pyarrow.parquet.ParquetFile to summarize row count, row groups, columns, and compressed vs uncompressed column chunk bytes without reading row data.
+starterCode: |
+  import pyarrow.parquet as pq
+
+
+  def inspect_parquet_metadata(parquet_path: str) -> dict[str, int]:
+      # Open ParquetFile(parquet_path) and read footer metadata totals across row groups and columns
+      raise NotImplementedError
+hints:
+  - 'Open the file footer with pf = pq.ParquetFile(parquet_path) and inspect pf.metadata.'
+  - 'Read num_rows, num_row_groups, and num_columns directly from pf.metadata.'
+  - 'Sum col.total_compressed_size and col.total_uncompressed_size across range(meta.num_row_groups) and range(meta.num_columns).'
+solution: |
+  import pyarrow.parquet as pq
+
+
+  def inspect_parquet_metadata(parquet_path: str) -> dict[str, int]:
+      pf = pq.ParquetFile(parquet_path)
+      meta = pf.metadata
+      total_compressed = 0
+      total_uncompressed = 0
+
+      for rg_idx in range(meta.num_row_groups):
+          rg = meta.row_group(rg_idx)
+          for col_idx in range(meta.num_columns):
+              col = rg.column(col_idx)
+              total_compressed += int(col.total_compressed_size)
+              total_uncompressed += int(col.total_uncompressed_size)
+
+      return {
+          "num_rows": int(meta.num_rows),
+          "num_row_groups": int(meta.num_row_groups),
+          "num_columns": int(meta.num_columns),
+          "total_compressed_bytes": total_compressed,
+          "total_uncompressed_bytes": total_uncompressed,
+      }
+tests: |
+  import os
+  import tempfile
+  import pyarrow as pa
+  import pyarrow.parquet as pq
+
+
+  def test_wikimedia_pageviews_footer_metadata():
+      path = os.path.join(os.environ.get("DATA_DIR", "/data"), "wikimedia_pageviews.parquet")
+      stats = inspect_parquet_metadata(path)
+      assert stats == {
+          "num_rows": 25000,
+          "num_row_groups": 1,
+          "num_columns": 5,
+          "total_compressed_bytes": 256484,
+          "total_uncompressed_bytes": 440335,
+      }
+
+
+  def test_multi_row_group_parquet_summation():
+      table = pa.table({"id": list(range(250)), "tag": ["alpha"] * 250})
+      with tempfile.TemporaryDirectory() as tmpdir:
+          out = os.path.join(tmpdir, "multi.parquet")
+          pq.write_table(table, out, row_group_size=100, compression="zstd")
+          stats = inspect_parquet_metadata(out)
+          assert stats["num_rows"] == 250
+          assert stats["num_row_groups"] == 3
+          assert stats["num_columns"] == 2
+          assert 0 < stats["total_compressed_bytes"] < stats["total_uncompressed_bytes"]
+explanation: Reading ParquetFile.metadata inspects only the file footer, letting storage audits measure row-group layout and compression savings in O(1) I/O without scanning column pages.
+---
+
+Implement `inspect_parquet_metadata(parquet_path: str) -> dict[str, int]` using `pyarrow.parquet.ParquetFile`.
+
+Requirements:
+
+- Open `parquet_path` (`/data/wikimedia_pageviews.parquet` in the first check) with `pq.ParquetFile(parquet_path)` and inspect `pf.metadata`.
+- Return a dictionary with integer keys:
+  - `"num_rows"`: `meta.num_rows`
+  - `"num_row_groups"`: `meta.num_row_groups`
+  - `"num_columns"`: `meta.num_columns`
+  - `"total_compressed_bytes"`: sum of `total_compressed_size` across every column chunk in every row group
+  - `"total_uncompressed_bytes"`: sum of `total_uncompressed_size` across every column chunk in every row group

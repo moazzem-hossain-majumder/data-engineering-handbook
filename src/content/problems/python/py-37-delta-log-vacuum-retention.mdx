@@ -1,0 +1,131 @@
+---
+id: py-37-delta-log-vacuum-retention
+title: Identify Safe Delta Lake VACUUM Candidates Under Retention
+type: python
+difficulty: advanced
+module: warehouses-and-lakehouses
+tags:
+  - delta-lake
+  - vacuum
+  - transaction-log
+  - lakehouse
+prompt: Implement find_vacuum_candidates(commits, retention_hours, now_hours, untracked_files=None) to identify removed or untracked files older than the retention cutoff that are unreferenced by any retained snapshot.
+starterCode: |
+  def find_vacuum_candidates(
+      commits: list[dict[str, object]],
+      retention_hours: float,
+      now_hours: float,
+      untracked_files: list[tuple[str, float]] | None = None,
+  ) -> list[str]:
+      # Reconstruct active files per commit version, protect retained snapshots, and collect expired removals/orphans
+      raise NotImplementedError
+hints:
+  - 'Sort commits ascending by version (rejecting duplicate versions or negative retention_hours), and compute cutoff = now_hours - retention_hours.'
+  - 'Retained snapshots include the latest commit version plus every commit with timestamp_hours >= cutoff; collect the union of active files across all retained snapshots.'
+  - 'A file is safe for VACUUM if its latest removal timestamp (or untracked mtime_hours) is strictly less than cutoff and it is not in the retained active file set.'
+solution: |
+  def find_vacuum_candidates(
+      commits: list[dict[str, object]],
+      retention_hours: float,
+      now_hours: float,
+      untracked_files: list[tuple[str, float]] | None = None,
+  ) -> list[str]:
+      if isinstance(retention_hours, bool) or retention_hours < 0:
+          raise ValueError(f"retention_hours must be >= 0, got {retention_hours!r}")
+      if not commits:
+          return sorted(
+              path
+              for path, mtime in (untracked_files or [])
+              if mtime < (now_hours - retention_hours)
+          )
+
+      cutoff = float(now_hours) - float(retention_hours)
+      seen_versions: set[int] = set()
+      parsed_commits: list[tuple[int, float, list[str], list[str]]] = []
+
+      for c in commits:
+          ver = c["version"]
+          if isinstance(ver, bool) or not isinstance(ver, int):
+              raise ValueError(f"Invalid commit version: {ver!r}")
+          if ver in seen_versions:
+              raise ValueError(f"Duplicate commit version: {ver}")
+          seen_versions.add(ver)
+          ts = float(c["timestamp_hours"])
+          adds = [str(f) for f in (c.get("add_files") or [])]
+          removes = [str(f) for f in (c.get("remove_files") or [])]
+          parsed_commits.append((ver, ts, adds, removes))
+
+      parsed_commits.sort(key=lambda item: item[0])
+      latest_version = parsed_commits[-1][0]
+
+      active_files: set[str] = set()
+      retained_referenced: set[str] = set()
+      last_removed_at: dict[str, float] = {}
+      all_committed_files: set[str] = set()
+
+      for ver, ts, adds, removes in parsed_commits:
+          for f in adds:
+              active_files.add(f)
+              all_committed_files.add(f)
+          for f in removes:
+              active_files.discard(f)
+              last_removed_at[f] = ts
+              all_committed_files.add(f)
+
+          if ver == latest_version or ts >= cutoff:
+              retained_referenced.update(active_files)
+
+      candidates: set[str] = set()
+      for path, removed_ts in last_removed_at.items():
+          if removed_ts < cutoff and path not in retained_referenced:
+              candidates.add(path)
+
+      for path, mtime in (untracked_files or []):
+          if path not in all_committed_files and float(mtime) < cutoff:
+              candidates.add(path)
+
+      return sorted(candidates)
+tests: |
+  def test_protects_retained_snapshots_and_readded_files():
+      commits = [
+          {"version": 2, "timestamp_hours": 50.0, "add_files": ["f3.parquet", "f1.parquet"], "remove_files": ["f2.parquet"]},
+          {"version": 0, "timestamp_hours": 0.0, "add_files": ["f0.parquet", "f1.parquet"], "remove_files": []},
+          {"version": 1, "timestamp_hours": 10.0, "add_files": ["f2.parquet"], "remove_files": ["f0.parquet", "f1.parquet"]},
+      ]
+      # now=200, retention=168 -> cutoff=32.0
+      # v0 (0.0): expired; v1 (10.0): expired; v2 (50.0): retained (active: f1, f2 removed at 50>=32, f3)
+      # f0 removed at 10.0 < 32.0 and absent from v2 -> safe to vacuum
+      # f1 removed at 10.0 BUT re-added in retained v2 -> protected
+      # f2 removed at 50.0 >= 32.0 -> protected by retention window
+      orphans = [("tmp-orphan.parquet", 20.0), ("recent-upload.parquet", 190.0)]
+      res = find_vacuum_candidates(commits, retention_hours=168.0, now_hours=200.0, untracked_files=orphans)
+      assert res == ["f0.parquet", "tmp-orphan.parquet"]
+
+
+  def test_latest_snapshot_always_protected_even_when_old():
+      commits = [
+          {"version": 0, "timestamp_hours": 1.0, "add_files": ["old-live.parquet", "dead.parquet"], "remove_files": []},
+          {"version": 1, "timestamp_hours": 5.0, "add_files": [], "remove_files": ["dead.parquet"]},
+      ]
+      assert find_vacuum_candidates(commits, retention_hours=24.0, now_hours=500.0) == ["dead.parquet"]
+
+      raised = False
+      try:
+          find_vacuum_candidates(commits, retention_hours=-1.0, now_hours=500.0)
+      except ValueError:
+          raised = True
+      assert raised
+explanation: Delta Lake VACUUM must guard both the latest commit state and every snapshot inside the retention window, ensuring deleted or re-added files needed for active readers and time travel are never unlinked prematurely.
+---
+
+Implement `find_vacuum_candidates(commits: list[dict[str, object]], retention_hours: float, now_hours: float, untracked_files: list[tuple[str, float]] | None = None) -> list[str]`.
+
+Requirements:
+
+- Raise `ValueError` if `retention_hours < 0` or if `commits` contains duplicate or non-integer `"version"` values.
+- Compute `cutoff = now_hours - retention_hours`.
+- Sort commits ascending by `"version"` and replay `add_files` / `remove_files` to compute the active file set at each version.
+- A commit snapshot is retained if it is the highest `"version"` or if `timestamp_hours >= cutoff`.
+- Collect every file whose latest removal timestamp is strictly older than `cutoff` (`removed_ts < cutoff`) AND that is not present in the active file set of any retained snapshot.
+- Also include any `(path, mtime_hours)` in `untracked_files` that never appeared in `commits` and has `mtime_hours < cutoff`.
+- Return the sorted `list[str]` of unique file paths safe to delete via `VACUUM`.

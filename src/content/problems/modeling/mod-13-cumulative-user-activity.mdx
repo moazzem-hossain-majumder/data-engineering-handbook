@@ -1,0 +1,107 @@
+---
+id: mod-13-cumulative-user-activity
+title: Cumulative Daily Actor Activity and Retention State Table
+type: modeling
+difficulty: advanced
+module: data-modeling
+tags:
+  - cumulative-table
+  - retention
+  - arrays
+  - bitmask
+  - github-events
+dataset: github_events
+prompt: 'Design a cumulative daily actor activity table built from github_events that tracks active_days_history arrays, first_seen_date, last_seen_date, and daily retention state (new, retained, resurrected, churned) via a yesterday-today FULL OUTER JOIN pipeline.'
+starterCode: |
+  -- Grain: One row per (actor_id, snapshot_date)
+
+  CREATE TABLE actor_activity_cumulated (
+    actor_id BIGINT NOT NULL,
+    snapshot_date DATE NOT NULL,
+    ...
+  );
+
+  -- Incremental daily build combining yesterday's cumulated snapshot + today's daily aggregate:
+  WITH yesterday AS (...),
+       today AS (...)
+  SELECT ...
+  FROM yesterday y
+  FULL OUTER JOIN today t ON y.actor_id = t.actor_id;
+hints:
+  - 'Store active_days_history DATE[] (bounded to e.g. last 30 or 90 days) or a 32-bit integer datelist bitmask alongside first_seen_date and last_seen_date so DAU/WAU/MAU queries never scan historical event logs.'
+  - 'Use a FULL OUTER JOIN between yesterday (snapshot_date - 1) and today daily aggregated events on actor_id to propagate dormant actors forward while onboarding new actors.'
+  - 'Classify retention_state cleanly: new (no prior history, active today), retained (active today and active within prior window), resurrected (active today after prior inactivity gap), churned (inactive today crossing the churn cutoff).'
+solution: |
+  CREATE TABLE actor_activity_cumulated (
+    actor_id BIGINT NOT NULL,
+    actor_login VARCHAR(128) NOT NULL,
+    snapshot_date DATE NOT NULL,
+    is_active_today BOOLEAN NOT NULL,
+    daily_event_count BIGINT NOT NULL DEFAULT 0,
+    active_days_history DATE[] NOT NULL,       -- sorted recent active dates (capped at 90d window)
+    activity_datelist_30d INTEGER NOT NULL,    -- 30-bit integer bitmask for instant WAU/MAU bit_count
+    first_seen_date DATE NOT NULL,
+    last_seen_date DATE NOT NULL,
+    days_since_last_active INTEGER NOT NULL,
+    retention_state VARCHAR(16) NOT NULL,      -- 'new' | 'retained' | 'resurrected' | 'churned' | 'stale'
+    PRIMARY KEY (actor_id, snapshot_date)
+  );
+
+  -- Daily Incremental Cumulative Pipeline (for target :run_date)
+  WITH yesterday AS (
+    SELECT *
+    FROM actor_activity_cumulated
+    WHERE snapshot_date = CAST(:run_date AS DATE) - INTERVAL '1 day'
+  ),
+  today AS (
+    SELECT
+      actor_id,
+      MAX(actor_login) AS actor_login,
+      CAST(:run_date AS DATE) AS event_date,
+      COUNT(*) AS daily_event_count
+    FROM github_events
+    WHERE CAST(created_at AS DATE) = CAST(:run_date AS DATE)
+    GROUP BY actor_id
+  )
+  INSERT INTO actor_activity_cumulated
+  SELECT
+    COALESCE(t.actor_id, y.actor_id) AS actor_id,
+    COALESCE(t.actor_login, y.actor_login) AS actor_login,
+    CAST(:run_date AS DATE) AS snapshot_date,
+    (t.actor_id IS NOT NULL) AS is_active_today,
+    COALESCE(t.daily_event_count, 0) AS daily_event_count,
+    CASE
+      WHEN y.actor_id IS NULL THEN ARRAY[CAST(:run_date AS DATE)]
+      WHEN t.actor_id IS NULL THEN list_filter(y.active_days_history, d -> d >= CAST(:run_date AS DATE) - INTERVAL '89 days')
+      ELSE list_prepend(CAST(:run_date AS DATE), list_filter(y.active_days_history, d -> d >= CAST(:run_date AS DATE) - INTERVAL '89 days'))
+    END AS active_days_history,
+    -- Shift 30-day bitmask left by 1 bit and set lowest bit if active today:
+    ((COALESCE(y.activity_datelist_30d, 0) << 1) & ((1 << 30) - 1))
+      | CASE WHEN t.actor_id IS NOT NULL THEN 1 ELSE 0 END AS activity_datelist_30d,
+    COALESCE(y.first_seen_date, t.event_date) AS first_seen_date,
+    COALESCE(t.event_date, y.last_seen_date) AS last_seen_date,
+    CASE
+      WHEN t.actor_id IS NOT NULL THEN 0
+      ELSE CAST(:run_date AS DATE) - y.last_seen_date
+    END AS days_since_last_active,
+    CASE
+      WHEN y.actor_id IS NULL AND t.actor_id IS NOT NULL THEN 'new'
+      WHEN t.actor_id IS NOT NULL AND y.days_since_last_active < 7 THEN 'retained'
+      WHEN t.actor_id IS NOT NULL AND y.days_since_last_active >= 7 THEN 'resurrected'
+      WHEN t.actor_id IS NULL AND (CAST(:run_date AS DATE) - y.last_seen_date) = 7 THEN 'churned'
+      ELSE 'stale'
+    END AS retention_state
+  FROM yesterday y
+  FULL OUTER JOIN today t
+    ON y.actor_id = t.actor_id;
+rubric:
+  - 'Declares exact (actor_id, snapshot_date) grain with active_days_history array, first_seen_date, and last_seen_date.'
+  - 'Uses a yesterday-to-today FULL OUTER JOIN incremental pipeline avoiding full multi-month event log rescans.'
+  - 'Classifies all four required retention lifecycle states (new, retained, resurrected, churned) explicitly without overlapping conditions.'
+  - 'Caps array history window (or maintains a compact bitmask) so per-row storage stays bounded over multi-year operation.'
+explanation: 'Cumulative table design converts expensive 30-day or 90-day sliding-window GROUP BY scans over billions of raw github_events into a single-day incremental FULL OUTER JOIN against yesterday snapshot. Bounding active_days_history to a rolling window (or compact bitmask) keeps row widths predictable while answering DAU, WAU, MAU, and cohort retention in O(1) per actor.'
+---
+
+Product analysts studying developer engagement in `github_events` want daily counts of **new**, **retained**, **resurrected**, and **churned** actors alongside 7-day and 30-day active metrics without re-scanning 90 days of raw event logs every morning.
+
+Design the cumulative table `actor_activity_cumulated` and the incremental SQL pipeline that maintains `active_days_history`, `first_seen_date`, `last_seen_date`, and `retention_state`.

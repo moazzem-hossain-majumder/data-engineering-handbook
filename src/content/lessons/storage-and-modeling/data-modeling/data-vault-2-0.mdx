@@ -1,0 +1,268 @@
+---
+title: Data Vault 2.0 Architecture
+description: Decouple business keys, relationships, and auditable history using Data Vault 2.0 Hubs, Links, Satellites, deterministic hash keys, and downstream Kimball marts.
+track: storage-and-modeling
+module: data-modeling
+moduleNumber: 7
+order: 6
+difficulty: advanced
+estimatedMinutes: 20
+prerequisites:
+  - kimball-dimensional-modeling
+tags:
+  - data-vault
+  - hubs
+  - links
+  - satellites
+  - hash-keys
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Imagine merging customer records from three acquired companies (CRM, billing, and mobile app) under strict financial audit rules. An enterprise Kimball star schema breaks whenever upstream business definitions keep shifting or two systems use conflicting integer sequence IDs (`customer_id = 42`). Data Vault 2.0 introduces an insert-only, hash-keyed integration layer between raw staging and business-facing Kimball marts so parallel ingestion loads scale cleanly without losing audit lineage.
+
+## Core idea
+
+Data Vault 2.0 decomposes the enterprise integration layer (**Raw Vault**) into three strictly separated entity types:
+
+1. **Hubs (`hub_*`):** Store unique business keys (`bk_customer_id`) and nothing else except metadata: a deterministic hash key (`hk_customer = MD5(bk)` or `SHA256`), `load_dts`, and `record_source`. Hubs never store descriptive attributes or foreign keys.
+2. **Links (`link_*`):** Capture many-to-many associations and transactions (`link_customer_order`) by storing a link hash key plus the participating Hub hash keys (`hk_customer`, `hk_order`), `load_dts`, and `record_source`. Even if an order-to-customer relationship starts 1-to-N and becomes N-to-N later, the Link structure absorbs it without schema rewrites.
+3. **Satellites (`sat_*`):** Hold all descriptive, time-varying attributes attached to either a Hub or a Link, keyed by `(hk, load_dts)` plus a `hash_diff` digest over the descriptive columns. Whenever incoming attributes match the latest `hash_diff`, nothing is written; whenever attributes change, a brand-new row is appended (**insert-only** history).
+
+Why **deterministic hash keys** matter in Data Vault 2.0: computing `MD5(UPPER(TRIM(bk)))` in parallel across distributed workers eliminates sequential surrogate-key lookups (`MAX(sk) + 1`), allowing Hubs, Links, and Satellites to load **concurrently in parallel** from staging.
+
+```mermaid
+flowchart LR
+  HubC["hub_customer (hk_customer, bk_customer_id)"] --- LinkCO["link_customer_order (lk_customer_order, hk_customer, hk_order)"]
+  HubO["hub_order (hk_order, bk_invoice_id)"] --- LinkCO
+  HubC --- SatC["sat_customer_profile (hk_customer, load_dts, hash_diff, country)"]
+  LinkCO --- SatO["sat_order_amounts (lk_customer_order, load_dts, total)"]
+```
+
+**When Data Vault pays off vs. Kimball:** Data Vault shines in regulated, multi-source enterprises (banking, healthcare, insurance) needing full historical auditability and parallel source onboarding, feeding downstream **Information Marts** (Kimball star views). To avoid slow multi-way Satellite joins at query time, teams introduce a **Business Vault** layer containing **Point-in-Time (PIT)** tables (pre-joined snapshot pointers mapping each Hub key and reporting date to the active `load_dts` across multiple Satellites) and **Bridge** tables across Links. For a smaller product team with one or two clean OLTP sources, building Data Vault adds excessive join tax; go straight to Kimball star schemas.
+
+## Worked example
+
+Let's project `retail_customers` and `retail_orders` into a Data Vault 2.0 core (`hub_customer`, `sat_customer_profile`, `link_customer_order`) inside DuckDB using `md5()` deterministic hash keys and `hash_diff`, then query across the vault to verify an Information Mart country rollup:
+
+```sql
+WITH hub_customer AS (
+  SELECT DISTINCT
+    md5(CAST(customer_id AS VARCHAR)) AS hk_customer,
+    customer_id AS bk_customer_id,
+    TIMESTAMP '2026-11-28 00:00:00' AS load_dts,
+    'chinook.retail_customers' AS record_source
+  FROM retail_customers
+),
+sat_customer_profile AS (
+  SELECT
+    md5(CAST(customer_id AS VARCHAR)) AS hk_customer,
+    md5(concat_ws('|', first_name, last_name, COALESCE(city, ''), country)) AS hash_diff,
+    country,
+    TIMESTAMP '2026-11-28 00:00:00' AS load_dts
+  FROM retail_customers
+),
+link_customer_order AS (
+  SELECT
+    md5(concat_ws('|', CAST(customer_id AS VARCHAR), CAST(invoice_id AS VARCHAR))) AS lk_customer_order,
+    md5(CAST(customer_id AS VARCHAR)) AS hk_customer,
+    total
+  FROM retail_orders
+)
+SELECT
+  s.country,
+  COUNT(DISTINCT h.hk_customer) AS hub_customers,
+  COUNT(l.lk_customer_order) AS linked_orders,
+  ROUND(SUM(l.total), 2) AS total_spend
+FROM hub_customer h
+JOIN sat_customer_profile s ON h.hk_customer = s.hk_customer
+JOIN link_customer_order l ON h.hk_customer = l.hk_customer
+GROUP BY s.country
+ORDER BY total_spend DESC
+LIMIT 5;
+```
+
+DuckDB output:
+
+```text
+country | hub_customers | linked_orders | total_spend
+--------+---------------+---------------+------------
+USA     |            13 |            91 |      523.06
+Canada  |             8 |            56 |      303.96
+France  |             5 |            35 |      195.10
+Brazil  |             5 |            35 |      190.10
+Germany |             4 |            28 |      156.48
+```
+
+Key lines explained:
+
+- `md5(CAST(customer_id AS VARCHAR))`: produces identical 128-bit `hk_customer` digests in every worker loading `hub_customer`, `sat_customer_profile`, and `link_customer_order` independently with zero coordination locks.
+- `md5(concat_ws('|', ...)) AS hash_diff`: lets incremental Satellite loaders check `incoming.hash_diff != latest_sat.hash_diff` in one comparison instead of checking twenty individual nullable columns.
+- `link_customer_order`: links keys symmetrically so changing cardinality from 1-to-N to N-to-N later requires zero `ALTER TABLE` migrations.
+
+## Common mistakes
+
+- **Exposing raw Data Vault Hubs, Links, and Satellites straight to BI dashboards:** Symptom: analysts have to write five-way joins with `ROW_NUMBER()` deduplication across Satellites for every chart, destroying query speed and user trust. Fix: materialize **Point-in-Time (PIT)** / **Bridge** helper tables and Kimball **Information Marts** on top of the Raw Vault.
+- **Putting foreign keys directly inside a Hub or Satellite:** Symptom: storing `hk_order` inside `sat_customer_profile` couples independent entities and breaks parallel Satellite loads. Fix: model _every_ entity relationship exclusively through a Link table.
+- **Hashing un-normalized business keys without collision separators or NULL handling:** Symptom: `concat(a, b)` hashes `'12' + '3'` identically to `'1' + '23'`, and NULL columns collapse `concat()` to `NULL` in some SQL dialects. Fix: standardize keys with `UPPER(TRIM(...))`, explicit delimiters (`concat_ws('|', ...)`), and sentinel `COALESCE(col, '')` defaults before hashing.
+- **Updating Satellite rows in place (`UPDATE sat SET ...`):** Symptom: overwriting rows in Raw Vault violates insert-only auditability and corrupts historical replay. Fix: keep Raw Vault strictly append-only; use `load_dts` ordering (or PIT tables) to resolve current state at query time.
+
+## Practice
+
+Model Data Vault 2.0 structures and downstream Kimball customer summaries in these exercises:
+
+- <a href={withBase('/problems/mod-12-data-vault-retail-core/')}>Model a Data Vault 2.0 Core for Retail Orders</a>: decompose customers, orders, and tracks into Hubs, Links, and Satellites.
+- <a href={withBase('/problems/sql-78-retail-dim-customer-lifetime-spend/')}>Build a Kimball Customer Lifetime Spend Mart</a>: roll up customer order facts into a consumption-ready dimension view.
+- <a href={withBase('/problems/sql-82-retail-conformed-country-geo-bridge/')}>Reconcile Conformed Country Geography Across Tables</a>: standardize business-key geography joins across customer and
+  invoice records.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="modeling-data-vault-2"
+  questions={[
+    {
+      id: 'q1-dv-hash-keys',
+      prompt: 'Why did Data Vault 2.0 replace sequential integer surrogate keys (Data Vault 1.0) with deterministic hash keys?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Hash keys take fewer bytes than 32-bit integers.',
+          explanation: 'MD5 (16 bytes) and SHA256 (32 bytes) are actually wider than 4-byte or 8-byte integers.',
+        },
+        {
+          label: 'B',
+          text: 'Every table can compute identical Hub and Link keys independently in parallel without waiting for parent Hub sequence lookups.',
+          explanation: 'Deterministic hashing eliminates sequential load dependencies across Hubs, Links, and Satellites.',
+        },
+        {
+          label: 'C',
+          text: 'Hashes encrypt PII irreversibly for GDPR compliance.',
+          explanation: 'Fast unsalted MD5/SHA256 over low-entropy IDs is not a security encryption mechanism.',
+        },
+        {
+          label: 'D',
+          text: 'SQL databases cannot join on BIGINT columns.',
+          explanation: 'SQL engines join BIGINTs natively.',
+        },
+      ],
+    },
+    {
+      id: 'q2-dv-satellite-role',
+      prompt: 'Which Data Vault 2.0 structure stores descriptive attributes and insert-only change history?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Hub',
+          explanation: 'Hubs store only unique business keys, hash keys, load_dts, and record_source.',
+        },
+        {
+          label: 'B',
+          text: 'Link',
+          explanation: 'Links capture relationships between Hub keys.',
+        },
+        {
+          label: 'C',
+          text: 'Satellite',
+          explanation: 'Satellites store descriptive attributes keyed by (hk, load_dts) and use hash_diff to append only changed versions.',
+        },
+        {
+          label: 'D',
+          text: 'PIT table',
+          explanation: 'PIT tables are Business Vault performance indexes storing snapshot pointers across Satellites, not the primary descriptive storage.',
+        },
+      ],
+    },
+    {
+      id: 'q3-dv-hash-diff',
+      prompt: 'What role does hash_diff serve when loading a Satellite?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'A single digest over all descriptive columns so incremental loads skip unchanged rows without comparing every column individually.',
+          explanation: 'Comparing incoming.hash_diff against the latest stored hash_diff detects attribute changes in one check.',
+        },
+        {
+          label: 'B',
+          text: 'It serves as the primary key of the Hub table.',
+          explanation: 'Hubs are keyed by the business-key hash hk_*, not hash_diff.',
+        },
+        {
+          label: 'C',
+          text: 'It compresses Parquet row groups automatically.',
+          explanation: 'hash_diff is a change-detection column, not a storage codec.',
+        },
+        {
+          label: 'D',
+          text: 'It removes the need for load_dts.',
+          explanation: 'load_dts remains essential to order Satellite history chronologically.',
+        },
+      ],
+    },
+    {
+      id: 'q4-dv-vs-kimball',
+      prompt: 'When should a team choose Kimball star schemas directly instead of introducing a Data Vault 2.0 Raw Vault?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'When integrating 20 legacy ERPs with conflicting keys and strict regulatory lineage.',
+          explanation: 'Multi-source enterprise compliance is Data Vault sweet spot.',
+        },
+        {
+          label: 'B',
+          text: 'When BI tools forbid star joins.',
+          explanation: 'BI tools thrive on Kimball star schemas.',
+        },
+        {
+          label: 'C',
+          text: 'Never; every warehouse requires a Data Vault layer.',
+          explanation: 'Data Vault adds significant modeling and join overhead when unnecessary.',
+        },
+        {
+          label: 'D',
+          text: 'When a focused team has one or two stable operational sources and prioritizes fast BI delivery without multi-source key integration.',
+          explanation: 'Kimball star schemas avoid the extra Raw Vault join layer when enterprise key integration is unnecessary.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (parallel loading without surrogate-key lookups), 2-C (Satellites store descriptive history), 3-A (single-column
+    change detection), 4-D (Kimball directly fits simpler source landscapes).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Data Vault Alliance: Data Vault 2.0 Overview',
+      url: 'https://datavaultalliance.com/news/data-vault-2-0-overview/',
+      note: 'Core architecture guide detailing Hubs, Links, Satellites, hash keys, and Business Vault.',
+    },
+    {
+      title: 'AutomateDV (formerly dbtvault) Documentation',
+      url: 'https://automate-dv.readthedocs.io/en/latest/',
+      note: 'Open-source SQL templates generating Data Vault 2.0 Hubs, Links, Satellites, and PIT tables in dbt.',
+    },
+    {
+      title: 'data-engineering-community/data-engineering-wiki: Data Vault',
+      url: 'https://github.com/data-engineering-community/data-engineering-wiki',
+      note: 'Side-by-side tradeoffs comparing Data Vault 2.0 against Kimball and One Big Table.',
+    },
+  ]}
+/>

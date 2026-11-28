@@ -1,0 +1,123 @@
+---
+id: sql-95-world-bank-gold-income-tier-benchmark
+title: Gold Peer Benchmark Within World Bank Income Tiers
+type: sql
+difficulty: intermediate
+module: warehouses-and-lakehouses
+tags:
+  - gold-mart
+  - window-functions
+  - world-bank
+datasets:
+  - world_bank_indicators
+prompt: 'Build a Gold peer-benchmark table over world_bank_indicators for year = 2022 (filtering WHERE gdp_usd IS NOT NULL AND internet_users_pct IS NOT NULL AND population > 0). Compute each income_group average internet_users_pct using AVG(internet_users_pct) OVER (PARTITION BY income_group), compute diff_pp = ROUND(internet_users_pct - tier_avg, 2), and rank countries within each income_group by diff_pp DESC, country_code ASC. Return the top 3 countries per income_group: income_group, tier_rank, country_code, country_name, internet_users_pct, tier_avg_internet_pct (ROUND(tier_avg, 2)), and diff_pp, ordered by income_group ASC, tier_rank ASC.'
+starterCode: |
+  WITH benchmarks AS (
+    SELECT
+      income_group,
+      country_code,
+      country_name,
+      internet_users_pct,
+      AVG(internet_users_pct) OVER (PARTITION BY income_group) AS raw_tier_avg
+    FROM world_bank_indicators
+    WHERE year = 2022
+      AND gdp_usd IS NOT NULL
+      AND internet_users_pct IS NOT NULL
+      AND population > 0
+  )
+  -- Rank within income_group by (internet_users_pct - raw_tier_avg) DESC, country_code ASC and keep top 3 per tier
+  SELECT * FROM benchmarks LIMIT 10;
+hints:
+  - 'Compute ROW_NUMBER() OVER (PARTITION BY income_group ORDER BY (internet_users_pct - raw_tier_avg) DESC, country_code ASC) AS tier_rank.'
+  - 'Round raw_tier_avg to 2 decimals as tier_avg_internet_pct and ROUND(internet_users_pct - raw_tier_avg, 2) as diff_pp.'
+  - 'Filter WHERE tier_rank <= 3 and order by income_group ASC, tier_rank ASC.'
+expectedQuery: |
+  WITH benchmarks AS (
+    SELECT
+      income_group,
+      country_code,
+      country_name,
+      internet_users_pct,
+      AVG(internet_users_pct) OVER (PARTITION BY income_group) AS raw_tier_avg
+    FROM world_bank_indicators
+    WHERE year = 2022
+      AND gdp_usd IS NOT NULL
+      AND internet_users_pct IS NOT NULL
+      AND population > 0
+  ),
+  ranked AS (
+    SELECT
+      income_group,
+      ROW_NUMBER() OVER (
+        PARTITION BY income_group
+        ORDER BY (internet_users_pct - raw_tier_avg) DESC, country_code ASC
+      ) AS tier_rank,
+      country_code,
+      country_name,
+      ROUND(internet_users_pct, 2) AS internet_users_pct,
+      ROUND(raw_tier_avg, 2) AS tier_avg_internet_pct,
+      ROUND(internet_users_pct - raw_tier_avg, 2) AS diff_pp
+    FROM benchmarks
+  )
+  SELECT
+    income_group,
+    tier_rank,
+    country_code,
+    country_name,
+    internet_users_pct,
+    tier_avg_internet_pct,
+    diff_pp
+  FROM ranked
+  WHERE tier_rank <= 3
+  ORDER BY income_group ASC, tier_rank ASC;
+orderByMatters: true
+solution: |
+  WITH benchmarks AS (
+    SELECT
+      income_group,
+      country_code,
+      country_name,
+      internet_users_pct,
+      AVG(internet_users_pct) OVER (PARTITION BY income_group) AS raw_tier_avg
+    FROM world_bank_indicators
+    WHERE year = 2022
+      AND gdp_usd IS NOT NULL
+      AND internet_users_pct IS NOT NULL
+      AND population > 0
+  ),
+  ranked AS (
+    SELECT
+      income_group,
+      ROW_NUMBER() OVER (
+        PARTITION BY income_group
+        ORDER BY (internet_users_pct - raw_tier_avg) DESC, country_code ASC
+      ) AS tier_rank,
+      country_code,
+      country_name,
+      ROUND(internet_users_pct, 2) AS internet_users_pct,
+      ROUND(raw_tier_avg, 2) AS tier_avg_internet_pct,
+      ROUND(internet_users_pct - raw_tier_avg, 2) AS diff_pp
+    FROM benchmarks
+  )
+  SELECT
+    income_group,
+    tier_rank,
+    country_code,
+    country_name,
+    internet_users_pct,
+    tier_avg_internet_pct,
+    diff_pp
+  FROM ranked
+  WHERE tier_rank <= 3
+  ORDER BY income_group ASC, tier_rank ASC;
+explanation: Windowed peer benchmarks compute group baselines inline without self-joins, surfacing relative outperformers within each income tier cleanly in a single Gold model.
+---
+
+Gold analytical tables frequently pair entity KPIs against peer-group baselines computed with window functions rather than expensive self-joins.
+
+Filter `world_bank_indicators` to `year = 2022` with `gdp_usd IS NOT NULL`, `internet_users_pct IS NOT NULL`, and `population > 0`:
+
+1. Compute each `income_group` mean `internet_users_pct` using a window `AVG(...) OVER (PARTITION BY income_group)`.
+2. Rank countries within each `income_group` by `(internet_users_pct - raw_tier_avg) DESC, country_code ASC` and keep the top 3 per tier.
+
+Return `income_group`, `tier_rank`, `country_code`, `country_name`, `internet_users_pct`, `tier_avg_internet_pct`, and `diff_pp`, ordered by `income_group ASC, tier_rank ASC`.

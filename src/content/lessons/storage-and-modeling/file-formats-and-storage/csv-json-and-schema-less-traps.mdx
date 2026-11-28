@@ -1,0 +1,281 @@
+---
+title: CSV, JSON, and Schema-Less Storage Traps
+description: Avoid delimiter breakage, NULL ambiguity, type inference drift, and row-bloating JSON keys by understanding why text formats fail as analytical storage.
+track: storage-and-modeling
+module: file-formats-and-storage
+moduleNumber: 6
+order: 1
+difficulty: beginner
+estimatedMinutes: 15
+prerequisites:
+  - sql-in-depth
+tags:
+  - csv
+  - json
+  - ndjson
+  - schema-drift
+  - serialization
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+A third-party vendor drops a daily 4 GB `.csv` file into object storage. On Tuesday, a customer enters a shipping note containing an embedded comma and a literal newline inside quotes; your naive `split(",")` parser shifts columns sideways, while Spark refuses to split the file across workers safely. Meanwhile, an API collector saves raw JSON arrays whose keys repeat millions of times, swelling a 40 MB binary dataset past 310 MB and blowing up downstream warehouse loads whenever one optional key shifts from integer to string. Text formats feel convenient to inspect with `head`, yet they introduce silent data corruption at scale.
+
+## Core idea
+
+Text exchange formats store values as human-readable characters without enforcing schemas or type boundaries on write:
+
+- **CSV pitfalls:** CSV has no standard schema header or native type system. Is `00412` a string zip code or integer `412`? Does `""`, `NULL`, `\N`, or `"NA"` represent SQL `NULL`? In `telco_customer_churn`, blank strings in `TotalCharges` represent missing values for brand-new zero-tenure customers. Furthermore, multi-line quoted text fields defeat parallel byte-offset splitting because a worker jumping into the middle of a file cannot tell whether a newline sits inside or outside double quotes.
+- **JSON arrays vs. NDJSON:** A single giant `[ {...}, {...} ]` JSON array cannot be streamed incrementally by standard `json.load()` without parsing the entire tree into RAM. **NDJSON** (Newline-Delimited JSON, or JSON Lines) places one standalone JSON object per line so Unix pipes, generators, and distributed readers can split and stream line by line.
+- **Schema-on-read drift and key bloat:** JSON embeds field names (`"event_type": "PushEvent"`) inside every single row. On sparse event payloads (such as GitHub webhook events where `payload_action`, `org_login`, and `ref_type` appear only on specific event subtypes), text serialization wastes huge disk space repeating keys while upstream API updates silently rename columns or mix `"42"` strings with `42` integers.
+
+```mermaid
+flowchart LR
+  Raw["Text Source (CSV / NDJSON)"] -->|"Unquoted commas, blank NULLs, repeated keys"| Parse["Schema-on-Read Parser"]
+  Parse -->|"Type inference mismatch (00412 -> 412)"| Drift["Broken Downstream Casts"]
+  Parse -->|"Explicit schema + binary columnar cast"| Parquet["Typed Parquet Storage (ZSTD)"]
+```
+
+Text formats belong only at external human or legacy HTTP boundaries; internal analytical pipelines should validate schemas early and land typed binary formats (Avro for row streams, Parquet for analytics).
+
+## Worked example
+
+First, quantify sparse schema-less field density across real `github_events` records in DuckDB. Because different GitHub webhook event types populate completely different payload attributes, flattening all events into one table creates massive `NULL` sparsity:
+
+```sql
+SELECT
+  event_type,
+  COUNT(*) AS event_rows,
+  ROUND(100.0 * COUNT(*) FILTER (WHERE payload_action IS NULL) / COUNT(*), 1) AS null_action_pct,
+  ROUND(100.0 * COUNT(*) FILTER (WHERE org_login IS NULL) / COUNT(*), 1) AS null_org_pct,
+  ROUND(100.0 * COUNT(*) FILTER (WHERE ref_type IS NULL) / COUNT(*), 1) AS null_ref_pct
+FROM github_events
+GROUP BY event_type
+ORDER BY event_rows DESC
+LIMIT 6;
+```
+
+Running this query exposes the asymmetric sparse structure across the top six event types:
+
+```text
+event_type        | event_rows | null_action_pct | null_org_pct | null_ref_pct
+------------------+------------+-----------------+--------------+-------------
+PushEvent         |      12710 |           100.0 |         84.4 |        100.0
+CreateEvent       |       2146 |           100.0 |         78.7 |          0.0
+PullRequestEvent  |       1347 |             0.0 |         49.4 |        100.0
+IssueCommentEvent |        867 |             0.0 |         29.1 |        100.0
+WatchEvent        |        747 |             0.0 |         62.2 |        100.0
+DeleteEvent       |        610 |           100.0 |         45.6 |          0.0
+```
+
+Next, serialize the first 1,000 rows from `github_events.parquet` into CSV, NDJSON, and Zstd Parquet inside a temporary directory to measure the exact byte cost of repeating JSON keys and text strings:
+
+```python
+import csv
+import json
+import os
+import tempfile
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+data_dir = os.environ.get("DATA_DIR", "public/data")
+rows = pq.read_table(os.path.join(data_dir, "github_events.parquet")).slice(0, 1000).to_pylist()
+fields = list(rows[0].keys())
+
+with tempfile.TemporaryDirectory() as tmp:
+    csv_path = os.path.join(tmp, "events.csv")
+    ndjson_path = os.path.join(tmp, "events.ndjson")
+    pq_path = os.path.join(tmp, "events.parquet")
+
+    with open(csv_path, "w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(rows)
+
+    with open(ndjson_path, "w", encoding="utf-8") as fh:
+        for row in rows:
+            fh.write(json.dumps(row, default=str) + "\n")
+
+    pq.write_table(pa.Table.from_pylist(rows), pq_path, compression="ZSTD")
+
+    print(f"CSV bytes:     {os.path.getsize(csv_path)}")
+    print(f"NDJSON bytes:  {os.path.getsize(ndjson_path)}")
+    print(f"Parquet bytes: {os.path.getsize(pq_path)}")
+```
+
+Measured output against `public/data/github_events.parquet`:
+
+```text
+CSV bytes:     114956
+NDJSON bytes:  312996
+Parquet bytes: 40176
+```
+
+For just 1,000 rows, NDJSON occupies `312,996` bytes (`7.8x` larger than compressed Parquet at `40,176` bytes), and CSV still consumes `2.86x` more bytes while losing column types (`int64`, `bool`, `timestamp`) and distinguishing neither `None` nor empty strings `""`.
+
+## Common mistakes
+
+- **Parsing CSV files with `line.split(",")` instead of an RFC 4180 CSV parser:** Symptom: fields containing commas inside quotes (like `"Austin, TX"` or track titles) shift every subsequent column one position right. Fix: always use Python's `csv` module (`newline=""`), DuckDB's `read_csv`, or PyArrow's CSV reader with explicit quoting rules.
+- **Letting readers infer CSV column types automatically on sample slices:** Symptom: DuckDB or Pandas scans the first 1,000 rows of zip codes (`"10001"`), infers `INTEGER`, and fails mid-file on `"02139"` or drops leading zeros permanently. Fix: pass explicit `dtypes` / `columns` schemas at read time instead of relying on sampling heuristics.
+- **Treating `"NULL"`, `""`, and `"NA"` inconsistently on ingestion:** Symptom: numeric casts crash on `"NA"` strings or treat missing strings as valid category values. Fix: specify `nullstr=['', 'NA', 'NULL', '\\N']` explicitly when loading raw text files.
+- **Landing multi-gigabyte JSON exports as one top-level `[...]` array:** Symptom: downstream Python loaders OOM trying to parse the closing `]` before yielding row 1. Fix: write or convert raw JSON arrays into line-delimited NDJSON so every consumer streams cleanly.
+
+## Practice
+
+Inspect sparse schema-less NULL density, explore Parquet row groups, and audit byte footprints across formats:
+
+- <a href={withBase('/problems/sql-74-github-sparse-column-null-density/')}>Measure Sparse Column NULL Density Across GitHub Events</a>: quantify missing optional fields across heterogeneous JSON
+  event types.
+- <a href={withBase('/problems/py-29-parquet-row-group-inspector/')}>Inspect Parquet Row Groups and Schema Metadata</a>: contrast typed Parquet column storage against raw text dumps.
+- <a href={withBase('/problems/sql-72-retail-track-byte-footprint-by-media/')}>Analyze Retail Track Byte Footprint by Media Format</a>: aggregate exact media storage scales across `retail_tracks`.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="fmt-csv-json-traps"
+  questions={[
+    {
+      id: 'q1-ndjson-vs-json-array',
+      prompt: 'Why do data ingestion pipelines prefer NDJSON (JSON Lines) over a single top-level JSON array [...]?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'NDJSON enforces strict binary integer types automatically.',
+          explanation: 'NDJSON is still plain UTF-8 text; it solves streaming and splittability, not binary typing.',
+        },
+        {
+          label: 'B',
+          text: 'Each line is an independent JSON object, allowing line-by-line streaming and parallel chunk splitting without loading the whole file.',
+          explanation: 'A top-level array requires matching outer brackets across the entire file.',
+        },
+        {
+          label: 'C',
+          text: 'NDJSON removes field names from every row.',
+          explanation: 'Each NDJSON line still repeats every field key as text.',
+        },
+        {
+          label: 'D',
+          text: 'NDJSON compresses better than Zstd Parquet.',
+          explanation: 'Uncompressed NDJSON is many times larger than columnar Parquet.',
+        },
+      ],
+    },
+    {
+      id: 'q2-csv-splittability',
+      prompt: 'What prevents a distributed engine from blindly splitting a large multi-line CSV file at arbitrary 128 MB byte offsets?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'CSV files lack UTF-8 support.',
+          explanation: 'CSV supports UTF-8 encoding.',
+        },
+        {
+          label: 'B',
+          text: 'CSV files cannot exceed 2 GB on Linux.',
+          explanation: 'Modern filesystems handle multi-terabyte CSV files.',
+        },
+        {
+          label: 'C',
+          text: 'A newline byte inside a double-quoted field looks identical to a row separator unless parsed from the start of the file.',
+          explanation: 'Without scanning from byte 0 or disallowing multi-line quotes, byte offsets risk splitting inside a quoted string.',
+        },
+        {
+          label: 'D',
+          text: 'CSV headers always live at the bottom of the file.',
+          explanation: 'Headers sit on line 1, while Parquet puts metadata in the footer.',
+        },
+      ],
+    },
+    {
+      id: 'q3-type-inference-trap',
+      prompt: 'What fails when a pipeline leaves CSV type inference automatic on a column holding US postal codes (e.g., 02139, 94105)?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'The reader infers INTEGER and strips leading zeros (02139 becomes 2139), or crashes if a later row contains a hyphenated or alphanumeric postal code.',
+          explanation: 'Always specify explicit VARCHAR/STRING column schemas for identifier and code fields.',
+        },
+        {
+          label: 'B',
+          text: 'DuckDB converts the CSV into Avro automatically.',
+          explanation: 'Readers return typed tables in memory without rewriting source files.',
+        },
+        {
+          label: 'C',
+          text: 'Zero-padded strings sort identically to integers.',
+          explanation: 'Stripping leading zeros alters exact string values and breaks downstream joins.',
+        },
+        {
+          label: 'D',
+          text: 'CSV readers treat all columns as booleans by default.',
+          explanation: 'Readers inspect sample rows to guess integers, floats, dates, or strings.',
+        },
+      ],
+    },
+    {
+      id: 'q4-json-key-bloat',
+      prompt: 'Why did 1,000 rows of github_events expand to 312,996 bytes in NDJSON vs. 40,176 bytes in Parquet?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Parquet drops all NULL columns from the schema permanently.',
+          explanation: 'Parquet preserves nullable columns with compact bit-packed definition levels.',
+        },
+        {
+          label: 'B',
+          text: 'NDJSON duplicates every row twice by spec.',
+          explanation: 'Each row appears once; overhead comes from repeating keys and text formatting.',
+        },
+        {
+          label: 'C',
+          text: 'JSON encodes integers as 64-byte strings.',
+          explanation: 'Integers render as ASCII digits, while repeated field names dominate payload bytes.',
+        },
+        {
+          label: 'D',
+          text: 'NDJSON repeats every field name on every single row as UTF-8 text, whereas Parquet stores the schema once in the footer and encodes column vectors compactly.',
+          explanation: 'Separating schema metadata from binary column values cuts size nearly 8x here.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (NDJSON streams line by line), 2-C (embedded quoted newlines break arbitrary byte splits), 3-A (automatic integer
+    inference strips leading zeros on postal codes), 4-D (JSON repeats field names on every record).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'RFC 4180: Common Format and MIME Type for Comma-Separated Values (CSV)',
+      url: 'https://datatracker.ietf.org/doc/html/rfc4180',
+      note: 'Canonical specification for CSV quoting, escaped quotes, and embedded line breaks.',
+    },
+    {
+      title: 'JSON Lines Specification (NDJSON)',
+      url: 'https://jsonlines.org/',
+      note: 'Documents newline-delimited JSON conventions for streamable log and API interchange.',
+    },
+    {
+      title: 'DataTalksClub/data-engineering-zoomcamp',
+      url: 'https://github.com/DataTalksClub/data-engineering-zoomcamp',
+      note: 'Walks through replacing raw CSV ingestion stages with typed Parquet pipelines.',
+    },
+  ]}
+/>

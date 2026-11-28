@@ -1,0 +1,278 @@
+---
+title: Indexes, B-Trees, and LSM-Trees
+description: Compare B+tree in-place page lookups against LSM-tree sequential MemTable/SSTable compaction, and master composite, covering, and partial indexes.
+track: storage-and-modeling
+module: databases
+moduleNumber: 5
+order: 4
+difficulty: intermediate
+estimatedMinutes: 20
+prerequisites:
+  - postgres-internals-and-mvcc
+tags:
+  - indexes
+  - btree
+  - lsm-tree
+  - covering-index
+  - write-amplification
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Adding six B-tree indexes to an event ingestion table makes single-row `SELECT` lookups sub-millisecond, yet insert throughput drops by 70% and storage triples. Worse, an index created on `(invoice_at, billing_country)` sits unused when the checkout dashboard filters strictly on `WHERE billing_country = 'USA'`. Knowing how B-trees and Log-Structured Merge-trees (LSM-trees) organize keys on disk prevents both slow sequential scans and crippling write amplification.
+
+## Core idea
+
+Databases rely on two dominant index structures that trade random read speed against sequential write throughput:
+
+- **B+trees (PostgreSQL, MySQL InnoDB, SQLite):** balanced multi-way search trees storing routing keys in internal pages and sorted data pointers (plus doubly-linked sibling pointers for fast range scans) in leaf pages. A 3- or 4-level B+tree indexes tens of millions of rows in just 3 to 4 page hops ($O(\log N)$). However, random key inserts scatter writes across scattered 8 KB leaf pages and trigger page splits, creating random I/O and **write amplification** across WAL, heap, and every secondary index.
+- **LSM-trees (RocksDB, Cassandra, Pebble, ScyllaDB):** buffer incoming writes sequentially in an append-only WAL and an in-memory sorted **MemTable**. Once full, the MemTable flushes sequentially as an immutable **SSTable** (Sorted String Table) on disk. Writes are fast and sequential, while reads check the MemTable plus multiple SSTable levels using per-SSTable **Bloom filters** and sparse key indexes. Background **compaction** merges SSTables across levels to discard overwritten tombstones and bound read amplification, trading background CPU/I/O compaction overhead for blazing ingestion rates.
+
+```mermaid
+flowchart LR
+  Write["Incoming Write"] -->|"B+tree"| BLeaf["Locate Target Leaf Page (Random 8 KB R/W + Split)"]
+  Write -->|"LSM-tree"| Mem["Append WAL + MemTable (In-Memory)"]
+  Mem -->|"Sequential Flush"| L0["L0 SSTable (Immutable)"]
+  L0 -->|"Background Compaction"| L1["L1/L2 Sorted SSTables + Bloom Filters"]
+```
+
+When designing B-tree indexes in PostgreSQL, three patterns eliminate unnecessary index bloat and heap hops:
+
+1. **Composite index leftmost prefix rule:** An index on `(billing_country, invoice_at)` sorts rows first by `billing_country`, then by `invoice_at` within each country. Queries filtering `(billing_country)` or `(billing_country, invoice_at)` seek directly via the sorted prefix. Queries filtering _only_ `invoice_at` skip the leading column and cannot use a tight range seek without scanning every country branch. Always put equality predicates (`billing_country = 'USA'`) before range predicates (`invoice_at >= ...`).
+2. **Covering indexes (`INCLUDE`):** Adding `INCLUDE (total)` stores `total` right inside leaf pages without sorting by it. Once PostgreSQL's Visibility Map confirms a page is all-visible, `SELECT SUM(total) ... WHERE billing_country = 'USA'` runs as an **Index-Only Scan**, skipping heap page fetches entirely.
+3. **Partial indexes (`WHERE` clause):** Indexing `WHERE total >= 10.00` or `WHERE status = 'pending'` keeps 95% of already-settled rows out of the B-tree, shrinking index RAM footprint so the hot working set fits inside shared buffers.
+
+## Worked example
+
+First, query `retail_orders` using the exact equality-then-range order aligned with a composite B-tree index on `(billing_country, invoice_at)`:
+
+```sql
+SELECT
+  billing_country,
+  EXTRACT(YEAR FROM invoice_at) AS order_year,
+  COUNT(*) AS orders,
+  ROUND(SUM(total), 2) AS revenue_usd
+FROM retail_orders
+WHERE billing_country = 'USA'
+  AND invoice_at >= TIMESTAMP '2024-01-01'
+  AND TIMESTAMP '2026-01-01' > invoice_at
+GROUP BY billing_country, EXTRACT(YEAR FROM invoice_at)
+ORDER BY order_year;
+```
+
+DuckDB outputs the filtered annual USA summary:
+
+```text
+billing_country | order_year | orders | revenue_usd
+----------------+------------+--------+------------
+USA             |       2024 |     21 |      127.98
+USA             |       2025 |     16 |       85.14
+```
+
+Second, verify the leftmost prefix rule programmatically in Python across `retail_orders.parquet`. The helper inspects which filter predicates align with an index defined on `(billing_country, invoice_at)`:
+
+```python
+import os
+import pyarrow.parquet as pq
+
+data_dir = os.environ.get("DATA_DIR", "public/data")
+orders = pq.read_table(
+    os.path.join(data_dir, "retail_orders.parquet"),
+    columns=["invoice_id", "billing_country", "invoice_at", "total"],
+).to_pylist()
+
+index_cols = ("billing_country", "invoice_at")
+queries = [
+    ("country_only", {"billing_country"}),
+    ("country_and_date", {"billing_country", "invoice_at"}),
+    ("date_only", {"invoice_at"}),
+]
+
+for name, filter_cols in queries:
+    prefix_matched = 0
+    for col in index_cols:
+        if col in filter_cols:
+            prefix_matched += 1
+        else:
+            break
+    plan = "index_range_seek" if prefix_matched > 0 else "full_table_scan"
+    print(f"{name:18s} -> prefix_matched={prefix_matched} ({plan}), table_rows={len(orders)}")
+```
+
+Output verified against `public/data/retail_orders.parquet`:
+
+```text
+country_only       -> prefix_matched=1 (index_range_seek), table_rows=412
+country_and_date   -> prefix_matched=2 (index_range_seek), table_rows=412
+date_only          -> prefix_matched=0 (full_table_scan), table_rows=412
+```
+
+Notice why column order is decisive: `country_and_date` matches both columns in order (`prefix_matched=2`), narrowing the scan straight to the `'USA'` range between 2024 and 2026, whereas `date_only` matches zero leading prefix keys. If your application runs frequent global date-range queries without filtering `billing_country`, define a separate single-column index on `(invoice_at)` or reverse the composite key order if date is always present.
+
+## Common mistakes
+
+- **Putting a range column before an equality column in a composite index:** Symptom: `CREATE INDEX idx_bad ON retail_orders (invoice_at, billing_country)` forces queries with `invoice_at >= '2024-01-01' AND billing_country = 'USA'` to scan every country inside the date window. Fix: put equality filters first (`(billing_country, invoice_at)`).
+- **Expecting an Index-Only Scan on a heavily updated table without vacuuming:** Symptom: `EXPLAIN ANALYZE` shows hundreds of `Heap Fetches` even though `INCLUDE (total)` covers all selected columns. Fix: run `VACUUM` so PostgreSQL sets the all-visible bits in the Visibility Map; otherwise queries still hit the heap to check MVCC `xmin`/`xmax` visibility.
+- **Indexing low-cardinality booleans across the whole table:** Symptom: indexing `churned` (50/50 split) consumes megabytes of B-tree pages and slows writes while the planner picks a sequential scan anyway. Fix: index low-selectivity flags only inside a partial index (`WHERE churned = true`) when querying the rarer subset, or pair them inside a selective composite index.
+- **Assuming LSM-trees never degrade read latency:** Symptom: bursty deletes on an LSM store leave millions of tombstones across SSTables, making point scans crawl through multiple levels. Fix: tune compaction thresholds and verify Bloom filter sizing so missing keys short-circuit in memory.
+
+## Practice
+
+Design selective composite indexes, evaluate leftmost prefix matching, and pick partition-friendly keys:
+
+- <a href={withBase('/problems/sql-65-retail-composite-index-order-country-date/')}>Aggregate Retail Orders with Equality-First Composite Predicates</a>: filter `retail_orders` using sargable country
+  and timestamp bounds.
+- <a href={withBase('/problems/py-27-btree-range-prefix-selector/')}>Evaluate Composite B-Tree Leftmost Prefix Coverage</a>: write a Python planner check matching query predicates against candidate
+  B-tree keys.
+- <a href={withBase('/problems/mod-02-postgres-partition-keys/')}>Select PostgreSQL Partition and Index Keys</a>: balance query selectivity, retention drops, and write amplification.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="db-indexes-btree-lsm"
+  questions={[
+    {
+      id: 'q1-composite-order',
+      prompt: "For WHERE billing_country = 'USA' AND invoice_at >= TIMESTAMP '2024-01-01', which B-tree index column order gives the narrowest index range seek?",
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: '(billing_country, invoice_at)',
+          explanation: 'Equality predicates first let the B-tree jump directly into the USA bucket and range-scan invoice_at.',
+        },
+        {
+          label: 'B',
+          text: '(invoice_at, billing_country)',
+          explanation: 'Putting the range column first scatters USA rows across every timestamp range for all countries.',
+        },
+        {
+          label: 'C',
+          text: '(total, billing_country)',
+          explanation: 'total is not in the WHERE clause, so the leftmost prefix fails immediately.',
+        },
+        {
+          label: 'D',
+          text: '(customer_id, invoice_at)',
+          explanation: 'Neither billing_country nor equality on customer_id matches this filter.',
+        },
+      ],
+    },
+    {
+      id: 'q2-lsm-write-advantage',
+      prompt: 'Why do LSM-trees sustain higher random-key ingestion throughput than traditional B+trees?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'LSM-trees skip writing a Write-Ahead Log.',
+          explanation: 'Production LSM engines (RocksDB, Cassandra) write an append-only commit log before updating the MemTable.',
+        },
+        {
+          label: 'B',
+          text: 'LSM-trees reject secondary indexes completely.',
+          explanation: 'Many LSM engines support secondary indexes, though with extra write overhead.',
+        },
+        {
+          label: 'C',
+          text: 'LSM-trees append mutations sequentially to a WAL and in-memory MemTable, flushing sorted SSTables sequentially instead of updating scattered 8 KB B-tree pages.',
+          explanation: 'Converting random updates into sequential flushes avoids random disk page splits on the critical write path.',
+        },
+        {
+          label: 'D',
+          text: 'LSM-trees store all records uncompressed in CSV.',
+          explanation: 'SSTables compress sorted data blocks with LZ4 or Zstd.',
+        },
+      ],
+    },
+    {
+      id: 'q3-covering-index-heap-fetch',
+      prompt: 'A covering index (billing_country, invoice_at) INCLUDE (total) still triggers Heap Fetches in PostgreSQL EXPLAIN ANALYZE. What is the cause?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'INCLUDE columns are ignored by SELECT queries.',
+          explanation: 'INCLUDE columns exist specifically to satisfy Index-Only Scans.',
+        },
+        {
+          label: 'B',
+          text: 'The Visibility Map shows affected heap pages are not marked all-visible, so PostgreSQL checks MVCC visibility in the heap.',
+          explanation: 'Running VACUUM sets all-visible flags so Index-Only Scans skip heap reads cleanly.',
+        },
+        {
+          label: 'C',
+          text: 'B-tree indexes cannot store floating-point numbers.',
+          explanation: 'B-trees store numeric and floating-point types natively.',
+        },
+        {
+          label: 'D',
+          text: 'Covering indexes only work inside LSM-trees.',
+          explanation: 'Covering indexes with INCLUDE are a core PostgreSQL B-tree feature.',
+        },
+      ],
+    },
+    {
+      id: 'q4-partial-index',
+      prompt: "When does a PostgreSQL partial index (CREATE INDEX ... ON orders (created_at) WHERE status = 'failed') beat a full-table index?",
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: "When 99% of queries filter WHERE status = 'succeeded'.",
+          explanation: 'Queries filtering succeeded cannot use a partial index restricted to failed.',
+        },
+        {
+          label: 'B',
+          text: 'When you want to double the size of the index on disk.',
+          explanation: 'Partial indexes shrink size, never enlarge it.',
+        },
+        {
+          label: 'C',
+          text: "When every row in the table has status = 'failed'.",
+          explanation: 'If 100% of rows match, the partial index equals a full index.',
+        },
+        {
+          label: 'D',
+          text: 'When failed rows are a tiny fraction (for example 2%) and operational dashboards frequently query only failed rows.',
+          explanation: 'Indexing only the rare active slice cuts index size and write overhead by ~98%.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-A (put equality columns before range columns), 2-C (LSM buffers sequential writes in MemTable and flushes SSTables),
+    3-B (unvacuumed pages require heap MVCC visibility checks), 4-D (partial indexes shine when querying a small active subset).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Use The Index, Luke: Multi-Column Indexes and Index-Only Scans',
+      url: 'https://use-the-index-luke.com/sql/where-clause/the-equals-operator/concatenated-keys',
+      note: 'Visual walkthrough of B-tree leftmost prefix mechanics and composite column ordering.',
+    },
+    {
+      title: 'PostgreSQL Documentation: Index-Only Scans and Partial Indexes',
+      url: 'https://www.postgresql.org/docs/current/indexes-index-only-scans.html',
+      note: 'Explains INCLUDE columns, Visibility Map checks, and partial index predicates.',
+    },
+    {
+      title: 'facebook/rocksdb Wiki: Compaction and Bloom Filters',
+      url: 'https://github.com/facebook/rocksdb/wiki',
+      note: 'Production architecture docs for MemTables, leveled SSTable compaction, and read/write amplification.',
+    },
+  ]}
+/>

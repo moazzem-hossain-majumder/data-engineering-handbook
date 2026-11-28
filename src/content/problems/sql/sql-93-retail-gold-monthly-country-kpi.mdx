@@ -1,0 +1,69 @@
+---
+id: sql-93-retail-gold-monthly-country-kpi
+title: Gold Monthly Country Revenue KPI Mart
+type: sql
+difficulty: beginner
+module: warehouses-and-lakehouses
+tags:
+  - medallion
+  - gold-mart
+  - retail
+datasets:
+  - retail_orders
+prompt: "Materialize a Gold-layer monthly KPI mart from retail_orders filtered to billing_country IN ('Brazil', 'Canada', 'France', 'Germany', 'USA') and invoice_at >= TIMESTAMP '2024-01-01 00:00:00' AND invoice_at < TIMESTAMP '2025-01-01 00:00:00'. Group by order_month (CAST(DATE_TRUNC('month', invoice_at) AS DATE)) and billing_country, returning order_month, billing_country, invoice_count, unique_customers (COUNT(DISTINCT customer_id)), gross_revenue (ROUND(SUM(total), 2)), and avg_order_value (ROUND(AVG(total), 2)), ordered by order_month ASC, gross_revenue DESC, billing_country ASC."
+starterCode: |
+  SELECT
+    CAST(DATE_TRUNC('month', invoice_at) AS DATE) AS order_month,
+    billing_country,
+    COUNT(*) AS invoice_count
+  FROM retail_orders
+  -- Filter to the 5 target countries and calendar year 2024, then add unique_customers, gross_revenue, avg_order_value
+  GROUP BY order_month, billing_country;
+hints:
+  - "Filter billing_country IN ('Brazil', 'Canada', 'France', 'Germany', 'USA') and invoice_at >= TIMESTAMP '2024-01-01 00:00:00' AND invoice_at < TIMESTAMP '2025-01-01 00:00:00'."
+  - "Use CAST(DATE_TRUNC('month', invoice_at) AS DATE) AS order_month."
+  - 'Add COUNT(DISTINCT customer_id) AS unique_customers, ROUND(SUM(total), 2) AS gross_revenue, ROUND(AVG(total), 2) AS avg_order_value, and sort by order_month ASC, gross_revenue DESC, billing_country ASC.'
+expectedQuery: |
+  SELECT
+    CAST(DATE_TRUNC('month', invoice_at) AS DATE) AS order_month,
+    billing_country,
+    COUNT(*) AS invoice_count,
+    COUNT(DISTINCT customer_id) AS unique_customers,
+    ROUND(SUM(total), 2) AS gross_revenue,
+    ROUND(AVG(total), 2) AS avg_order_value
+  FROM retail_orders
+  WHERE billing_country IN ('Brazil', 'Canada', 'France', 'Germany', 'USA')
+    AND invoice_at >= TIMESTAMP '2024-01-01 00:00:00'
+    AND invoice_at < TIMESTAMP '2025-01-01 00:00:00'
+  GROUP BY order_month, billing_country
+  ORDER BY order_month ASC, gross_revenue DESC, billing_country ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    CAST(DATE_TRUNC('month', invoice_at) AS DATE) AS order_month,
+    billing_country,
+    COUNT(*) AS invoice_count,
+    COUNT(DISTINCT customer_id) AS unique_customers,
+    ROUND(SUM(total), 2) AS gross_revenue,
+    ROUND(AVG(total), 2) AS avg_order_value
+  FROM retail_orders
+  WHERE billing_country IN ('Brazil', 'Canada', 'France', 'Germany', 'USA')
+    AND invoice_at >= TIMESTAMP '2024-01-01 00:00:00'
+    AND invoice_at < TIMESTAMP '2025-01-01 00:00:00'
+  GROUP BY order_month, billing_country
+  ORDER BY order_month ASC, gross_revenue DESC, billing_country ASC;
+explanation: Gold KPI marts pre-aggregate cleansed Silver invoices to the exact reporting grain (order_month, billing_country) so BI dashboards run instant scans without touching raw transactions.
+---
+
+Gold-layer data marts pre-compute business KPIs at fixed reporting grains so executive dashboards read compact aggregated tables rather than raw transactional invoices.
+
+Filter `retail_orders` to `billing_country IN ('Brazil', 'Canada', 'France', 'Germany', 'USA')` during `2024` (`invoice_at >= TIMESTAMP '2024-01-01 00:00:00' AND invoice_at < TIMESTAMP '2025-01-01 00:00:00'`), and aggregate by `(order_month, billing_country)`:
+
+- `order_month`: `CAST(DATE_TRUNC('month', invoice_at) AS DATE)`
+- `billing_country`
+- `invoice_count`
+- `unique_customers`: `COUNT(DISTINCT customer_id)`
+- `gross_revenue`: `ROUND(SUM(total), 2)`
+- `avg_order_value`: `ROUND(AVG(total), 2)`
+
+Order by `order_month ASC, gross_revenue DESC, billing_country ASC`.

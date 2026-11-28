@@ -1,0 +1,103 @@
+---
+id: sql-70-github-idempotent-outbox-merge-audit
+title: Idempotent Outbox Merge Key Deduplication Audit
+type: sql
+difficulty: advanced
+module: databases
+tags:
+  - idempotency
+  - outbox
+  - deduplication
+  - github
+datasets:
+  - github_events
+prompt: 'Audit how many repeated (actor_id, repo_id) actions occur within each event_type in github_events if an outbox consumer merges on the natural idempotency key (event_type, actor_id, repo_id) instead of raw event_id. For every event_type, return event_type, raw_events, unique_idempotency_keys, duplicate_deliveries (raw_events - unique_idempotency_keys), and dedup_pct (ROUND(100.0 * duplicate_deliveries / raw_events, 2)), ordered by duplicate_deliveries DESC, event_type ASC.'
+starterCode: |
+  WITH distinct_keys AS (
+    SELECT DISTINCT
+      event_type,
+      actor_id,
+      repo_id
+    FROM github_events
+  )
+  SELECT
+    event_type,
+    COUNT(*) AS raw_events
+  FROM github_events
+  -- Combine raw counts with distinct_keys counts to compute unique_idempotency_keys, duplicate_deliveries, and dedup_pct
+  GROUP BY event_type;
+hints:
+  - "Pre-count distinct (event_type, actor_id, repo_id) combinations per event_type in one CTE, or concatenate actor_id || ':' || repo_id inside COUNT(DISTINCT ...)."
+  - 'Subtract unique_idempotency_keys from raw_events to get duplicate_deliveries.'
+  - 'Compute ROUND(100.0 * duplicate_deliveries / raw_events, 2) AS dedup_pct and order by duplicate_deliveries DESC, event_type ASC.'
+expectedQuery: |
+  WITH raw_counts AS (
+    SELECT
+      event_type,
+      COUNT(*) AS raw_events
+    FROM github_events
+    GROUP BY event_type
+  ),
+  key_counts AS (
+    SELECT
+      event_type,
+      COUNT(*) AS unique_idempotency_keys
+    FROM (
+      SELECT DISTINCT event_type, actor_id, repo_id
+      FROM github_events
+    ) d
+    GROUP BY event_type
+  )
+  SELECT
+    r.event_type,
+    r.raw_events,
+    k.unique_idempotency_keys,
+    r.raw_events - k.unique_idempotency_keys AS duplicate_deliveries,
+    ROUND(100.0 * (r.raw_events - k.unique_idempotency_keys) / r.raw_events, 2) AS dedup_pct
+  FROM raw_counts r
+  JOIN key_counts k
+    ON r.event_type = k.event_type
+  ORDER BY duplicate_deliveries DESC, r.event_type ASC;
+orderByMatters: true
+solution: |
+  WITH raw_counts AS (
+    SELECT
+      event_type,
+      COUNT(*) AS raw_events
+    FROM github_events
+    GROUP BY event_type
+  ),
+  key_counts AS (
+    SELECT
+      event_type,
+      COUNT(*) AS unique_idempotency_keys
+    FROM (
+      SELECT DISTINCT event_type, actor_id, repo_id
+      FROM github_events
+    ) d
+    GROUP BY event_type
+  )
+  SELECT
+    r.event_type,
+    r.raw_events,
+    k.unique_idempotency_keys,
+    r.raw_events - k.unique_idempotency_keys AS duplicate_deliveries,
+    ROUND(100.0 * (r.raw_events - k.unique_idempotency_keys) / r.raw_events, 2) AS dedup_pct
+  FROM raw_counts r
+  JOIN key_counts k
+    ON r.event_type = k.event_type
+  ORDER BY duplicate_deliveries DESC, r.event_type ASC;
+explanation: Transactional outbox consumers rely on composite natural keys like (event_type, actor_id, repo_id) to collapse at-least-once retries or rapid bursts without blowing up downstream target tables.
+---
+
+At-least-once outbox relays and bursty producers frequently emit repeated events for the same `(event_type, actor_id, repo_id)` natural key. Measuring collapse rates before choosing an idempotency key prevents silent data loss or unexpected fan-in.
+
+For each `event_type` in `github_events`, compute:
+
+- `event_type`
+- `raw_events`: total rows in `github_events`
+- `unique_idempotency_keys`: count of distinct `(event_type, actor_id, repo_id)` combinations
+- `duplicate_deliveries`: `raw_events - unique_idempotency_keys`
+- `dedup_pct`: `ROUND(100.0 * duplicate_deliveries / raw_events, 2)`
+
+Order by `duplicate_deliveries DESC, event_type ASC`.

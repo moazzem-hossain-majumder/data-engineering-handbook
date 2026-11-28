@@ -1,0 +1,288 @@
+---
+title: One Big Table (OBT) and Wide vs. Long Schemas
+description: Weigh One Big Table denormalization against star schemas in columnar warehouses, and convert between wide metric tables and long EAV schemas with UNPIVOT.
+track: storage-and-modeling
+module: data-modeling
+moduleNumber: 7
+order: 8
+difficulty: intermediate
+estimatedMinutes: 20
+prerequisites:
+  - grain-and-fact-table-types
+tags:
+  - one-big-table
+  - wide-vs-long
+  - unpivot
+  - columnar
+  - denormalization
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Modern columnar engines such as BigQuery, Snowflake, and DuckDB compress repeated string columns heavily with dictionary and run-length encoding. That shift tempted many teams to drop star joins completely and dump 120 dimension and fact columns into **One Big Table (OBT)**. Meanwhile, telemetry and macroeconomic teams face a related layout choice: store 50 indicators as 50 separate columns (**wide**) or melt them into `(entity, year, metric_name, metric_value)` rows (**long**). Knowing when OBT and wide vs. long layouts pay off prevents massive rewrite costs later.
+
+## Core idea
+
+### One Big Table (OBT) vs. Star Schema
+
+An **OBT** pre-joins every dimension attribute directly onto the fact grain (`fact_orders` + `dim_customer` + `dim_track` + `dim_date` materialized as one flat table).
+
+- **Where OBT wins:** Zero runtime joins, fast BI dashboard response (especially in tools like Looker/Tableau/Power BI on flat extracts), and minimal storage penalty in Parquet/columnar engines because dictionary encoding stores repeated country or genre strings once per row group.
+- **Where Star Schema wins:** Whenever an attribute in `dim_customer` changes retroactively (Type 1 fix), updating a 59-row dimension takes milliseconds, whereas rewriting a 5-billion-row OBT rewrites terabytes of Parquet files. Star schemas also share **conformed dimensions** cleanly across multiple business processes and keep **coverage queries** (`unpurchased tracks`) trivial without needing dummy zero-revenue rows inside the fact table.
+
+### Wide vs. Long (Melted / EAV) Layouts
+
+| Criterion               | Wide Schema (`gdp_usd, population, internet_users_pct`) | Long Schema (`metric_name, metric_value`)                |
+| :---------------------- | :------------------------------------------------------ | :------------------------------------------------------- |
+| **Adding a new metric** | Requires `ALTER TABLE` / schema migration               | Zero DDL changes; insert new `metric_name` rows          |
+| **Cross-metric math**   | Fast single-row arithmetic (`gdp_usd / population`)     | Requires `FILTER` or self-pivot before dividing          |
+| **Sparse metrics**      | Many `NULL` cells when 90% of sensors lack a metric     | Stores only observed `(entity, metric)` pairs            |
+| **Type enforcement**    | Strong per-column types (`BIGINT`, `DOUBLE`)            | Forces single coerced value type (`DOUBLE` or `VARCHAR`) |
+
+```mermaid
+flowchart LR
+  Star["Star Schema (normalized dims + narrow fact)"] -->|"Pre-join for zero-join BI serving"| OBT["One Big Table (flat wide columns)"]
+  Wide["Wide Table (1 col per indicator)"] -->|"UNPIVOT (melt)"| Long["Long Table (metric_name, metric_value)"]
+  Long -->|"PIVOT (conditional agg)"| Wide
+```
+
+## Worked example
+
+First, observe how `telco_customer_churn` operates as a classic pre-joined customer OBT (`7,043` rows, `14` columns): slicing churn rate and average monthly charges across contract types and internet tiers runs in a single zero-join scan:
+
+```sql
+SELECT
+  contract_type,
+  internet_service,
+  COUNT(*) AS customers,
+  SUM(CASE WHEN churned THEN 1 ELSE 0 END) AS churned_customers,
+  ROUND(100.0 * AVG(CASE WHEN churned THEN 1.0 ELSE 0.0 END), 1) AS churn_pct,
+  ROUND(AVG(monthly_charges), 2) AS avg_monthly_charges
+FROM telco_customer_churn
+GROUP BY contract_type, internet_service
+ORDER BY churn_pct DESC
+LIMIT 6;
+```
+
+DuckDB output:
+
+```text
+contract_type  | internet_service | customers | churned_customers | churn_pct | avg_monthly_charges
+---------------+------------------+-----------+-------------------+-----------+--------------------
+Month-to-month | Fiber optic      |      2128 |              1162 |      54.6 |               87.02
+Month-to-month | DSL              |      1223 |               394 |      32.2 |               50.22
+One year       | Fiber optic      |       539 |               104 |      19.3 |               98.78
+Month-to-month | No               |       524 |                99 |      18.9 |               20.41
+One year       | DSL              |       570 |                53 |       9.3 |               61.40
+Two year       | Fiber optic      |       429 |                31 |       7.2 |              104.57
+```
+
+Second, convert `world_bank_indicators` from its native **wide** layout (`gdp_billions`, `population_millions`, `internet_users_pct`) into a **long** `(country_code, year, metric_name, metric_value)` table using DuckDB's `UNPIVOT`:
+
+```sql
+WITH wide_sample AS (
+  SELECT
+    country_code,
+    year,
+    ROUND(gdp_usd / 1e9, 2) AS gdp_billions,
+    ROUND(population / 1e6, 2) AS population_millions,
+    internet_users_pct
+  FROM world_bank_indicators
+  WHERE country_code IN ('USA', 'JPN') AND year = 2023
+)
+SELECT country_code, year, metric_name, ROUND(metric_value, 2) AS metric_value
+FROM wide_sample
+UNPIVOT (
+  metric_value FOR metric_name IN (gdp_billions, population_millions, internet_users_pct)
+)
+ORDER BY country_code, metric_name;
+```
+
+DuckDB output:
+
+```text
+country_code | year | metric_name         | metric_value
+-------------+------+---------------------+-------------
+JPN          | 2023 | gdp_billions        |      4384.85
+JPN          | 2023 | internet_users_pct  |        85.01
+JPN          | 2023 | population_millions |       124.52
+USA          | 2023 | gdp_billions        |     27811.52
+USA          | 2023 | internet_users_pct  |        93.53
+USA          | 2023 | population_millions |       336.76
+```
+
+Key lines explained:
+
+- Single-scan OBT aggregation on `telco_customer_churn`: zero joins required because customer demographics, service tiers, billing measures, and churn label already live in one wide table.
+- `UNPIVOT (metric_value FOR metric_name IN (...))`: melts multiple typed columns into uniform key-value rows without writing repetitive `UNION ALL` branches.
+- Type casting awareness: notice `gdp_billions`, `population_millions`, and `internet_users_pct` must share a compatible numeric type (`DOUBLE`) before melting into a single `metric_value` column.
+
+## Common mistakes
+
+- **Replacing your entire core modeling layer with OBTs only:** Symptom: fixing one wrong regional mapping forces full historical rebuilds of ten 500-column OBTs, and different teams drift on metric definitions. Fix: maintain clean Kimball star schemas (or Silver entities) as the single source of truth, and materialize OBTs only as downstream Gold serving views when BI latency demands zero-join scans.
+- **Using an Entity-Attribute-Value (EAV) long schema for dense, strongly typed transactional tables:** Symptom: storing customer `first_name`, `signup_date`, and `monthly_charges` as strings in a single `(entity_id, attr_name, attr_val)` table kills type safety, breaks range predicates, and cripples columnar compression. Fix: reserve long schemas for sparse or evolving indicator catalogs and sensor streams.
+- **Trying to answer dimension-only counts from an OBT:** Symptom: running `SELECT COUNT(DISTINCT track_id)` on an order-line OBT misses all 1,519 unpurchased catalog tracks. Fix: query the conformed dimension table directly when analyzing entity population counts.
+- **Forgetting `NULL` handling during `UNPIVOT`:** Symptom: `UNPIVOT` drops `NULL` indicator cells by default, hiding missing-data years from completeness audits. Fix: add `INCLUDE NULLS` (`UNPIVOT INCLUDE NULLS (...)`) when missing metrics must remain visible.
+
+## Practice
+
+Evaluate OBT vs. star designs and practice wide-to-long transformations across these exercises:
+
+- <a href={withBase('/problems/mod-14-one-big-table-vs-star-churn/')}>Evaluate One Big Table vs. Star Schema for Telco Churn</a>: weigh rewrite cost, compression, and join elimination for customer
+  analytics.
+- <a href={withBase('/problems/mod-15-world-bank-wide-vs-long/')}>Design Wide vs. Long Schemas for World Bank Indicators</a>: analyze schema evolution, sparsity, and cross-indicator ratios.
+- <a href={withBase('/problems/sql-79-telco-one-big-table-contract-matrix/')}>Aggregate a Telco Churn OBT Contract Matrix</a>: compute churn rates and ARPU breakdowns in one scan over
+  `telco_customer_churn`.
+- <a href={withBase('/problems/sql-80-world-bank-wide-to-long-melt/')}>Melt Wide Country Indicators into Long Form</a>: transform wide metrics into normalized `(country, year, metric, value)` rows
+  with `UNPIVOT`.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="modeling-obt-wide-long"
+  questions={[
+    {
+      id: 'q1-obt-rewrite-cost',
+      prompt: 'What is the biggest operational drawback of serving an entire warehouse strictly as One Big Table (OBT) layers instead of star schemas?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Columnar engines cannot compress repeated string values in wide tables.',
+          explanation: 'Dictionary and run-length encoding compress repeated strings quite well in Parquet.',
+        },
+        {
+          label: 'B',
+          text: 'Updating a single dimension attribute retroactively requires rewriting billions of wide fact rows instead of one small dimension table.',
+          explanation: 'Type 1 fixes and conformed governance become expensive full-table rebuilds in pure OBT architectures.',
+        },
+        {
+          label: 'C',
+          text: 'OBTs forbid GROUP BY queries.',
+          explanation: 'GROUP BY runs cleanly and fast on OBTs.',
+        },
+        {
+          label: 'D',
+          text: 'SQL prohibits tables with more than 20 columns.',
+          explanation: 'Analytical warehouses routinely handle hundreds of columns.',
+        },
+      ],
+    },
+    {
+      id: 'q2-long-schema-strength',
+      prompt: 'When does a long (melted) schema beat a wide schema?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'When tracking hundreds of sparse or frequently added telemetry metrics sharing a uniform numeric type.',
+          explanation: 'Long layouts ingest newly registered metric names immediately without ALTER TABLE migrations or sparse NULL columns.',
+        },
+        {
+          label: 'B',
+          text: 'When multiplying two metrics together on every row (`gdp / population`).',
+          explanation: 'Cross-column arithmetic is simpler and faster in wide tables.',
+        },
+        {
+          label: 'C',
+          text: 'When columns mix booleans, dates, arrays, and decimals.',
+          explanation: 'Long value columns force heterogeneous types into a lowest-common-denominator string or variant.',
+        },
+        {
+          label: 'D',
+          text: 'When eliminating GROUP BY completely.',
+          explanation: 'Long schemas often need conditional aggregation or pivoting during reporting.',
+        },
+      ],
+    },
+    {
+      id: 'q3-obt-catalog-miss',
+      prompt: 'Which question is hardest to answer accurately using only a pre-joined order-line OBT?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Total revenue by genre and billing country.',
+          explanation: 'Order-line OBTs answer sales breakdowns in a single scan.',
+        },
+        {
+          label: 'B',
+          text: 'Average unit price of purchased tracks.',
+          explanation: 'Purchased-item averages read straight from the OBT.',
+        },
+        {
+          label: 'C',
+          text: 'Which catalog tracks have never been purchased.',
+          explanation: 'Items with zero orders never enter an order-line OBT unless synthetic zero rows are injected.',
+        },
+        {
+          label: 'D',
+          text: 'Monthly order counts per customer.',
+          explanation: 'Order counts aggregate cleanly over the OBT.',
+        },
+      ],
+    },
+    {
+      id: 'q4-unpivot-nulls',
+      prompt: 'By default in DuckDB UNPIVOT, what happens to rows where one of the unpivoted columns is NULL?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'DuckDB raises a runtime exception.',
+          explanation: 'UNPIVOT skips NULLs silently by default without raising an error.',
+        },
+        {
+          label: 'B',
+          text: 'DuckDB replaces NULL with 0.0 automatically.',
+          explanation: 'No zero-imputation occurs automatically.',
+        },
+        {
+          label: 'C',
+          text: 'The entire entity is dropped from all metrics.',
+          explanation: 'Only the specific NULL metric-value pair is omitted.',
+        },
+        {
+          label: 'D',
+          text: 'That metric-value row is omitted unless you specify UNPIVOT INCLUDE NULLS.',
+          explanation: 'Add INCLUDE NULLS whenever missing indicator observations must appear explicitly in the long output.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (retroactive dimension updates rewrite entire OBTs), 2-A (long schemas excel for sparse evolving metrics), 3-C (OBTs
+    omit zero-activity catalog entities), 4-D (UNPIVOT omits NULLs unless INCLUDE NULLS is specified).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'DuckDB Documentation: UNPIVOT Statement',
+      url: 'https://duckdb.org/docs/sql/statements/unpivot.html',
+      note: 'SQL syntax for melting wide columns into normalized long rows, including INCLUDE NULLS.',
+    },
+    {
+      title: 'dbt Labs: Star Schemas vs. One Big Table',
+      url: 'https://docs.getdbt.com/blog/star-schema-vs-obt',
+      note: 'Practical trade-off breakdown comparing OBT query speed against star schema maintainability.',
+    },
+    {
+      title: 'data-engineering-community/data-engineering-wiki: Modeling Patterns',
+      url: 'https://github.com/data-engineering-community/data-engineering-wiki',
+      note: 'Reference notes on columnar compression, OBT serving marts, and long vs. wide metric tables.',
+    },
+  ]}
+/>

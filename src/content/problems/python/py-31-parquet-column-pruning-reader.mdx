@@ -1,0 +1,121 @@
+---
+id: py-31-parquet-column-pruning-reader
+title: Summarize Push Commits with Parquet Column Pruning and Pushdown
+type: python
+difficulty: intermediate
+module: file-formats-and-storage
+tags:
+  - parquet
+  - column-pruning
+  - predicate-pushdown
+  - pyarrow
+datasets:
+  - github_events
+prompt: Implement summarize_push_commits(parquet_path) using pyarrow.parquet.read_table with column projection to read only ["event_type", "commit_count"] and summarize PushEvent counts, commit sums, zero-commit pushes, and average commits per push.
+starterCode: |
+  import pyarrow.compute as pc
+  import pyarrow.parquet as pq
+
+
+  def summarize_push_commits(parquet_path: str) -> dict[str, int | float]:
+      # Read only ["event_type", "commit_count"] with a PushEvent filter and compute summary stats
+      raise NotImplementedError
+hints:
+  - 'Project only the needed columns with pq.read_table(parquet_path, columns=["event_type", "commit_count"], filters=[("event_type", "=", "PushEvent")]).'
+  - 'If table.num_rows == 0, return zeros (0, 0, 0, 0.0) without dividing by zero.'
+  - 'Use pyarrow.compute (pc.sum, pc.equal) or column iteration, handling None from pc.sum(...).as_py() when commit_count is all null.'
+solution: |
+  import pyarrow.compute as pc
+  import pyarrow.parquet as pq
+
+
+  def summarize_push_commits(parquet_path: str) -> dict[str, int | float]:
+      table = pq.read_table(
+          parquet_path,
+          columns=["event_type", "commit_count"],
+          filters=[("event_type", "=", "PushEvent")],
+      )
+      push_count = int(table.num_rows)
+      if push_count == 0:
+          return {
+              "push_event_count": 0,
+              "total_commits": 0,
+              "zero_commit_pushes": 0,
+              "avg_commits_per_push": 0.0,
+          }
+
+      commits = table["commit_count"]
+      total_commits = int(pc.sum(commits).as_py() or 0)
+      zero_pushes = int(pc.sum(pc.equal(commits, 0)).as_py() or 0)
+      avg_commits = round(total_commits / push_count, 4)
+
+      return {
+          "push_event_count": push_count,
+          "total_commits": total_commits,
+          "zero_commit_pushes": zero_pushes,
+          "avg_commits_per_push": avg_commits,
+      }
+tests: |
+  import os
+  import tempfile
+  import pyarrow as pa
+  import pyarrow.parquet as pq
+
+
+  def test_github_events_push_summary():
+      path = os.path.join(os.environ.get("DATA_DIR", "/data"), "github_events.parquet")
+      summary = summarize_push_commits(path)
+      assert summary == {
+          "push_event_count": 12710,
+          "total_commits": 41142,
+          "zero_commit_pushes": 13,
+          "avg_commits_per_push": 3.237,
+      }
+
+
+  def test_handles_empty_push_subset_and_custom_parquet():
+      with tempfile.TemporaryDirectory() as tmpdir:
+          no_push_path = os.path.join(tmpdir, "no_push.parquet")
+          t1 = pa.table(
+              {
+                  "event_type": ["WatchEvent", "IssuesEvent"],
+                  "commit_count": pa.array([None, None], type=pa.int64()),
+                  "repo_name": ["a/b", "c/d"],
+              }
+          )
+          pq.write_table(t1, no_push_path)
+          assert summarize_push_commits(no_push_path) == {
+              "push_event_count": 0,
+              "total_commits": 0,
+              "zero_commit_pushes": 0,
+              "avg_commits_per_push": 0.0,
+          }
+
+          mixed_path = os.path.join(tmpdir, "mixed.parquet")
+          t2 = pa.table(
+              {
+                  "event_type": ["PushEvent", "WatchEvent", "PushEvent", "PushEvent"],
+                  "commit_count": pa.array([3, None, 0, 2], type=pa.int64()),
+                  "repo_name": ["r1", "r2", "r3", "r4"],
+              }
+          )
+          pq.write_table(t2, mixed_path)
+          assert summarize_push_commits(mixed_path) == {
+              "push_event_count": 3,
+              "total_commits": 5,
+              "zero_commit_pushes": 1,
+              "avg_commits_per_push": 1.6667,
+          }
+explanation: Column pruning skips decoding the remaining 10 wide string/timestamp columns in github_events.parquet while filter pushdown discards non-PushEvent row groups and pages early.
+---
+
+Implement `summarize_push_commits(parquet_path: str) -> dict[str, int | float]` using `pyarrow.parquet.read_table`.
+
+Requirements:
+
+- Read only `["event_type", "commit_count"]` from `/data/github_events.parquet` (`parquet_path`) via `pq.read_table(..., columns=["event_type", "commit_count"], ...)`, filtering rows to `event_type == "PushEvent"` via `filters=` pushdown or `pyarrow.compute`.
+- Return a dictionary with:
+  - `"push_event_count"`: integer number of `PushEvent` rows
+  - `"total_commits"`: integer sum of `commit_count` across `PushEvent` rows (`0` if empty or null)
+  - `"zero_commit_pushes"`: integer count of `PushEvent` rows where `commit_count == 0`
+  - `"avg_commits_per_push"`: `round(total_commits / push_event_count, 4)` (`0.0` when `push_event_count == 0`)

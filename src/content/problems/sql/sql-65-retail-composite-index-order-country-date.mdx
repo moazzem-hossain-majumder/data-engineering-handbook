@@ -1,0 +1,61 @@
+---
+id: sql-65-retail-composite-index-order-country-date
+title: Sargable Composite Index Scan by Country and Date Range
+type: sql
+difficulty: intermediate
+module: databases
+tags:
+  - indexing
+  - sargable
+  - retail
+datasets:
+  - retail_orders
+prompt: "Write a sargable range query over retail_orders designed for a composite B-tree index on (billing_country, invoice_at). Filter to billing_country IN ('Brazil', 'Canada', 'France', 'Germany', 'USA') and invoice_at >= TIMESTAMP '2023-01-01 00:00:00' AND invoice_at < TIMESTAMP '2025-01-01 00:00:00' without wrapping invoice_at in a function inside WHERE. Group by billing_country and invoice_year (CAST(EXTRACT(YEAR FROM invoice_at) AS BIGINT)), returning billing_country, invoice_year, invoice_count, and total_revenue (ROUND(SUM(total), 2)), ordered by billing_country ASC, invoice_year ASC."
+starterCode: |
+  SELECT
+    billing_country,
+    CAST(EXTRACT(YEAR FROM invoice_at) AS BIGINT) AS invoice_year,
+    COUNT(*) AS invoice_count
+  FROM retail_orders
+  -- Add sargable WHERE predicates on billing_country and invoice_at, plus total_revenue
+  GROUP BY billing_country, invoice_year;
+hints:
+  - "Keep invoice_at unwrapped in WHERE: invoice_at >= TIMESTAMP '2023-01-01 00:00:00' AND invoice_at < TIMESTAMP '2025-01-01 00:00:00'."
+  - "Filter billing_country IN ('Brazil', 'Canada', 'France', 'Germany', 'USA') to match the leading key of the composite index."
+  - 'Compute ROUND(SUM(total), 2) AS total_revenue and order by billing_country ASC, invoice_year ASC.'
+expectedQuery: |
+  SELECT
+    billing_country,
+    CAST(EXTRACT(YEAR FROM invoice_at) AS BIGINT) AS invoice_year,
+    COUNT(*) AS invoice_count,
+    ROUND(SUM(total), 2) AS total_revenue
+  FROM retail_orders
+  WHERE billing_country IN ('Brazil', 'Canada', 'France', 'Germany', 'USA')
+    AND invoice_at >= TIMESTAMP '2023-01-01 00:00:00'
+    AND invoice_at < TIMESTAMP '2025-01-01 00:00:00'
+  GROUP BY billing_country, invoice_year
+  ORDER BY billing_country ASC, invoice_year ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    billing_country,
+    CAST(EXTRACT(YEAR FROM invoice_at) AS BIGINT) AS invoice_year,
+    COUNT(*) AS invoice_count,
+    ROUND(SUM(total), 2) AS total_revenue
+  FROM retail_orders
+  WHERE billing_country IN ('Brazil', 'Canada', 'France', 'Germany', 'USA')
+    AND invoice_at >= TIMESTAMP '2023-01-01 00:00:00'
+    AND invoice_at < TIMESTAMP '2025-01-01 00:00:00'
+  GROUP BY billing_country, invoice_year
+  ORDER BY billing_country ASC, invoice_year ASC;
+explanation: Equality on the leading column (billing_country) paired with an unwrapped half-open range on invoice_at lets a B-tree index seek directly to contiguous index leaf ranges instead of performing a full table scan.
+---
+
+A composite B-tree index on `(billing_country, invoice_at)` supports direct range seeks only when `WHERE` keeps `invoice_at` unwrapped in a sargable predicate. Writing `EXTRACT(YEAR FROM invoice_at) IN (2023, 2024)` forces an index or table scan, whereas a half-open timestamp interval uses the index tree directly.
+
+Filter `retail_orders` to:
+
+- `billing_country IN ('Brazil', 'Canada', 'France', 'Germany', 'USA')`
+- `invoice_at >= TIMESTAMP '2023-01-01 00:00:00' AND invoice_at < TIMESTAMP '2025-01-01 00:00:00'`
+
+Group by `billing_country` and `invoice_year = CAST(EXTRACT(YEAR FROM invoice_at) AS BIGINT)`, returning `billing_country`, `invoice_year`, `invoice_count`, and `total_revenue` (`ROUND(SUM(total), 2)`), ordered by `billing_country ASC, invoice_year ASC`.

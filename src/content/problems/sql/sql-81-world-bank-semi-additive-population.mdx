@@ -1,0 +1,76 @@
+---
+id: sql-81-world-bank-semi-additive-population
+title: Semi-Additive Population Rollup Across Regions
+type: sql
+difficulty: intermediate
+module: data-modeling
+tags:
+  - semi-additive
+  - kimball
+  - world-bank
+datasets:
+  - world_bank_indicators
+prompt: 'Population is a semi-additive fact: it sums validly across countries in a single snapshot year, NOT across multiple years. Aggregate world_bank_indicators by region to return region, country_count (COUNT(DISTINCT country_code)), pop_2015 (SUM(population) FILTER (WHERE year = 2015)), pop_2023 (SUM(population) FILTER (WHERE year = 2023)), and pop_growth_pct (ROUND(100.0 * (pop_2023 - pop_2015) / pop_2015, 2)), ordered by pop_2023 DESC, region ASC.'
+starterCode: |
+  SELECT
+    region,
+    COUNT(DISTINCT country_code) AS country_count,
+    SUM(population) FILTER (WHERE year = 2015) AS pop_2015
+  FROM world_bank_indicators
+  -- Add pop_2023 and pop_growth_pct without summing population across all years
+  GROUP BY region;
+hints:
+  - 'Use conditional aggregation SUM(population) FILTER (WHERE year = 2015) and SUM(population) FILTER (WHERE year = 2023) so each snapshot year sums independently.'
+  - 'Compute pop_growth_pct as ROUND(100.0 * (SUM(population) FILTER (WHERE year = 2023) - SUM(population) FILTER (WHERE year = 2015)) / SUM(population) FILTER (WHERE year = 2015), 2).'
+  - 'Order by pop_2023 DESC, region ASC.'
+expectedQuery: |
+  WITH regional AS (
+    SELECT
+      region,
+      COUNT(DISTINCT country_code) AS country_count,
+      SUM(population) FILTER (WHERE year = 2015) AS pop_2015,
+      SUM(population) FILTER (WHERE year = 2023) AS pop_2023
+    FROM world_bank_indicators
+    GROUP BY region
+  )
+  SELECT
+    region,
+    country_count,
+    pop_2015,
+    pop_2023,
+    ROUND(100.0 * (pop_2023 - pop_2015) / pop_2015, 2) AS pop_growth_pct
+  FROM regional
+  ORDER BY pop_2023 DESC, region ASC;
+orderByMatters: true
+solution: |
+  WITH regional AS (
+    SELECT
+      region,
+      COUNT(DISTINCT country_code) AS country_count,
+      SUM(population) FILTER (WHERE year = 2015) AS pop_2015,
+      SUM(population) FILTER (WHERE year = 2023) AS pop_2023
+    FROM world_bank_indicators
+    GROUP BY region
+  )
+  SELECT
+    region,
+    country_count,
+    pop_2015,
+    pop_2023,
+    ROUND(100.0 * (pop_2023 - pop_2015) / pop_2015, 2) AS pop_growth_pct
+  FROM regional
+  ORDER BY pop_2023 DESC, region ASC;
+explanation: Snapshot headcount and balance facts are semi-additive; summing population across 2015-2023 counts every person nine times, whereas slicing to fixed snapshot years (2015 and 2023) gives valid totals.
+---
+
+In Kimball modeling, stock or balance measures (`population`, `account_balance`, `inventory_on_hand`) are **semi-additive**: you may sum them across geographies or categories at a fixed point in time, never across multiple time periods.
+
+Aggregate `world_bank_indicators` by `region` and compute:
+
+- `region`
+- `country_count`: `COUNT(DISTINCT country_code)`
+- `pop_2015`: `SUM(population) FILTER (WHERE year = 2015)`
+- `pop_2023`: `SUM(population) FILTER (WHERE year = 2023)`
+- `pop_growth_pct`: `ROUND(100.0 * (pop_2023 - pop_2015) / pop_2015, 2)`
+
+Order by `pop_2023 DESC, region ASC`.

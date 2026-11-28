@@ -1,0 +1,91 @@
+---
+id: mod-10-factless-promotion-coverage
+title: Factless Fact Tables for Promotion Coverage and Zero-Sale Gaps
+type: modeling
+difficulty: intermediate
+module: data-modeling
+tags:
+  - factless-fact
+  - coverage-table
+  - promotions
+  - anti-join
+dataset: retail_tracks
+prompt: 'Model two factless fact tables tracking promotional catalog eligibility (fact_promo_eligible_tracks) and track downloads (fact_track_sales) so marketing teams can identify promoted tracks that generated zero sales.'
+starterCode: |
+  -- Dimensions: dim_date, dim_promotion, dim_track, dim_customer
+
+  -- 1. Coverage Factless Fact Table (what was eligible on promo):
+  CREATE TABLE fact_promo_eligible_tracks (
+    ...
+  );
+
+  -- 2. Event Factless Fact Table (what was actually downloaded/sold):
+  CREATE TABLE fact_track_sales (
+    ...
+  );
+
+  -- 3. Query to find tracks on active promotion with zero downloads:
+  SELECT ...
+hints:
+  - 'A sales table only records tracks that actually sold, so you cannot discover zero-sale promoted tracks without a second coverage factless table capturing eligibility.'
+  - 'Key fact_promo_eligible_tracks by (promo_date_key, promotion_key, track_sk) with no numeric measures (or an optional unit constant = 1 for counting).'
+  - 'Use LEFT JOIN or NOT EXISTS from fact_promo_eligible_tracks against fact_track_sales matching on (promo_date_key = sale_date_key, promotion_key, track_sk) to isolate unpurchased promoted tracks.'
+solution: |
+  CREATE TABLE dim_promotion (
+    promotion_key INTEGER PRIMARY KEY,
+    promo_code VARCHAR(64) NOT NULL,
+    promo_name VARCHAR(200) NOT NULL,
+    discount_pct NUMERIC(5, 2) NOT NULL
+  );
+
+  -- 1. Factless Coverage Table
+  -- Grain: One row per (promo_date_key, promotion_key, track_sk) where track was eligible for promo.
+  CREATE TABLE fact_promo_eligible_tracks (
+    promo_date_key INTEGER NOT NULL REFERENCES dim_date(date_key),
+    promotion_key INTEGER NOT NULL REFERENCES dim_promotion(promotion_key),
+    track_sk BIGINT NOT NULL REFERENCES dim_track(track_sk),
+    PRIMARY KEY (promo_date_key, promotion_key, track_sk)
+  );
+
+  -- 2. Factless Event Table (Download / Sale Occurrence)
+  -- Grain: One row per track download occurrence under a promotion (or organic promo_key = -1).
+  CREATE TABLE fact_track_sales (
+    sale_event_id BIGINT PRIMARY KEY,
+    sale_date_key INTEGER NOT NULL REFERENCES dim_date(date_key),
+    promotion_key INTEGER NOT NULL REFERENCES dim_promotion(promotion_key),
+    track_sk BIGINT NOT NULL REFERENCES dim_track(track_sk),
+    customer_sk BIGINT NOT NULL REFERENCES dim_customer(customer_sk)
+  );
+
+  -- 3. Gap Query: Promoted tracks with ZERO sales during a campaign window
+  SELECT
+    p.promo_code,
+    t.track_id,
+    t.track_name,
+    t.artist_name,
+    t.genre_name,
+    COUNT(DISTINCT e.promo_date_key) AS promoted_days_with_no_sales
+  FROM fact_promo_eligible_tracks e
+  JOIN dim_promotion p ON e.promotion_key = p.promotion_key
+  JOIN dim_track t ON e.track_sk = t.track_sk
+  WHERE p.promo_code = 'WINTER_ROCK_20'
+    AND NOT EXISTS (
+      SELECT 1
+      FROM fact_track_sales s
+      WHERE s.sale_date_key = e.promo_date_key
+        AND s.promotion_key = e.promotion_key
+        AND s.track_sk = e.track_sk
+    )
+  GROUP BY p.promo_code, t.track_id, t.track_name, t.artist_name, t.genre_name
+  ORDER BY promoted_days_with_no_sales DESC, t.track_name ASC;
+rubric:
+  - 'Models fact_promo_eligible_tracks as a coverage factless fact table with composite key (promo_date_key, promotion_key, track_sk).'
+  - 'Models fact_track_sales capturing actual track sales/downloads tied to promotion_key and track_sk.'
+  - 'Contains no spurious zero-filled metrics inside the sales table to fake non-events.'
+  - 'Provides an accurate anti-join (NOT EXISTS or LEFT JOIN ... WHERE NULL) finding promoted tracks with zero sales.'
+explanation: 'Transaction event tables only record what happened, never what failed to happen. Pairing a coverage factless fact table (fact_promo_eligible_tracks) with an event table (fact_track_sales) allows analysts to compute promotion conversion rates and pinpoint catalog items that received promotional placement without generating a single download.'
+---
+
+Merchandising teams run seasonal discounts across subsets of `retail_tracks`, but `fact_track_sales` only contains rows for tracks that customers actually downloaded. Analysts have no way to report which promoted tracks produced zero sales.
+
+Design two factless fact tables (`fact_promo_eligible_tracks` and `fact_track_sales`) and write the SQL anti-join query to surface zero-sale promoted tracks.

@@ -1,0 +1,60 @@
+---
+id: sql-91-github-bronze-quarantine-null-orgs
+title: Bronze-to-Silver Organization Quarantine Audit
+type: sql
+difficulty: beginner
+module: warehouses-and-lakehouses
+tags:
+  - medallion
+  - bronze-silver
+  - data-quality
+  - github
+datasets:
+  - github_events
+prompt: 'Audit github_events before routing Bronze records to a Silver organization-only feed versus a personal-repository branch. Group by event_type and return event_type, total_events, org_owned_events (COUNT(org_login)), null_org_events (COUNT(*) FILTER (WHERE org_login IS NULL)), and org_coverage_pct (ROUND(100.0 * COUNT(org_login) / COUNT(*), 2)), ordered by total_events DESC, event_type ASC.'
+starterCode: |
+  SELECT
+    event_type,
+    COUNT(*) AS total_events
+  FROM github_events
+  -- Add org_owned_events, null_org_events, and org_coverage_pct
+  GROUP BY event_type;
+hints:
+  - 'COUNT(org_login) automatically skips NULL values, giving org_owned_events.'
+  - 'Use COUNT(*) FILTER (WHERE org_login IS NULL) AS null_org_events.'
+  - 'Compute ROUND(100.0 * COUNT(org_login) / COUNT(*), 2) AS org_coverage_pct and order by total_events DESC, event_type ASC.'
+expectedQuery: |
+  SELECT
+    event_type,
+    COUNT(*) AS total_events,
+    COUNT(org_login) AS org_owned_events,
+    COUNT(*) FILTER (WHERE org_login IS NULL) AS null_org_events,
+    ROUND(100.0 * COUNT(org_login) / COUNT(*), 2) AS org_coverage_pct
+  FROM github_events
+  GROUP BY event_type
+  ORDER BY total_events DESC, event_type ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    event_type,
+    COUNT(*) AS total_events,
+    COUNT(org_login) AS org_owned_events,
+    COUNT(*) FILTER (WHERE org_login IS NULL) AS null_org_events,
+    ROUND(100.0 * COUNT(org_login) / COUNT(*), 2) AS org_coverage_pct
+  FROM github_events
+  GROUP BY event_type
+  ORDER BY total_events DESC, event_type ASC;
+explanation: Quantifying NULL rates per event_type at the Bronze-to-Silver boundary lets lakehouse pipelines route personal-account events cleanly rather than dropping 73% of raw traffic by accident.
+---
+
+In a Medallion lakehouse, Bronze preserves every raw record while Silver enforces schema rules and routes incomplete or unowned events (`org_login IS NULL`) separately.
+
+Audit `github_events` by `event_type` and return:
+
+- `event_type`
+- `total_events`
+- `org_owned_events`: `COUNT(org_login)`
+- `null_org_events`: `COUNT(*) FILTER (WHERE org_login IS NULL)`
+- `org_coverage_pct`: `ROUND(100.0 * COUNT(org_login) / COUNT(*), 2)`
+
+Order by `total_events DESC, event_type ASC`.

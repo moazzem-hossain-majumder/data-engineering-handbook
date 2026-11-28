@@ -1,0 +1,125 @@
+---
+id: sql-83-retail-scd2-pricing-history-simulation
+title: SCD Type 2 Interval Compression on Annual Dimension Feeds
+type: sql
+difficulty: intermediate
+module: data-modeling
+tags:
+  - scd-type-2
+  - gaps-and-islands
+  - world-bank
+datasets:
+  - world_bank_indicators
+prompt: 'Compress consecutive annual (country_code, country_name, income_group, year) snapshot rows in world_bank_indicators into Slowly Changing Dimension Type 2 (SCD2) intervals whenever income_group remains constant across adjacent years. Compute change flags via LAG(income_group), assign streak IDs via running SUM, aggregate each streak to valid_from_year = MIN(year), and derive valid_to_year = LEAD(valid_from_year) OVER (PARTITION BY country_code ORDER BY valid_from_year ASC) - 1 (NULL for current) and is_current = (valid_to_year IS NULL). Return country_code, country_name, income_group, valid_from_year, valid_to_year, and is_current, ordered by country_code ASC, valid_from_year ASC.'
+starterCode: |
+  WITH lagged AS (
+    SELECT
+      country_code,
+      country_name,
+      income_group,
+      year,
+      LAG(income_group) OVER (PARTITION BY country_code ORDER BY year ASC) AS prev_income_group
+    FROM world_bank_indicators
+  )
+  -- Assign streak IDs, aggregate to MIN(year) AS valid_from_year, and derive valid_to_year and is_current
+  SELECT * FROM lagged LIMIT 10;
+hints:
+  - 'Flag new SCD2 intervals when prev_income_group IS NULL OR prev_income_group <> income_group, then take a running SUM() OVER (PARTITION BY country_code ORDER BY year ASC) AS streak_id.'
+  - 'Group by (country_code, country_name, streak_id, income_group) to extract MIN(year) AS valid_from_year.'
+  - 'Use LEAD(valid_from_year) OVER (PARTITION BY country_code ORDER BY valid_from_year ASC) - 1 AS valid_to_year and set is_current to (LEAD(...) IS NULL).'
+expectedQuery: |
+  WITH lagged AS (
+    SELECT
+      country_code,
+      country_name,
+      income_group,
+      year,
+      CASE
+        WHEN LAG(income_group) OVER (PARTITION BY country_code ORDER BY year ASC) = income_group
+        THEN 0
+        ELSE 1
+      END AS is_new_interval
+    FROM world_bank_indicators
+  ),
+  grouped AS (
+    SELECT
+      country_code,
+      country_name,
+      income_group,
+      year,
+      SUM(is_new_interval) OVER (PARTITION BY country_code ORDER BY year ASC) AS streak_id
+    FROM lagged
+  ),
+  intervals AS (
+    SELECT
+      country_code,
+      country_name,
+      income_group,
+      MIN(year) AS valid_from_year
+    FROM grouped
+    GROUP BY country_code, country_name, streak_id, income_group
+  )
+  SELECT
+    country_code,
+    country_name,
+    income_group,
+    valid_from_year,
+    LEAD(valid_from_year) OVER (PARTITION BY country_code ORDER BY valid_from_year ASC) - 1 AS valid_to_year,
+    LEAD(valid_from_year) OVER (PARTITION BY country_code ORDER BY valid_from_year ASC) IS NULL AS is_current
+  FROM intervals
+  ORDER BY country_code ASC, valid_from_year ASC;
+orderByMatters: true
+solution: |
+  WITH lagged AS (
+    SELECT
+      country_code,
+      country_name,
+      income_group,
+      year,
+      CASE
+        WHEN LAG(income_group) OVER (PARTITION BY country_code ORDER BY year ASC) = income_group
+        THEN 0
+        ELSE 1
+      END AS is_new_interval
+    FROM world_bank_indicators
+  ),
+  grouped AS (
+    SELECT
+      country_code,
+      country_name,
+      income_group,
+      year,
+      SUM(is_new_interval) OVER (PARTITION BY country_code ORDER BY year ASC) AS streak_id
+    FROM lagged
+  ),
+  intervals AS (
+    SELECT
+      country_code,
+      country_name,
+      income_group,
+      MIN(year) AS valid_from_year
+    FROM grouped
+    GROUP BY country_code, country_name, streak_id, income_group
+  )
+  SELECT
+    country_code,
+    country_name,
+    income_group,
+    valid_from_year,
+    LEAD(valid_from_year) OVER (PARTITION BY country_code ORDER BY valid_from_year ASC) - 1 AS valid_to_year,
+    LEAD(valid_from_year) OVER (PARTITION BY country_code ORDER BY valid_from_year ASC) IS NULL AS is_current
+  FROM intervals
+  ORDER BY country_code ASC, valid_from_year ASC;
+explanation: Daily or annual dimension snapshots compress cleanly into SCD Type 2 effective-date ranges using LAG change detection, running-sum islands, and LEAD boundary calculation.
+---
+
+Daily or yearly source snapshots repeat unchanged dimension attributes on every extract. Converting repeated snapshot rows into Slowly Changing Dimension Type 2 (SCD2) intervals eliminates redundant versions while preserving history.
+
+Using `world_bank_indicators`:
+
+1. Flag rows where `income_group` differs from `LAG(income_group)` (or is the country's first year).
+2. Accumulate a `streak_id` per `country_code` ordered by `year ASC`.
+3. Collapse each streak to `valid_from_year = MIN(year)`.
+4. Derive `valid_to_year = LEAD(valid_from_year) OVER (...) - 1` (`NULL` for the latest interval) and `is_current` (`BOOLEAN`).
+
+Return `country_code`, `country_name`, `income_group`, `valid_from_year`, `valid_to_year`, and `is_current`, ordered by `country_code ASC, valid_from_year ASC`.

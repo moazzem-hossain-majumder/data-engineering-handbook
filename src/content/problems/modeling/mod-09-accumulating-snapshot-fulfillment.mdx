@@ -1,0 +1,92 @@
+---
+id: mod-09-accumulating-snapshot-fulfillment
+title: Accumulating Snapshot Fact Table for Order Fulfillment
+type: modeling
+difficulty: intermediate
+module: data-modeling
+tags:
+  - accumulating-snapshot
+  - fulfillment
+  - lag-metrics
+  - role-playing
+dataset: retail_orders
+prompt: 'Model a one-row-per-order accumulating snapshot fact table tracking milestone dates (ordered, paid, shipped, delivered) via role-playing date keys and precomputed fulfillment lag durations.'
+starterCode: |
+  -- Grain: One row per order (invoice_id)
+
+  CREATE TABLE fact_order_fulfillment (
+    invoice_id BIGINT PRIMARY KEY,
+    ...
+  );
+
+  -- Milestone update pattern when shipment or delivery occurs:
+  MERGE INTO fact_order_fulfillment ...
+hints:
+  - 'Use four role-playing foreign keys to dim_date: ordered_date_key, paid_date_key, shipped_date_key, and delivered_date_key.'
+  - 'Assign a sentinel dim_date row (such as date_key = -1 for Pending/Not Yet Occurred) for future milestone keys so inner joins to dim_date never silently drop in-flight orders.'
+  - 'Include both exact milestone timestamps and derived numeric lag durations (order_to_pay_hours, pay_to_ship_hours, ship_to_deliver_hours) updated via MERGE INTO as events arrive.'
+solution: |
+  -- Sentinel row in dim_date for unfinished milestones:
+  -- date_key = -1, calendar_date = NULL, date_label = 'Pending / Not Reached'
+
+  -- Grain: One row per order (invoice_id) updated in place across its lifecycle.
+  CREATE TABLE fact_order_fulfillment (
+    invoice_id BIGINT PRIMARY KEY,              -- degenerate dimension
+    customer_sk BIGINT NOT NULL REFERENCES dim_customer(customer_sk),
+    billing_country_key INTEGER NOT NULL REFERENCES dim_store_country(country_key),
+    -- Role-playing milestone date keys (-1 until milestone occurs):
+    ordered_date_key INTEGER NOT NULL REFERENCES dim_date(date_key),
+    paid_date_key INTEGER NOT NULL DEFAULT -1 REFERENCES dim_date(date_key),
+    shipped_date_key INTEGER NOT NULL DEFAULT -1 REFERENCES dim_date(date_key),
+    delivered_date_key INTEGER NOT NULL DEFAULT -1 REFERENCES dim_date(date_key),
+    -- Exact timestamps for sub-day SLA lag computation:
+    ordered_at TIMESTAMP NOT NULL,
+    paid_at TIMESTAMP,
+    shipped_at TIMESTAMP,
+    delivered_at TIMESTAMP,
+    -- Derived lag duration metrics (NULL until milestone pair completes):
+    order_to_pay_hours NUMERIC(10, 2),
+    pay_to_ship_hours NUMERIC(10, 2),
+    ship_to_deliver_hours NUMERIC(10, 2),
+    total_fulfillment_hours NUMERIC(10, 2),
+    -- Lifecycle state & order measures:
+    current_status VARCHAR(32) NOT NULL,        -- ordered, paid, shipped, delivered, cancelled
+    order_total_amount NUMERIC(12, 2) NOT NULL,
+    last_updated_at TIMESTAMP NOT NULL
+  );
+
+  -- Incremental MERGE pattern when new milestone events arrive:
+  MERGE INTO fact_order_fulfillment AS tgt
+  USING stg_order_milestone_updates AS src
+  ON tgt.invoice_id = src.invoice_id
+  WHEN MATCHED THEN UPDATE SET
+    paid_date_key = COALESCE(src.paid_date_key, tgt.paid_date_key),
+    paid_at = COALESCE(src.paid_at, tgt.paid_at),
+    shipped_date_key = COALESCE(src.shipped_date_key, tgt.shipped_date_key),
+    shipped_at = COALESCE(src.shipped_at, tgt.shipped_at),
+    delivered_date_key = COALESCE(src.delivered_date_key, tgt.delivered_date_key),
+    delivered_at = COALESCE(src.delivered_at, tgt.delivered_at),
+    order_to_pay_hours = EXTRACT(EPOCH FROM (COALESCE(src.paid_at, tgt.paid_at) - tgt.ordered_at)) / 3600.0,
+    pay_to_ship_hours = EXTRACT(EPOCH FROM (COALESCE(src.shipped_at, tgt.shipped_at) - COALESCE(src.paid_at, tgt.paid_at))) / 3600.0,
+    ship_to_deliver_hours = EXTRACT(EPOCH FROM (COALESCE(src.delivered_at, tgt.delivered_at) - COALESCE(src.shipped_at, tgt.shipped_at))) / 3600.0,
+    total_fulfillment_hours = EXTRACT(EPOCH FROM (COALESCE(src.delivered_at, tgt.delivered_at) - tgt.ordered_at)) / 3600.0,
+    current_status = src.current_status,
+    last_updated_at = CURRENT_TIMESTAMP
+  WHEN NOT MATCHED THEN INSERT (
+    invoice_id, customer_sk, billing_country_key,
+    ordered_date_key, ordered_at, current_status, order_total_amount, last_updated_at
+  ) VALUES (
+    src.invoice_id, src.customer_sk, src.billing_country_key,
+    src.ordered_date_key, src.ordered_at, src.current_status, src.order_total_amount, CURRENT_TIMESTAMP
+  );
+rubric:
+  - 'Declares exact one-row-per-order grain keyed by invoice_id.'
+  - 'Defines role-playing date FKs (ordered_date_key, paid_date_key, shipped_date_key, delivered_date_key) pointing to dim_date.'
+  - 'Handles incomplete future milestones cleanly (e.g., sentinel date_key = -1) without breaking inner joins.'
+  - 'Precomputes step-by-step lag duration metrics (order_to_pay_hours, pay_to_ship_hours, ship_to_deliver_hours) and updates rows in place via MERGE INTO.'
+explanation: 'Accumulating snapshots excel at pipeline and fulfillment bottleneck analysis where entities follow a well-defined finite sequence of milestones. Unlike append-only transaction fact tables, rows are revisited and updated via MERGE INTO as milestones occur, making step-to-step lag queries a simple scan rather than multi-way self-joins.'
+---
+
+In addition to recording `invoice_at` in `retail_orders`, the fulfillment platform emits payment confirmation, warehouse dispatch, and carrier delivery milestones for physical merchandise bundles.
+
+Design an accumulating snapshot fact table `fact_order_fulfillment` that lets operations analysts track in-flight orders and compute average hours spent between each fulfillment stage without self-joining an event log.

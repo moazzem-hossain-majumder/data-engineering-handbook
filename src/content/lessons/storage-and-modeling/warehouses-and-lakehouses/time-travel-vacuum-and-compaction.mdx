@@ -1,0 +1,286 @@
+---
+title: Time Travel, VACUUM, and Compaction
+description: Query historical snapshots safely, balance VACUUM retention windows against GDPR erasure, and optimize small-file layouts via bin-packing and Z-ordering.
+track: storage-and-modeling
+module: warehouses-and-lakehouses
+moduleNumber: 8
+order: 5
+difficulty: intermediate
+estimatedMinutes: 20
+prerequisites:
+  - delta-lake-and-apache-hudi
+tags:
+  - time-travel
+  - vacuum
+  - compaction
+  - z-ordering
+  - gdpr
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+An engineer accidentally deploys a broken `UPDATE` without a `WHERE` clause on a production customer table. Because lakehouse formats keep immutable Parquet files behind snapshot logs, rolling back via **time travel** (`RESTORE TABLE ... TO VERSION AS OF 41`) takes seconds. Yet those same immutable files create two hidden traps: `DELETE FROM users WHERE id = 9` leaves PII sitting inside old Parquet files for weeks (violating GDPR erasure SLAs unless purged), while setting `VACUUM RETAIN 0 HOURS` deletes files out from under active BI queries mid-flight!
+
+## Core idea
+
+Three operational maintenance primitives govern every production lakehouse:
+
+1. **Time Travel (`VERSION AS OF` / `TIMESTAMP AS OF`):** Reads the exact file list from an older commit or snapshot. Use time travel for reproducible ML model training, incident diffs ("what changed between 15:15 and 15:30?"), and instant bad-deploy rollbacks.
+2. **`VACUUM` and Snapshot Expiration:** Physically removes obsolete Parquet files no longer referenced by the current snapshot _and_ older than a safety **retention window** (typically **7 days / 168 hours** in Delta, or `expire_snapshots` in Iceberg).
+   - **Why retention matters:** Long-running readers that started under snapshot `v41` still read old Parquet files while `v42` commits. Running `VACUUM RETAIN 0 HOURS` rips files away from active readers, causing `FileNotFoundException`.
+   - **GDPR/CCPA erasure tension:** A logical `DELETE` only writes a new snapshot excluding the user's rows; old files still carry PII on S3 until you rewrite affected partitions, expire old snapshots, and run `VACUUM` past the legal window (shrinking time-travel history on PII tables to 24–72 hours or separating PII into isolated keyed vaults).
+3. **Compaction (Bin-Packing vs. Z-Ordering / Liquid Clustering):**
+   - **Bin-packing (`OPTIMIZE` / `rewrite_data_files`):** Merges thousands of tiny 500 KB streaming files into uniform ~128–512 MB Parquet files without re-sorting, slashing open-file overhead and metadata bloat.
+   - **Z-ordering / Hilbert Liquid Clustering:** Maps multi-column filter keys (`tenant_id, event_date`) along space-filling curves so queries filtering _either_ column prune maximum files cleanly.
+
+```mermaid
+flowchart LR
+  Small["1,000 tiny streaming files (1 MB each)"] -->|"Bin-pack compaction"| Optimal["8 compacted Parquet files (128 MB each)"]
+  OldSnap["Removed files (older than 168h)"] -->|"VACUUM"| Deleted["Physically deleted from S3"]
+  RecentSnap["Removed files (within 168h window)"] -->|"Safety window"| Kept["Retained for active readers & time travel"]
+```
+
+## Worked example
+
+First, let's simulate snapshot time-travel diffing on `github_events` in DuckDB, comparing event, actor, and commit counts as of `15:15:00Z` vs. `15:30:00Z` on `2024-01-15`:
+
+```sql
+WITH snap_t1 AS (
+  SELECT
+    '15:15:00Z_cutoff' AS snapshot_label,
+    COUNT(*) AS events,
+    COUNT(DISTINCT actor_id) AS actors,
+    SUM(commit_count) AS commits
+  FROM github_events
+  WHERE TIMESTAMP '2024-01-15 15:15:00' >= created_at
+),
+snap_t2 AS (
+  SELECT
+    '15:30:00Z_cutoff' AS snapshot_label,
+    COUNT(*) AS events,
+    COUNT(DISTINCT actor_id) AS actors,
+    SUM(commit_count) AS commits
+  FROM github_events
+  WHERE TIMESTAMP '2024-01-15 15:30:00' >= created_at
+)
+SELECT * FROM snap_t1
+UNION ALL
+SELECT * FROM snap_t2;
+```
+
+DuckDB output:
+
+```text
+snapshot_label   | events | actors | commits
+-----------------+--------+--------+--------
+15:15:00Z_cutoff |  10029 |   5027 |   21688
+15:30:00Z_cutoff |  19517 |   9447 |   40058
+```
+
+Second, let's implement a safe `VACUUM` retention filter in Python using a `168`-hour (7-day) safety window: only files that are both inactive _and_ removed strictly before the retention cutoff can be physically deleted:
+
+```python
+from datetime import datetime, timedelta, timezone
+
+now = datetime(2026, 11, 28, 12, 0, tzinfo=timezone.utc)
+cutoff = now - timedelta(hours=168)
+commits = [
+    {"ts": datetime(2026, 11, 10, 0, 0, tzinfo=timezone.utc), "add": ["f1.parquet", "f2.parquet"], "remove": []},
+    {"ts": datetime(2026, 11, 15, 0, 0, tzinfo=timezone.utc), "add": ["f3.parquet"], "remove": ["f1.parquet"]},
+    {"ts": datetime(2026, 11, 25, 0, 0, tzinfo=timezone.utc), "add": ["f4.parquet"], "remove": ["f2.parquet"]},
+]
+
+active: set[str] = set()
+removed_at: dict[str, datetime] = {}
+for c in commits:
+    for f in c["add"]:
+        active.add(f)
+        removed_at.pop(f, None)
+    for f in c["remove"]:
+        active.discard(f)
+        removed_at[f] = c["ts"]
+
+vacuum_delete = sorted(f for f, ts in removed_at.items() if f not in active and cutoff > ts)
+safety_retained = sorted(f for f, ts in removed_at.items() if f not in active and ts >= cutoff)
+print(f"active={sorted(active)} vacuum_delete={vacuum_delete} safety_retained={safety_retained}")
+```
+
+Python output:
+
+```text
+active=['f3.parquet', 'f4.parquet'] vacuum_delete=['f1.parquet'] safety_retained=['f2.parquet']
+```
+
+Key mechanics explained:
+
+- `f1.parquet` (removed Nov 15, older than the Nov 21 `cutoff`) moves into `vacuum_delete`, freeing cloud storage safely.
+- `f2.parquet` (removed Nov 25, inside the 168-hour window) stays in `safety_retained` so running queries and recent time-travel checks never break.
+- `removed_at.pop(f, None)`: protects against re-added files during idempotent pipeline retries.
+
+## Common mistakes
+
+- **Setting `VACUUM RETAIN 0 HOURS` in production to save storage:** Symptom: active Spark or DuckDB jobs scanning snapshot `v41` crash with `FileNotFoundException` mid-run whenever a compaction or merge finishes concurrently. Fix: preserve at least 24–168 hours of retention above your longest query runtime (`7 days` is the safe default).
+- **Assuming `DELETE FROM table WHERE user_id = 42` satisfies GDPR erasure immediately:** Symptom: old Parquet snapshots from yesterday still hold user 42's email and address on S3 for weeks or indefinitely if `VACUUM` is never scheduled. Fix: isolate PII in a separate pseudonymized vault or run `DELETE`, expire snapshots, and `VACUUM` within your compliance SLA window.
+- **Re-compacting already-compacted historical partitions every night:** Symptom: running `OPTIMIZE` across the entire 5-year table wastes massive compute rewriting cold 512 MB files identically. Fix: filter compaction strictly to recent active partitions (`WHERE event_date >= CURRENT_DATE - 3`) or rely on incremental liquid clustering.
+- **Z-ordering on five columns simultaneously:** Symptom: space-filling locality dilutes exponentially beyond 2–3 dimensions, yielding nearly zero pruning gain at high rewrite CPU cost. Fix: Z-order on at most 2–3 high-frequency filter columns.
+
+## Practice
+
+Analyze snapshot time travel, plan small-file compaction, and validate safe `VACUUM` retention logic in these problems:
+
+- <a href={withBase('/problems/sql-98-github-time-travel-cutoff-snapshot/')}>Reproduce GitHub Snapshot Metrics Across Time-Travel Cutoffs</a>: compare cumulative state across point-in-time cutoff
+  timestamps.
+- <a href={withBase('/problems/sql-99-wikimedia-small-file-compaction-plan/')}>Plan Small-File Compaction Targets on Wikimedia Pageviews</a>: identify tiny prefix shards and compute compacted target
+  file counts.
+- <a href={withBase('/problems/py-37-delta-log-vacuum-retention/')}>Compute Safe Delta Lake VACUUM Candidates in Python</a>: enforce retention cutoffs cleanly without deleting active or recent files.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="lakehouse-time-travel-vacuum"
+  questions={[
+    {
+      id: 'q1-vacuum-zero-hours',
+      prompt: 'Why is running VACUUM RETAIN 0 HOURS dangerous while analytics jobs are querying a live table?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'It converts Parquet files into CSV.',
+          explanation: 'VACUUM deletes unreferenced files without reformatting them.',
+        },
+        {
+          label: 'B',
+          text: 'It deletes old files still being read by concurrent queries that started on an earlier snapshot, causing FileNotFoundException.',
+          explanation: 'Retention windows protect active snapshot readers from mid-flight deletions.',
+        },
+        {
+          label: 'C',
+          text: 'It clears only the _delta_log JSON files while keeping data.',
+          explanation: 'VACUUM deletes unreferenced Parquet data files, not active metadata.',
+        },
+        {
+          label: 'D',
+          text: 'It disables column compression.',
+          explanation: 'VACUUM manages file lifecycles, not compression codecs.',
+        },
+      ],
+    },
+    {
+      id: 'q2-gdpr-time-travel',
+      prompt: 'After running DELETE FROM users WHERE user_id = 42 on a lakehouse table, why can user 42 data still exist on S3?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Immutable Parquet files from prior snapshots still hold the deleted row until old snapshots expire and VACUUM purges them.',
+          explanation: 'Compliance erasure requires rewriting affected files (copy-on-write or purge) plus snapshot expiration and VACUUM.',
+        },
+        {
+          label: 'B',
+          text: 'S3 ignores SQL DELETE commands permanently.',
+          explanation: 'The table engine creates a new snapshot excluding the row; physical deletion waits for VACUUM.',
+        },
+        {
+          label: 'C',
+          text: 'Z-ordering duplicates PII into every partition.',
+          explanation: 'Z-ordering clusters rows without intentionally duplicating them across partitions.',
+        },
+        {
+          label: 'D',
+          text: 'SQL WHERE clauses ignore integer IDs.',
+          explanation: 'Filter matching works normally; file immutability delays physical removal.',
+        },
+      ],
+    },
+    {
+      id: 'q3-binpack-vs-zorder',
+      prompt: 'What is the core difference between bin-pack compaction and Z-ordering?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Bin-packing runs only on CSV files.',
+          explanation: 'Compaction targets columnar formats such as Parquet and ORC.',
+        },
+        {
+          label: 'B',
+          text: 'Z-ordering creates tiny 1 MB files intentionally.',
+          explanation: 'Both aim for healthy ~128-512 MB target files.',
+        },
+        {
+          label: 'C',
+          text: 'Bin-packing merges small files to target size without sorting, whereas Z-ordering clusters rows across multiple columns for tighter min/max pruning.',
+          explanation: 'Use lightweight bin-packing to fix small-file storms and Z-ordering/liquid clustering when multi-column filters need better file skipping.',
+        },
+        {
+          label: 'D',
+          text: 'Bin-packing disables time travel.',
+          explanation: 'Both operations write new compacted files in a fresh atomic snapshot while preserving time travel within retention.',
+        },
+      ],
+    },
+    {
+      id: 'q4-zorder-column-limit',
+      prompt: 'Why should Z-ordering typically include only 2 to 3 columns rather than 10 columns?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Parquet headers allow at most 3 columns.',
+          explanation: 'Parquet supports thousands of columns.',
+        },
+        {
+          label: 'B',
+          text: 'Z-ordering fails on VARCHAR columns.',
+          explanation: 'Strings and numbers both participate in Z-ordering.',
+        },
+        {
+          label: 'C',
+          text: 'Delta logs store only 3 stats.',
+          explanation: 'Delta tracks stats across configured columns.',
+        },
+        {
+          label: 'D',
+          text: 'Locality across space-filling curves dilutes quickly as dimensions increase, cutting pruning effectiveness per column.',
+          explanation: 'Co-locating 2-3 primary filter columns yields far stronger min/max ranges than spreading across 10.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (0-hour retention breaks concurrent readers), 2-A (prior snapshots hold PII until expired and vacuumed), 3-C
+    (bin-packing fixes file size; Z-ordering improves multi-column pruning), 4-D (Z-order locality dilutes beyond 2-3 columns).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Delta Lake Docs: Optimizations, Z-Ordering, Liquid Clustering, and VACUUM',
+      url: 'https://docs.delta.io/latest/optimizations-oss.html',
+      note: 'Production reference for OPTIMIZE, bin-packing, ZORDER, and safe VACUUM retention windows.',
+    },
+    {
+      title: 'Apache Iceberg Docs: Maintenance (expire_snapshots and rewrite_data_files)',
+      url: 'https://iceberg.apache.org/docs/latest/maintenance/',
+      note: 'Procedures for compacting small streaming files, expiring snapshots, and cleaning orphan files.',
+    },
+    {
+      title: 'data-engineering-community/data-engineering-wiki: Compaction and File Sizing',
+      url: 'https://github.com/data-engineering-community/data-engineering-wiki',
+      note: 'Operational patterns balancing query latency, time travel retention, and storage cleanup costs.',
+    },
+  ]}
+/>

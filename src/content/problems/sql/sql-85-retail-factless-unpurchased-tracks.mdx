@@ -1,0 +1,73 @@
+---
+id: sql-85-retail-factless-unpurchased-tracks
+title: Factless Coverage Audit of Unpurchased Tracks
+type: sql
+difficulty: advanced
+module: data-modeling
+tags:
+  - factless-fact
+  - anti-join
+  - retail
+datasets:
+  - retail_tracks
+  - retail_order_items
+prompt: 'Measure catalog sell-through vs unpurchased inventory per genre_name by joining retail_tracks against distinct purchased track_ids in retail_order_items (or NOT EXISTS). Return genre_name, catalog_tracks, purchased_tracks, unpurchased_tracks, and sell_through_pct (ROUND(100.0 * purchased_tracks / catalog_tracks, 2)), ordered by sell_through_pct ASC, catalog_tracks DESC, genre_name ASC.'
+starterCode: |
+  WITH purchased AS (
+    SELECT DISTINCT track_id
+    FROM retail_order_items
+  )
+  SELECT
+    t.genre_name,
+    COUNT(*) AS catalog_tracks
+  FROM retail_tracks t
+  LEFT JOIN purchased p
+    ON t.track_id = p.track_id
+  -- Add purchased_tracks, unpurchased_tracks, and sell_through_pct
+  GROUP BY t.genre_name;
+hints:
+  - 'Using the deduplicated purchased CTE prevents multiplying catalog tracks that sold multiple times.'
+  - 'Count p.track_id for purchased_tracks and COUNT(*) - COUNT(p.track_id) (or FILTER WHERE p.track_id IS NULL) for unpurchased_tracks.'
+  - 'Compute ROUND(100.0 * COUNT(p.track_id) / COUNT(*), 2) AS sell_through_pct and order by sell_through_pct ASC, catalog_tracks DESC, t.genre_name ASC.'
+expectedQuery: |
+  WITH purchased AS (
+    SELECT DISTINCT track_id
+    FROM retail_order_items
+  )
+  SELECT
+    t.genre_name,
+    COUNT(*) AS catalog_tracks,
+    COUNT(p.track_id) AS purchased_tracks,
+    COUNT(*) - COUNT(p.track_id) AS unpurchased_tracks,
+    ROUND(100.0 * COUNT(p.track_id) / COUNT(*), 2) AS sell_through_pct
+  FROM retail_tracks t
+  LEFT JOIN purchased p
+    ON t.track_id = p.track_id
+  GROUP BY t.genre_name
+  ORDER BY sell_through_pct ASC, catalog_tracks DESC, t.genre_name ASC;
+orderByMatters: true
+solution: |
+  WITH purchased AS (
+    SELECT DISTINCT track_id
+    FROM retail_order_items
+  )
+  SELECT
+    t.genre_name,
+    COUNT(*) AS catalog_tracks,
+    COUNT(p.track_id) AS purchased_tracks,
+    COUNT(*) - COUNT(p.track_id) AS unpurchased_tracks,
+    ROUND(100.0 * COUNT(p.track_id) / COUNT(*), 2) AS sell_through_pct
+  FROM retail_tracks t
+  LEFT JOIN purchased p
+    ON t.track_id = p.track_id
+  GROUP BY t.genre_name
+  ORDER BY sell_through_pct ASC, catalog_tracks DESC, t.genre_name ASC;
+explanation: Fact tables only record events that happened; pairing the catalog dimension against distinct fact keys surfaces zero-activity inventory (unpurchased tracks) that standard inner-joined sales reports hide.
+---
+
+Standard inner joins between `retail_order_items` and `retail_tracks` drop tracks that never sold, creating survivorship bias in catalog health reports.
+
+1. Deduplicate `retail_order_items` to distinct `track_id` values.
+2. `LEFT JOIN` onto `retail_tracks` and aggregate by `genre_name`.
+
+Return `genre_name`, `catalog_tracks`, `purchased_tracks`, `unpurchased_tracks`, and `sell_through_pct` (`ROUND(100.0 * purchased_tracks / catalog_tracks, 2)`), ordered by `sell_through_pct ASC, catalog_tracks DESC, genre_name ASC`.

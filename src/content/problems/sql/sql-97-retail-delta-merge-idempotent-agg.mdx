@@ -1,0 +1,138 @@
+---
+id: sql-97-retail-delta-merge-idempotent-agg
+title: Idempotent Delta MERGE Over Overlapping Batches
+type: sql
+difficulty: intermediate
+module: warehouses-and-lakehouses
+tags:
+  - delta-lake
+  - idempotency
+  - merge
+  - retail
+datasets:
+  - retail_orders
+  - retail_order_items
+prompt: "Simulate an idempotent Delta Lake MERGE over overlapping backfill batches in retail_orders: combine batch_1 (invoice_at >= TIMESTAMP '2024-01-01 00:00:00' AND invoice_at < TIMESTAMP '2025-01-01 00:00:00') with an overlapping replay batch_2 (invoice_at >= TIMESTAMP '2024-10-01 00:00:00' AND invoice_at < TIMESTAMP '2025-04-01 00:00:00') via UNION ALL, deduplicate to one row per invoice_id (just like MERGE ON target.invoice_id = source.invoice_id), join pre-aggregated retail_order_items (item_count = SUM(quantity)), and aggregate by order_month (CAST(DATE_TRUNC('month', invoice_at) AS DATE)). Return order_month, invoice_count, item_count, and reconciled_revenue (ROUND(SUM(total), 2)), ordered by order_month ASC."
+starterCode: |
+  WITH combined_batches AS (
+    SELECT invoice_id, invoice_at, total, 1 AS batch_priority
+    FROM retail_orders
+    WHERE invoice_at >= TIMESTAMP '2024-01-01 00:00:00'
+      AND invoice_at < TIMESTAMP '2025-01-01 00:00:00'
+    UNION ALL
+    SELECT invoice_id, invoice_at, total, 2 AS batch_priority
+    FROM retail_orders
+    WHERE invoice_at >= TIMESTAMP '2024-10-01 00:00:00'
+      AND invoice_at < TIMESTAMP '2025-04-01 00:00:00'
+  )
+  -- Deduplicate combined_batches on invoice_id, join pre-aggregated retail_order_items, and aggregate by order_month
+  SELECT COUNT(*) AS raw_union_rows FROM combined_batches;
+hints:
+  - 'Deduplicate combined_batches using ROW_NUMBER() OVER (PARTITION BY invoice_id ORDER BY batch_priority DESC) = 1 so Q4 2024 overlap rows appear only once.'
+  - 'Pre-aggregate retail_order_items by invoice_id to compute SUM(quantity) AS item_count before joining to merged_orders.'
+  - "Group by CAST(DATE_TRUNC('month', m.invoice_at) AS DATE) AS order_month and sort by order_month ASC."
+expectedQuery: |
+  WITH combined_batches AS (
+    SELECT invoice_id, invoice_at, total, 1 AS batch_priority
+    FROM retail_orders
+    WHERE invoice_at >= TIMESTAMP '2024-01-01 00:00:00'
+      AND invoice_at < TIMESTAMP '2025-01-01 00:00:00'
+    UNION ALL
+    SELECT invoice_id, invoice_at, total, 2 AS batch_priority
+    FROM retail_orders
+    WHERE invoice_at >= TIMESTAMP '2024-10-01 00:00:00'
+      AND invoice_at < TIMESTAMP '2025-04-01 00:00:00'
+  ),
+  merged_orders AS (
+    SELECT
+      invoice_id,
+      invoice_at,
+      total
+    FROM (
+      SELECT
+        invoice_id,
+        invoice_at,
+        total,
+        ROW_NUMBER() OVER (
+          PARTITION BY invoice_id
+          ORDER BY batch_priority DESC
+        ) AS rn
+      FROM combined_batches
+    ) ranked
+    WHERE rn = 1
+  ),
+  order_items_agg AS (
+    SELECT
+      invoice_id,
+      SUM(quantity) AS item_count
+    FROM retail_order_items
+    GROUP BY invoice_id
+  )
+  SELECT
+    CAST(DATE_TRUNC('month', m.invoice_at) AS DATE) AS order_month,
+    COUNT(*) AS invoice_count,
+    SUM(COALESCE(oi.item_count, 0)) AS item_count,
+    ROUND(SUM(m.total), 2) AS reconciled_revenue
+  FROM merged_orders m
+  LEFT JOIN order_items_agg oi
+    ON m.invoice_id = oi.invoice_id
+  GROUP BY order_month
+  ORDER BY order_month ASC;
+orderByMatters: true
+solution: |
+  WITH combined_batches AS (
+    SELECT invoice_id, invoice_at, total, 1 AS batch_priority
+    FROM retail_orders
+    WHERE invoice_at >= TIMESTAMP '2024-01-01 00:00:00'
+      AND invoice_at < TIMESTAMP '2025-01-01 00:00:00'
+    UNION ALL
+    SELECT invoice_id, invoice_at, total, 2 AS batch_priority
+    FROM retail_orders
+    WHERE invoice_at >= TIMESTAMP '2024-10-01 00:00:00'
+      AND invoice_at < TIMESTAMP '2025-04-01 00:00:00'
+  ),
+  merged_orders AS (
+    SELECT
+      invoice_id,
+      invoice_at,
+      total
+    FROM (
+      SELECT
+        invoice_id,
+        invoice_at,
+        total,
+        ROW_NUMBER() OVER (
+          PARTITION BY invoice_id
+          ORDER BY batch_priority DESC
+        ) AS rn
+      FROM combined_batches
+    ) ranked
+    WHERE rn = 1
+  ),
+  order_items_agg AS (
+    SELECT
+      invoice_id,
+      SUM(quantity) AS item_count
+    FROM retail_order_items
+    GROUP BY invoice_id
+  )
+  SELECT
+    CAST(DATE_TRUNC('month', m.invoice_at) AS DATE) AS order_month,
+    COUNT(*) AS invoice_count,
+    SUM(COALESCE(oi.item_count, 0)) AS item_count,
+    ROUND(SUM(m.total), 2) AS reconciled_revenue
+  FROM merged_orders m
+  LEFT JOIN order_items_agg oi
+    ON m.invoice_id = oi.invoice_id
+  GROUP BY order_month
+  ORDER BY order_month ASC;
+explanation: Merging overlapping lookback windows on the unique invoice_id key makes pipeline re-runs idempotent, preventing Q4 2024 orders from doubling when a late-arriving backfill overlaps prior extracts.
+---
+
+Lakehouse pipelines routinely replay overlapping lookback windows (`2024-10-01` to `2025-04-01` overlapping `2024-01-01` to `2025-01-01`) to catch late updates. Without key-based deduplication like Delta `MERGE`, replayed months double in size.
+
+1. Combine both overlapping `retail_orders` windows with `UNION ALL` and deduplicate to 1 row per `invoice_id` keeping `batch_priority DESC`.
+2. Join pre-aggregated `retail_order_items` (`item_count = SUM(quantity)`).
+3. Aggregate by `order_month = CAST(DATE_TRUNC('month', invoice_at) AS DATE)`.
+
+Return `order_month`, `invoice_count`, `item_count`, and `reconciled_revenue` (`ROUND(SUM(total), 2)`), ordered by `order_month ASC`.

@@ -1,0 +1,296 @@
+---
+title: Cumulative Tables and Array Metrics
+description: Build compact stateful entity history tables using FULL OUTER JOIN accumulation, nested arrays, and 32-bit integer activity bitmaps.
+track: storage-and-modeling
+module: data-modeling
+moduleNumber: 7
+order: 7
+difficulty: advanced
+estimatedMinutes: 25
+prerequisites:
+  - slowly-changing-dimensions-0-to-6
+tags:
+  - cumulative-tables
+  - full-outer-join
+  - arrays
+  - bitmaps
+  - retention
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Computing 28-day Monthly Active Users (MAU), retention cohorts, or 10-year country GDP trajectories by re-scanning raw event logs every morning grows quadratically as history accumulates. When 500 million daily clickstream events pile up over two years, a simple "days active in the past 30 days" dashboard burns thousands of dollars scanning cold partitions. Cumulative tables compress an entity's entire historical state into **one row per entity per snapshot period**, turning multi-month scans into a single-day lookup.
+
+## Core idea
+
+A cumulative table pipeline evolves yesterday's cumulative state forward by one increment using a **`FULL OUTER JOIN`** between `yesterday` (existing accumulated state) and `today` (latest incremental slice):
+
+1. **Both present (`y.id` and `t.id`):** Keep the entity and append today's struct or active bit onto `y.history_array`.
+2. **Only in `today` (`y.id IS NULL`):** Brand-new entity; initialize `[today_struct]` as a 1-element array.
+3. **Only in `yesterday` (`t.id IS NULL`):** Quiet or churned entity; carry `y.history_array` forward (optionally incrementing `periods_since_last_active`) so the entity never vanishes from today's snapshot.
+
+```mermaid
+flowchart LR
+  Y["yesterday (snapshot t-1: entity_id, history_array, bitmap)"] -->|"FULL OUTER JOIN on entity_id"| Merge["COALESCE(y.id, t.id) + array append / bit shift"]
+  T["today (incremental events at t)"] -->|"FULL OUTER JOIN on entity_id"| Merge
+  Merge --> Out["today cumulative snapshot (1 row per entity with full history)"]
+```
+
+For high-scale user activity (`DAU`, `WAU`, `MAU`), replace nested arrays with a single **32-bit integer bitmap (`datelist_int`)**: each daily run shifts yesterday's integer left by 1 bit (`(prev * 2) | active_today`) and masks to 30 bits (`& ((2 ** 30) - 1)`). Bit `0` is today (`DAU`), the lowest 7 bits give `WAU` via `.bit_count()`, and all 30 bits give `MAU` in **4 bytes per user per day**.
+
+## Worked example
+
+First, let's execute one cumulative `FULL OUTER JOIN` transition in DuckDB using `world_bank_indicators`, merging `year = 2022` cumulative state (`yesterday`) with `year = 2023` metrics (`today`) into an array of typed `STRUCT` records per country:
+
+```sql
+WITH yesterday AS (
+  SELECT
+    country_code,
+    country_name,
+    [STRUCT_PACK(yr := year, gdp_b := ROUND(gdp_usd / 1e9, 2))] AS gdp_history,
+    population AS latest_population
+  FROM world_bank_indicators
+  WHERE year = 2022 AND gdp_usd IS NOT NULL
+),
+today AS (
+  SELECT
+    country_code,
+    country_name,
+    year,
+    ROUND(gdp_usd / 1e9, 2) AS gdp_b,
+    population
+  FROM world_bank_indicators
+  WHERE year = 2023 AND gdp_usd IS NOT NULL
+),
+cumulative AS (
+  SELECT
+    COALESCE(y.country_code, t.country_code) AS country_code,
+    COALESCE(t.country_name, y.country_name) AS country_name,
+    CASE
+      WHEN y.gdp_history IS NULL THEN [STRUCT_PACK(yr := t.year, gdp_b := t.gdp_b)]
+      WHEN t.year IS NULL THEN y.gdp_history
+      ELSE list_concat(y.gdp_history, [STRUCT_PACK(yr := t.year, gdp_b := t.gdp_b)])
+    END AS gdp_history,
+    COALESCE(t.population, y.latest_population) AS latest_population
+  FROM yesterday y
+  FULL OUTER JOIN today t ON y.country_code = t.country_code
+)
+SELECT
+  country_code,
+  country_name,
+  len(gdp_history) AS years_tracked,
+  gdp_history[1].gdp_b AS gdp_2022_b,
+  gdp_history[2].gdp_b AS gdp_2023_b
+FROM cumulative
+WHERE len(gdp_history) = 2
+ORDER BY gdp_2023_b DESC
+LIMIT 5;
+```
+
+DuckDB output:
+
+```text
+country_code | country_name  | years_tracked | gdp_2022_b | gdp_2023_b
+-------------+---------------+---------------+------------+-----------
+USA          | United States |             2 |   26054.61 |   27811.52
+CHN          | China         |             2 |   18316.77 |   18270.36
+DEU          | Germany       |             2 |    4201.02 |    4562.21
+JPN          | Japan         |             2 |    4447.98 |    4384.85
+IND          | India         |             2 |    3249.94 |    3500.91
+```
+
+Next, see how the compact 30-day integer bitmap tracks DAU, WAU, and MAU in Python across active and inactive days using bitwise shifts and `int.bit_count()`:
+
+```python
+MASK_30D = (2**30) - 1
+MASK_7D = (2**7) - 1
+yesterday_state = {101: 0b0000101, 102: 0b1000000}
+active_today = {101, 103}
+
+for uid in sorted(set(yesterday_state) | active_today):
+    prev = yesterday_state.get(uid, 0)
+    nxt = ((prev * 2) | (1 if uid in active_today else 0)) & MASK_30D
+    print(f"user={uid} bitmap={nxt:08b} dau={nxt & 1} wau={(nxt & MASK_7D).bit_count()} mau={nxt.bit_count()}")
+```
+
+Python output:
+
+```text
+user=101 bitmap=00001011 dau=1 wau=3 mau=3
+user=102 bitmap=10000000 dau=0 wau=0 mau=1
+user=103 bitmap=00000001 dau=1 wau=1 mau=1
+```
+
+Key mechanics explained:
+
+- `COALESCE(y.country_code, t.country_code)`: preserves both dormant entities (present only in `yesterday`) and brand-new entities (present only in `today`).
+- `list_concat(y.gdp_history, [...])`: keeps the array append strictly typed without `NULL` gaps, enabling instant `gdp_history[N]` index lookups without self-joins.
+- `((prev * 2) | is_active) & MASK_30D`: shifts prior bits left one day (aging out day 31 via the 30-bit mask) while recording today's activity in bit `0`, making `WAU` and `MAU` single-instruction population counts.
+
+## Common mistakes
+
+- **Using `LEFT JOIN` from `today` instead of `FULL OUTER JOIN`:** Symptom: any user or country inactive on `today` drops out of the cumulative table completely, breaking `MAU` and retention denominators. Fix: always use `FULL OUTER JOIN` with `COALESCE(y.key, t.key)`.
+- **Appending duplicate entries on pipeline retries (non-idempotent re-runs):** Symptom: re-running Tuesday's job appends Tuesday twice to `history_array` and shifts bitmaps forward by two days. Fix: filter `yesterday` strictly to `snapshot_date = run_date - 1` and overwrite partition `snapshot_date = run_date` atomically.
+- **Letting history arrays grow unbounded on high-frequency entities:** Symptom: storing 5,000 daily structs per user across 100 million users bloats Parquet row groups and triggers OOM during array serialization. Fix: cap sliding arrays to N periods, archive older spans into annual summary columns, or switch to compact bitmaps.
+- **Writing `CONCAT` with bare `NULL` structs in SQL arrays:** Symptom: `y.arr || NULL` turns the entire array `NULL` in some SQL engines. Fix: branch explicitly with `CASE WHEN t.key IS NULL THEN y.arr` before concatenating.
+
+## Practice
+
+Build stateful cumulative arrays, `FULL OUTER JOIN` snapshots, and compact bitmaps across these modeling, SQL, and Python problems:
+
+- <a href={withBase('/problems/mod-13-cumulative-user-activity/')}>Design a Cumulative User Activity and Retention Table</a>: choose keys, nested history types, and idempotent backfill boundaries.
+- <a href={withBase('/problems/sql-87-world-bank-cumulative-history-array/')}>Build Cumulative World Bank History Arrays</a>: step yearly country indicators forward via `FULL OUTER JOIN` and `STRUCT`
+  lists.
+- <a href={withBase('/problems/sql-89-github-cumulative-actor-activity/')}>Track Cumulative GitHub Actor Activity Windows</a>: accumulate actor push and PR counts across consecutive time buckets.
+- <a href={withBase('/problems/py-35-cumulative-activity-bitmap/')}>Compute DAU, WAU, and MAU from Activity Bitmaps</a>: update 30-day integer bitmasks in Python and count active rolling windows.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="modeling-cumulative-arrays"
+  questions={[
+    {
+      id: 'q1-full-outer-join',
+      prompt: 'Why must a cumulative table pipeline use FULL OUTER JOIN between yesterday and today instead of INNER or LEFT JOIN?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'FULL OUTER JOIN runs faster than INNER JOIN on small tables.',
+          explanation: 'FULL OUTER JOIN is needed for correctness, not raw speed.',
+        },
+        {
+          label: 'B',
+          text: 'It preserves both brand-new entities appearing only today and dormant entities present only yesterday.',
+          explanation: 'Dropping dormant entities from yesterday loses historical state needed for 7-day and 30-day active metrics.',
+        },
+        {
+          label: 'C',
+          text: 'SQL arrays only work inside FULL OUTER JOIN.',
+          explanation: 'Arrays work in any query clause.',
+        },
+        {
+          label: 'D',
+          text: 'FULL OUTER JOIN automatically deduplicates duplicate rows in today.',
+          explanation: 'You must aggregate or deduplicate today to one row per entity before joining.',
+        },
+      ],
+    },
+    {
+      id: 'q2-bitmap-shift',
+      prompt: 'In a 30-day activity bitmap where bit 0 is today, what does ((prev << 1) | 0) & ((1 << 30) - 1) represent?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'The user was inactive today, all prior days aged by 1 position, and day 31 dropped off.',
+          explanation: 'Left-shifting advances every historical bit by one day while bitmasking drops bits older than 30 days.',
+        },
+        {
+          label: 'B',
+          text: 'The user became active today and reset prior history to zero.',
+          explanation: 'Bitwise OR with 0 marks today inactive while shifting prior bits.',
+        },
+        {
+          label: 'C',
+          text: 'The user had 30 events today.',
+          explanation: 'Each bit stores boolean daily activity rather than event count.',
+        },
+        {
+          label: 'D',
+          text: 'The user deleted their account.',
+          explanation: 'Inactivity leaves historical bits intact until they age past 30 days.',
+        },
+      ],
+    },
+    {
+      id: 'q3-idempotent-cumulative',
+      prompt: 'Why is cumulative table computation inherently sequential across dates (day 1 -> day 2 -> day 3)?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'DuckDB disallows parallel joins on arrays.',
+          explanation: 'The dependency is logical, not an engine limitation.',
+        },
+        {
+          label: 'B',
+          text: 'Bitmaps cannot be stored in Parquet.',
+          explanation: 'Integer bitmaps store cleanly in Parquet columns.',
+        },
+        {
+          label: 'C',
+          text: 'Each snapshot depends on yesterday snapshot output, so backfilling a bug on day 5 requires replaying day 5 through today in order.',
+          explanation: 'Reading day t-1 to produce day t makes backfills serial unless you partition or recompute from raw facts.',
+        },
+        {
+          label: 'D',
+          text: 'FULL OUTER JOIN only works on single-core machines.',
+          explanation: 'Distributed engines run hash-partitioned full outer joins across nodes.',
+        },
+      ],
+    },
+    {
+      id: 'q4-unbounded-array-risk',
+      prompt: 'What operational risk arises if you append daily structs to an uncapped array for 10 years?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Array indexing switches from 1-based to 0-based.',
+          explanation: 'Indexing semantics stay constant regardless of length.',
+        },
+        {
+          label: 'B',
+          text: 'COALESCE stops handling NULL keys.',
+          explanation: 'COALESCE behavior is independent of array length.',
+        },
+        {
+          label: 'C',
+          text: 'FULL OUTER JOIN turns into CROSS JOIN.',
+          explanation: 'Join keys stay 1-to-1 per entity.',
+        },
+        {
+          label: 'D',
+          text: 'Per-row byte size grows continuously, bloating Parquet row groups and slowing scans.',
+          explanation: 'Bound sliding arrays to fixed windows or switch to bitmaps and periodic summary buckets.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (FULL OUTER JOIN preserves both new and dormant entities), 2-A (inactive today, shift left and mask 30 days), 3-C
+    (day t depends on day t-1), 4-D (uncapped arrays bloat row groups).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Zach Wilson (EcZachly): Cumulative Table Design and Datelist Int Patterns',
+      url: 'https://github.com/DataExpert-io/data-engineer-handbook',
+      note: 'Open curriculum notes detailing FULL OUTER JOIN accumulation and compact datelist integer bitmasks.',
+    },
+    {
+      title: 'DuckDB Documentation: List Functions and Structs',
+      url: 'https://duckdb.org/docs/sql/functions/list.html',
+      note: 'Reference for list_concat, len(), and STRUCT_PACK used in cumulative SQL snapshots.',
+    },
+    {
+      title: 'data-engineering-community/data-engineering-wiki: Dimensional Patterns',
+      url: 'https://github.com/data-engineering-community/data-engineering-wiki',
+      note: 'Community trade-offs comparing cumulative tables against raw event scans and SCD Type 2.',
+    },
+  ]}
+/>

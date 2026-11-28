@@ -1,0 +1,119 @@
+---
+id: sql-82-retail-conformed-country-geo-bridge
+title: Conformed Country Dimension Across Customers and Orders
+type: sql
+difficulty: intermediate
+module: data-modeling
+tags:
+  - conformed-dimensions
+  - pre-aggregation
+  - retail
+datasets:
+  - retail_customers
+  - retail_orders
+prompt: 'Build a conformed geography dimension uniting retail_customers.country and retail_orders.billing_country via UNION. Pre-aggregate retail_customers by country (customer_count, distinct_cities) and retail_orders by billing_country (order_count, total_revenue = SUM(total)), then join both onto the conformed country list. Return country, customer_count, distinct_cities, order_count, total_revenue (ROUND(..., 2)), and revenue_per_customer (ROUND(total_revenue / NULLIF(customer_count, 0), 2)), ordered by total_revenue DESC, country ASC.'
+starterCode: |
+  WITH dim_country AS (
+    SELECT country FROM retail_customers
+    UNION
+    SELECT billing_country AS country FROM retail_orders
+  ),
+  cust_agg AS (
+    SELECT country, COUNT(*) AS customer_count, COUNT(DISTINCT city) AS distinct_cities
+    FROM retail_customers
+    GROUP BY country
+  )
+  SELECT
+    d.country,
+    COALESCE(c.customer_count, 0) AS customer_count,
+    COALESCE(c.distinct_cities, 0) AS distinct_cities
+  FROM dim_country d
+  LEFT JOIN cust_agg c
+    ON d.country = c.country
+  -- Add order_agg CTE and compute order_count, total_revenue, and revenue_per_customer
+  ;
+hints:
+  - 'Add order_agg AS (SELECT billing_country AS country, COUNT(*) AS order_count, SUM(total) AS total_revenue FROM retail_orders GROUP BY billing_country).'
+  - 'LEFT JOIN both cust_agg and order_agg onto dim_country to avoid customer-to-order many-to-one multiplication.'
+  - 'Round total_revenue and revenue_per_customer to 2 decimals and order by total_revenue DESC, d.country ASC.'
+expectedQuery: |
+  WITH dim_country AS (
+    SELECT country FROM retail_customers
+    UNION
+    SELECT billing_country AS country FROM retail_orders
+  ),
+  cust_agg AS (
+    SELECT
+      country,
+      COUNT(*) AS customer_count,
+      COUNT(DISTINCT city) AS distinct_cities
+    FROM retail_customers
+    GROUP BY country
+  ),
+  order_agg AS (
+    SELECT
+      billing_country AS country,
+      COUNT(*) AS order_count,
+      SUM(total) AS total_revenue
+    FROM retail_orders
+    GROUP BY billing_country
+  )
+  SELECT
+    d.country,
+    COALESCE(c.customer_count, 0) AS customer_count,
+    COALESCE(c.distinct_cities, 0) AS distinct_cities,
+    COALESCE(o.order_count, 0) AS order_count,
+    ROUND(COALESCE(o.total_revenue, 0.0), 2) AS total_revenue,
+    ROUND(COALESCE(o.total_revenue, 0.0) / NULLIF(c.customer_count, 0), 2) AS revenue_per_customer
+  FROM dim_country d
+  LEFT JOIN cust_agg c
+    ON d.country = c.country
+  LEFT JOIN order_agg o
+    ON d.country = o.country
+  ORDER BY total_revenue DESC, d.country ASC;
+orderByMatters: true
+solution: |
+  WITH dim_country AS (
+    SELECT country FROM retail_customers
+    UNION
+    SELECT billing_country AS country FROM retail_orders
+  ),
+  cust_agg AS (
+    SELECT
+      country,
+      COUNT(*) AS customer_count,
+      COUNT(DISTINCT city) AS distinct_cities
+    FROM retail_customers
+    GROUP BY country
+  ),
+  order_agg AS (
+    SELECT
+      billing_country AS country,
+      COUNT(*) AS order_count,
+      SUM(total) AS total_revenue
+    FROM retail_orders
+    GROUP BY billing_country
+  )
+  SELECT
+    d.country,
+    COALESCE(c.customer_count, 0) AS customer_count,
+    COALESCE(c.distinct_cities, 0) AS distinct_cities,
+    COALESCE(o.order_count, 0) AS order_count,
+    ROUND(COALESCE(o.total_revenue, 0.0), 2) AS total_revenue,
+    ROUND(COALESCE(o.total_revenue, 0.0) / NULLIF(c.customer_count, 0), 2) AS revenue_per_customer
+  FROM dim_country d
+  LEFT JOIN cust_agg c
+    ON d.country = c.country
+  LEFT JOIN order_agg o
+    ON d.country = o.country
+  ORDER BY total_revenue DESC, d.country ASC;
+explanation: Drilling across two independent facts (customer headcount and order revenue) via a conformed country dimension eliminates join fan-out by pre-aggregating each grain to the conformed key first.
+---
+
+When combining metrics from two separate grains (`retail_customers` and `retail_orders`) across a shared dimension (`country`), drill-across queries must aggregate each table to the conformed grain before joining.
+
+1. Build `dim_country` using `UNION` of `retail_customers.country` and `retail_orders.billing_country`.
+2. Aggregate `retail_customers` (`customer_count`, `distinct_cities`) and `retail_orders` (`order_count`, `total_revenue`) separately.
+3. Join both summaries onto `dim_country`.
+
+Return `country`, `customer_count`, `distinct_cities`, `order_count`, `total_revenue`, and `revenue_per_customer` (`ROUND(total_revenue / NULLIF(customer_count, 0), 2)`), ordered by `total_revenue DESC, country ASC`.

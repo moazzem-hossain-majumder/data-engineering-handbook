@@ -1,0 +1,289 @@
+---
+title: Factless Fact Tables and Bridge Tables
+description: Model zero-measure events and negative coverage questions with factless facts, and resolve many-to-many joins safely using weighted bridge tables.
+track: storage-and-modeling
+module: data-modeling
+moduleNumber: 7
+order: 5
+difficulty: advanced
+estimatedMinutes: 20
+prerequisites:
+  - grain-and-fact-table-types
+tags:
+  - factless-facts
+  - bridge-tables
+  - many-to-many
+  - weight-factor
+  - anti-join
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Two modeling requests break naive star schemas fast. First, merchandising asks: _"Which promoted tracks in our 3,503-track catalog had ZERO sales last month?"_ Transaction tables only record what happened, never what did not happen. Second, a product manager tags songs with multiple genres (`Rock`, `Metal`, `Alternative`), and joining `fact_sales` directly to `dim_genre` double-counts `$2,328.60` of invoice revenue up to `$2,460.30`. Factless fact tables and weighted bridge tables solve both problems cleanly.
+
+## Core idea
+
+### Factless Fact Tables
+
+A **factless fact table** contains dimension foreign keys and **no numeric measure columns** (or a single dummy constant `event_count = 1`). It serves two distinct roles:
+
+1. **Event-tracking factless facts:** Record occurrences that lack numeric amounts, such as student class attendance (`date_key, student_key, course_key`), badge swipes, or ad eligibility.
+2. **Coverage factless facts:** Record every eligible combination (`date_key, store_key, promo_key, product_key`) so an anti-join (`LEFT JOIN` + `WHERE fact_sales.product_key IS NULL`, or `NOT EXISTS`) surfaces what failed to sell during a promotion.
+
+### Bridge Tables for Many-to-Many Dimensions
+
+Star schemas assume a clean many-to-one path from fact to dimension. Whenever a single fact row maps to multiple dimension members (a multi-genre track, a joint bank account with two owners, or a clinical visit with three diagnosis codes), introduce a **bridge table** sitting between the fact (or group key) and the dimension:
+
+- **Weighted attribution (`weight_factor`):** Assign each member a fraction summing to `1.0` per entity (`1.0 / member_count`, or custom allocation shares). Multiplying `revenue * weight_factor` guarantees that slicing by genre reconciles to exact total company revenue with zero double-counting.
+- **Unweighted impact reporting:** When analysts ask _"How many distinct dollars were touched by Metal?"_ rather than _"Split revenue so genres sum to 100%"_, query without `weight_factor` and label the metric explicitly as non-additive impact revenue.
+
+```mermaid
+flowchart LR
+  Fact["fact_sales (track_group_key, revenue)"] --> Bridge["bridge_track_genre (track_group_key, genre_key, weight_factor)"]
+  Bridge --> Dim["dim_genre (genre_key, genre_name)"]
+  Cov["fact_catalog_coverage (promo_key, track_key)"] -.->|"NOT EXISTS vs fact_sales"| Unsold["Zero-Sale Tracks Report"]
+```
+
+## Worked example
+
+First, use `retail_tracks` as a catalog coverage reference against `retail_order_items` via `LEFT JOIN` to measure how many tracks in each genre have zero recorded purchases:
+
+```sql
+SELECT
+  t.genre_name,
+  COUNT(*) AS total_catalog_tracks,
+  COUNT(*) FILTER (WHERE oi.track_id IS NULL) AS unpurchased_tracks,
+  ROUND(100.0 * COUNT(*) FILTER (WHERE oi.track_id IS NULL) / COUNT(*), 1) AS pct_unpurchased
+FROM retail_tracks t
+LEFT JOIN (SELECT DISTINCT track_id FROM retail_order_items) oi
+  ON t.track_id = oi.track_id
+GROUP BY t.genre_name
+ORDER BY unpurchased_tracks DESC
+LIMIT 5;
+```
+
+DuckDB output:
+
+```text
+genre_name         | total_catalog_tracks | unpurchased_tracks | pct_unpurchased
+-------------------+----------------------+--------------------+----------------
+Rock               |                 1297 |                552 |            42.6
+Latin              |                  579 |                239 |            41.3
+Metal              |                  374 |                143 |            38.2
+Alternative & Punk |                  332 |                129 |            38.9
+Jazz               |                  130 |                 62 |            47.7
+```
+
+Across the entire catalog, `1,519` out of `3,503` tracks never appear in `retail_order_items`; without scanning the full catalog dimension or coverage table, those gaps stay invisible.
+
+Second, notice that `retail_tracks` shares identical `track_name` strings across multiple genres (for instance, `War Pigs` and `Collision` span 3 genres each). Let's build a `bridge_title_genre` table with `weight_factor = 1.0 / COUNT(*) OVER (PARTITION BY track_name)` and compare naive unweighted joins against weighted allocation:
+
+```sql
+WITH title_genres AS (
+  SELECT DISTINCT track_name, genre_name
+  FROM retail_tracks
+),
+bridge_title_genre AS (
+  SELECT
+    track_name,
+    genre_name,
+    1.0 / COUNT(*) OVER (PARTITION BY track_name) AS weight_factor
+  FROM title_genres
+),
+title_sales AS (
+  SELECT
+    t.track_name,
+    SUM(oi.unit_price * oi.quantity) AS actual_revenue
+  FROM retail_order_items oi
+  JOIN retail_tracks t ON oi.track_id = t.track_id
+  GROUP BY t.track_name
+)
+SELECT
+  ROUND(SUM(s.actual_revenue), 2) AS naive_unweighted_sum,
+  ROUND(SUM(s.actual_revenue * b.weight_factor), 2) AS weighted_bridge_sum,
+  ROUND((SELECT SUM(unit_price * quantity) FROM retail_order_items), 2) AS true_invoice_revenue
+FROM title_sales s
+JOIN bridge_title_genre b ON s.track_name = b.track_name;
+```
+
+DuckDB output:
+
+```text
+naive_unweighted_sum | weighted_bridge_sum | true_invoice_revenue
+---------------------+---------------------+---------------------
+              2460.3 |              2328.6 |               2328.6
+```
+
+Key lines explained:
+
+- `LEFT JOIN (SELECT DISTINCT track_id FROM retail_order_items)`: collapses multiple order lines per track before anti-joining so `COUNT(*)` counts catalog tracks cleanly.
+- `1.0 / COUNT(*) OVER (PARTITION BY track_name)`: enforces the invariant `SUM(weight_factor) = 1.0` per entity inside the bridge table.
+- `SUM(s.actual_revenue * b.weight_factor)`: reconciles exactly to `2328.60`, eliminating the `$131.70` fan-out inflation seen in `naive_unweighted_sum`.
+
+## Common mistakes
+
+- **Answering "what did not happen?" from a transaction fact table alone:** Symptom: running `GROUP BY product_id HAVING SUM(units) = 0` on `fact_sales` returns zero rows because unsold products never entered `fact_sales`. Fix: drive from a coverage factless fact table or full catalog dimension with `LEFT JOIN` / `NOT EXISTS`.
+- **Joining a many-to-many bridge table without `weight_factor` in financial rollups:** Symptom: slicing sales by category sums to 106% of general-ledger revenue, failing finance reconciliation. Fix: include `weight_factor` summing to `1.0` per bridge group key, and document unweighted queries separately as impact metrics.
+- **Using `NOT IN (SELECT track_id FROM ...)` instead of `NOT EXISTS`:** Symptom: a single `NULL` in the subquery makes `NOT IN` return zero rows silently. Fix: always write `NOT EXISTS` or `LEFT JOIN ... WHERE key IS NULL` for coverage anti-joins.
+- **Exposing multi-valued bridge joins to self-service BI tools without guidance:** Symptom: analysts drag raw bridge fields into pivot tables and forget to multiply by `weight_factor`. Fix: publish pre-weighted views or separate bridge-group summary marts for non-SQL BI consumers.
+
+## Practice
+
+Model coverage factless tables and many-to-many weighted bridges in these problems:
+
+- <a href={withBase('/problems/mod-10-factless-promotion-coverage/')}>Model a Factless Promotion Coverage Table</a>: design an eligibility schema answering which promoted SKUs failed to sell.
+- <a href={withBase('/problems/mod-11-bridge-table-multi-genre/')}>Design a Weighted Multi-Genre Bridge Table</a>: resolve many-to-many track-to-genre links without revenue inflation.
+- <a href={withBase('/problems/sql-85-retail-factless-unpurchased-tracks/')}>Find Unpurchased Catalog Tracks by Genre</a>: implement a coverage anti-join across `retail_tracks` and
+  `retail_order_items`.
+- <a href={withBase('/problems/sql-86-retail-weighted-genre-basket-bridge/')}>Allocate Multi-Genre Track Revenue via Weight Factors</a>: reconcile bridge-allocated revenue to exact invoice totals.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="modeling-factless-and-bridge"
+  questions={[
+    {
+      id: 'q1-coverage-factless',
+      prompt: 'Why is a coverage factless fact table needed to report promoted items that sold zero units?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Sales transaction tables only store items that actually sold, so you need the eligible universe to anti-join against.',
+          explanation: 'Combining a promo eligibility table with NOT EXISTS against fact_sales surfaces every zero-sale gap.',
+        },
+        {
+          label: 'B',
+          text: 'SQL cannot group by zero values.',
+          explanation: 'SQL groups zero values fine; the missing rows simply never exist in fact_sales.',
+        },
+        {
+          label: 'C',
+          text: 'Coverage tables automatically compute unit margins.',
+          explanation: 'Factless fact tables carry keys without numeric measure columns.',
+        },
+        {
+          label: 'D',
+          text: 'Bridge tables replace all date dimensions.',
+          explanation: 'Bridge tables model many-to-many entity relationships, not calendar dates.',
+        },
+      ],
+    },
+    {
+      id: 'q2-bridge-weight-invariant',
+      prompt: 'What invariant must hold for weight_factor rows belonging to the same entity or group key inside a weighted bridge table?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Every weight_factor must equal 1.0.',
+          explanation: 'Setting every member to 1.0 still double-counts multi-member entities.',
+        },
+        {
+          label: 'B',
+          text: 'weight_factor must be an integer greater than 1.',
+          explanation: 'Equal fractional splits such as 0.5 or 0.3333 require floating or decimal fractions.',
+        },
+        {
+          label: 'C',
+          text: 'The sum of weight_factor across all members of one group key must equal 1.0.',
+          explanation: 'Summing to 1.0 per entity preserves exact grand-total revenue when slicing across the many-to-many dimension.',
+        },
+        {
+          label: 'D',
+          text: 'Only one row per group key can exist in the bridge table.',
+          explanation: 'A bridge table intentionally contains one row per (group_key, dimension_key) relationship.',
+        },
+      ],
+    },
+    {
+      id: 'q3-unweighted-impact',
+      prompt: 'When is querying a bridge table WITHOUT weight_factor valid?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'When reconciling general-ledger revenue across categories.',
+          explanation: 'Ledger reconciliation requires weighted allocation so categories sum to 100% of total revenue.',
+        },
+        {
+          label: 'B',
+          text: 'For impact reports answering how much total revenue each tag or diagnosis touched independently, without summing across tags.',
+          explanation: 'Impact metrics intentionally measure overlap per category while forbidding cross-category totals.',
+        },
+        {
+          label: 'C',
+          text: 'Whenever you forget to join the fact table.',
+          explanation: 'Impact metrics still join the fact table.',
+        },
+        {
+          label: 'D',
+          text: 'Only in NoSQL databases.',
+          explanation: 'Both weighted and unweighted bridge patterns are standard relational SQL.',
+        },
+      ],
+    },
+    {
+      id: 'q4-not-in-trap',
+      prompt: 'Why should coverage anti-joins prefer LEFT JOIN or NOT EXISTS over NOT IN (SELECT track_id FROM ...)?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'NOT IN is deprecated in ANSI SQL.',
+          explanation: 'NOT IN remains valid SQL, though risky with nullable columns.',
+        },
+        {
+          label: 'B',
+          text: 'NOT EXISTS sorts rows alphabetically.',
+          explanation: 'Ordering requires an explicit ORDER BY clause.',
+        },
+        {
+          label: 'C',
+          text: 'LEFT JOIN deletes NULL rows from disk.',
+          explanation: 'SELECT queries never delete stored rows.',
+        },
+        {
+          label: 'D',
+          text: 'If the subquery returns even one NULL track_id, NOT IN evaluates to UNKNOWN and returns zero rows.',
+          explanation: 'NOT EXISTS handles nullable columns cleanly using standard two-valued existence checks.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-A (coverage table provides eligible universe for anti-joins), 2-C (weight_factor per group sums to 1.0), 3-B
+    (unweighted queries suit non-summable impact reports), 4-D (NOT IN fails silently on NULLs).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Kimball Group: Factless Fact Tables and Bridge Tables',
+      url: 'https://www.kimballgroup.com/data-warehouse-business-intelligence-resources/kimball-techniques/dimensional-modeling-techniques/',
+      note: 'Design patterns for coverage facts, attendance logs, and multi-valued dimension bridge weights.',
+    },
+    {
+      title: 'data-engineering-community/data-engineering-wiki: Many-to-Many Dimensions',
+      url: 'https://github.com/data-engineering-community/data-engineering-wiki',
+      note: 'Comparison of weighted bridges, array columns, and pre-aggregated impact views.',
+    },
+    {
+      title: 'DuckDB Documentation: Subquery Expressions (EXISTS / ANTI JOIN)',
+      url: 'https://duckdb.org/docs/sql/expressions/subqueries.html',
+      note: 'Execution semantics for NOT EXISTS and NULL-safe anti-joins in DuckDB.',
+    },
+  ]}
+/>

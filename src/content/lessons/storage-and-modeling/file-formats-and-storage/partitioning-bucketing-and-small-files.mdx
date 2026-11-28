@@ -1,0 +1,268 @@
+---
+title: Partitioning, Bucketing, and Small Files
+description: Structure lake storage with Hive directory partitioning, bucketing, and Z-order clustering while preventing small-file metadata storms through compaction.
+track: storage-and-modeling
+module: file-formats-and-storage
+moduleNumber: 6
+order: 5
+difficulty: advanced
+estimatedMinutes: 20
+prerequisites:
+  - parquet-and-orc-columnar-internals
+tags:
+  - partitioning
+  - bucketing
+  - z-order
+  - compaction
+  - small-files
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+A streaming pipeline writes a new Parquet file every 60 seconds partitioned by `dt=YYYY-MM-DD/user_id=...`. Within a month, the data lake holds 12 million 4 KB Parquet files! Opening a simple daily summary triggers millions of S3 `LIST` and `GET` calls, crashes driver metadata memory before reading a single row, and burns 10 minutes parsing footers for just 50 GB of data. Designing directory partitioning, clustering, and periodic compaction determines whether object storage scans in seconds or drowns in metadata overhead.
+
+## Core idea
+
+Lake storage organizes Parquet files across three complementary physical layouts:
+
+1. **Hive-style directory partitioning (`dt=2024-01-15/project=en.m/part-000.parquet`):** encodes low-cardinality filter keys as `key=value` folder segments. When a query filters `WHERE dt = '2024-01-15' AND project = 'en.m'`, **partition pruning** skips every non-matching prefix completely without opening any Parquet footers. Choose keys with bounded cardinality (dozens to a few thousand partitions such as `dt`, `country`, or `project`) so every partition still holds substantial files.
+2. **Bucketing (`hash(key) % N`):** hashes a high-cardinality join or lookup key (like `customer_id` or `repo_id`) into a fixed number `N` of files inside each partition. Two tables bucketed identically on the same key join with zero network shuffle, and point lookups touch only `1 / N` of the files.
+3. **Z-order / Multi-dimensional sorting:** when queries filter across _multiple_ high-cardinality columns (`customer_id` and `pickup_at`, or `lat` and `lon`) where directory partitioning would explode file counts, space-filling Z-order or Hilbert curves co-locate nearby pairs inside the same Parquet row groups so min-max zone maps prune effectively across _both_ dimensions simultaneously.
+
+```mermaid
+flowchart LR
+  Stream["Micro-Batch Stream (Many 5-15 MB Files)"] -->|"Metadata & S3 GET Overhead"| Storm["Small-File Storm (Slow Queries)"]
+  Storm -->|"Bin-Pack Compaction Job"| Compact["Healthy Parquet Files (128-512 MB)"]
+  Compact -->|"Partition Pruning + Zone Maps"| Fast["Fast Analytical Scans"]
+```
+
+**Solving the Small-File Problem:** streaming sinks and hourly DAGs naturally create small files (10 KB to 20 MB), which suffer three penalties: per-file S3 `LIST`/`GET` latency (~10 to 50 ms each), massive footer metadata RAM in query coordinators, and weak dictionary/RLE compression across small row batches. Run scheduled **bin-packing compaction** jobs that rewrite small files inside cold/recent partitions into target **128 MB to 512 MB** Parquet files.
+
+## Worked example
+
+First, inspect `wikimedia_pageviews` partition skew across `project`. Checking group sizes _before_ picking a partition key prevents creating wildly imbalanced directories:
+
+```sql
+SELECT
+  project,
+  COUNT(*) AS page_rows,
+  SUM(views) AS total_views,
+  ROUND(100.0 * COUNT(*) / SUM(COUNT(*)) OVER (), 1) AS row_share_pct,
+  ROUND(100.0 * SUM(views) / SUM(SUM(views)) OVER (), 1) AS view_share_pct
+FROM wikimedia_pageviews
+GROUP BY project
+ORDER BY total_views DESC;
+```
+
+Output confirms a clean 71% / 29% split across the two `project` partitions (`en.m` vs `en`), whereas partitioning by `page_title` (`19,211` distinct keys) would spawn nearly twenty thousand tiny 1-row files:
+
+```text
+project | page_rows | total_views | row_share_pct | view_share_pct
+--------+-----------+-------------+---------------+---------------
+en.m    |     17762 |     2844429 |          71.0 |           70.9
+en      |      7238 |     1165373 |          29.0 |           29.1
+```
+
+Second, implement a Python bin-packing compaction planner over Hive-partitioned Parquet file paths (grouping files strictly within the same partition prefix up to a `128 MiB` target size):
+
+```python
+paths = [
+    ("dt=2024-01-15/project=en.m/part-000.parquet", 14),
+    ("dt=2024-01-15/project=en.m/part-001.parquet", 22),
+    ("dt=2024-01-15/project=en.m/part-002.parquet", 95),
+    ("dt=2024-01-15/project=en.m/part-003.parquet", 18),
+    ("dt=2024-01-15/project=en/part-000.parquet", 11),
+]
+
+target_mib = 128
+by_partition: dict[str, list[int]] = {}
+for path, size_mib in paths:
+    partition = "/".join(path.split("/")[:-1])
+    by_partition.setdefault(partition, []).append(size_mib)
+
+for partition, sizes in by_partition.items():
+    bins: list[list[int]] = [[]]
+    for size in sorted(sizes, reverse=True):
+        if target_mib >= sum(bins[-1]) + size or not bins[-1]:
+            bins[-1].append(size)
+        else:
+            bins.append([size])
+    print(f"{partition}: input_files={len(sizes)} -> compacted_files={len(bins)}, sizes_mib={[sum(b) for b in bins]}")
+```
+
+Output shows how first-fit decreasing bin-packing collapses four fragmented `en.m` files into two clean objects (`117 MiB` and `32 MiB`) while leaving separate partitions isolated:
+
+```text
+dt=2024-01-15/project=en.m: input_files=4 -> compacted_files=2, sizes_mib=[117, 32]
+dt=2024-01-15/project=en: input_files=1 -> compacted_files=1, sizes_mib=[11]
+```
+
+Notice why `project=en` stays separate: compacting across different partition directories would destroy Hive partition pruning (`project=en` vs `project=en.m`). Always run compaction within one partition boundary at a time!
+
+## Common mistakes
+
+- **Partitioning by a high-cardinality ID (`user_id`, `repo_id`, or `page_title`):** Symptom: creating 50,000+ folders per day generates millions of tiny files, exhausting S3 listing budgets and slowing queries 100x. Fix: partition only on coarse low-cardinality keys (`dt` or `(dt, region)`), and handle high-cardinality columns via Z-ordering, sorting, or fixed-count bucketing.
+- **Writing uncompacted streaming micro-batches directly to queryable tables:** Symptom: query latency creeps up linearly day after day as Kafka/Firehose drops new 500 KB files every minute. Fix: schedule asynchronous compaction (via Iceberg `rewrite_data_files` or Spark/DuckDB batch rewrites) to merge small files into 128-512 MB targets.
+- **Compacting live partitions without transactional isolation in raw object storage:** Symptom: deleting old small files while writing compacted files exposes partial or missing rows to concurrent readers. Fix: stage compacted tables under an open table format (Apache Iceberg or Delta Lake) that swaps snapshot pointers atomically.
+- **Over-partitioning small lookup or dimension tables (under 1 GB):** Symptom: splitting a 20 MB table into 365 daily folders forces 365 file opens instead of 1 sequential 20 MB read. Fix: leave tables under 1 GB unpartitioned as 1 to 4 sorted Parquet files.
+
+## Practice
+
+Plan small-file compaction bins, parse Hive directory partitions, and inspect skewed partition distributions:
+
+- <a href={withBase('/problems/py-32-small-file-compaction-planner/')}>Plan Small-File Compaction Bins per Hive Partition</a>: group fragmented Parquet files into optimal ~128 MB target compaction
+  batches.
+- <a href={withBase('/problems/py-33-hive-partition-path-parser/')}>Parse Hive Key=Value Partition Paths Safely</a>: extract partition columns and filter candidate object keys before opening Parquet
+  files.
+- <a href={withBase('/problems/sql-73-wikimedia-skewed-project-partition-stats/')}>Measure Partition Skew Across Wikimedia Projects</a>: audit row and byte balance across candidate partition keys.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="fmt-partitioning-small-files"
+  questions={[
+    {
+      id: 'q1-small-file-penalty',
+      prompt: 'Why does reading 10,000 Parquet files of 50 KB each run dramatically slower on S3 than reading 4 Parquet files of 125 MB each?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'S3 limits individual files to 1 MB.',
+          explanation: 'S3 supports objects up to 5 TB; 128-512 MB is ideal for analytical throughput.',
+        },
+        {
+          label: 'B',
+          text: 'Every tiny file incurs S3 LIST/GET request latency, footer parsing overhead, and weaker dictionary/RLE compression.',
+          explanation: 'Compacting tiny files into 128-512 MB objects eliminates metadata storms.',
+        },
+        {
+          label: 'C',
+          text: 'Parquet disables Zstd on files under 1 MB.',
+          explanation: 'Zstd still runs, though dictionary reuse and RLE work better over larger column chunks.',
+        },
+        {
+          label: 'D',
+          text: 'SQL queries reject tables with more than 100 files.',
+          explanation: 'Engines run them, just slowly under metadata and API overhead.',
+        },
+      ],
+    },
+    {
+      id: 'q2-high-cardinality-partition',
+      prompt: 'Which column is an anti-pattern for Hive directory partitioning on a 500 GB event lake?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'event_date (365 partitions per year)',
+          explanation: 'Daily date partitioning keeps partition counts healthy and matches time-window queries.',
+        },
+        {
+          label: 'B',
+          text: 'region (6 geographic values)',
+          explanation: 'Low-cardinality region partitions prune cleanly without spawning tiny files.',
+        },
+        {
+          label: 'C',
+          text: 'user_uuid (50 million distinct values)',
+          explanation: 'Directory partitioning by UUID spawns tens of millions of tiny folders and files.',
+        },
+        {
+          label: 'D',
+          text: 'year_month (12 partitions per year)',
+          explanation: 'Monthly partitioning works well for moderate-volume tables.',
+        },
+      ],
+    },
+    {
+      id: 'q3-z-order-use-case',
+      prompt: 'When does Z-order clustering beat standard single-column sorting inside Parquet tables?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'When analysts routinely filter independently on two different high-cardinality columns (such as tenant_id or event_ts) without wanting two separate copies of the table.',
+          explanation: 'Space-filling curves co-locate nearby 2D coordinates so min/max zone maps prune effectively on either column.',
+        },
+        {
+          label: 'B',
+          text: 'When converting CSV rows to JSON arrays.',
+          explanation: 'Z-order optimizes multi-dimensional Parquet row-group layout.',
+        },
+        {
+          label: 'C',
+          text: 'When tables contain fewer than 1,000 rows.',
+          explanation: 'Tiny tables sit inside a single small row group already.',
+        },
+        {
+          label: 'D',
+          text: 'When eliminating all compression codecs.',
+          explanation: 'Z-order works alongside Zstd and dictionary encodings.',
+        },
+      ],
+    },
+    {
+      id: 'q4-bucketing-benefit',
+      prompt: 'What problem does hash bucketing two large tables by customer_id into 64 identical buckets solve?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'It converts Parquet into CSV.',
+          explanation: 'Bucketing keeps underlying Parquet/ORC storage intact.',
+        },
+        {
+          label: 'B',
+          text: 'It eliminates the need for schemas.',
+          explanation: 'Bucketed tables remain strictly typed.',
+        },
+        {
+          label: 'C',
+          text: 'It removes the Parquet footer.',
+          explanation: 'Every bucket file retains a standard Parquet footer.',
+        },
+        {
+          label: 'D',
+          text: 'Bucket-aligned joins on customer_id pair matching buckets directly with minimal cross-node shuffle.',
+          explanation: 'Because matching customer_ids hash to the same bucket index in both tables, joins operate per bucket pair.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (small files multiply S3 API and footer overhead), 2-C (high-cardinality UUIDs shatter directory partitions), 3-A
+    (Z-order enables multi-column zone-map pruning), 4-D (co-bucketed tables avoid full-cluster join shuffles).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'DuckDB Documentation: Hive Partitioned Reads and Writes',
+      url: 'https://duckdb.org/docs/data/partitioning/hive_partitioning.html',
+      note: 'Shows how DuckDB discovers key=value directories and prunes partitions automatically.',
+    },
+    {
+      title: 'Delta Lake / Apache Iceberg Compaction & Z-Ordering Concepts',
+      url: 'https://iceberg.apache.org/docs/latest/maintenance/',
+      note: 'Production guidance on rewriting small data files, sort orders, and safe atomic compaction.',
+    },
+    {
+      title: 'data-engineering-community/data-engineering-wiki',
+      url: 'https://github.com/data-engineering-community/data-engineering-wiki',
+      note: 'Community engineering patterns covering lake partitioning, bucketing, and compaction sizing.',
+    },
+  ]}
+/>

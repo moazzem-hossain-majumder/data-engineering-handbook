@@ -1,0 +1,294 @@
+---
+title: Slowly Changing Dimensions (Types 0 to 6)
+description: Preserve historical dimension attributes with SCD Types 0 through 6, point-in-time AS-OF range joins, and idempotent SCD Type 2 merge pipelines.
+track: storage-and-modeling
+module: data-modeling
+moduleNumber: 7
+order: 4
+difficulty: intermediate
+estimatedMinutes: 25
+prerequisites:
+  - kimball-dimensional-modeling
+tags:
+  - scd
+  - scd-type-2
+  - scd-type-6
+  - as-of-join
+  - dimensions
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Customer #1 upgrades from `Standard` to `Gold` in June 2023. If your warehouse overwrites `tier = 'Gold'` directly on the customer dimension row, last year's 2022 financial report silently shifts $14.87 of historical `Standard` orders into the `Gold` bucket overnight. Slowly Changing Dimensions (SCDs) control whether dimension updates overwrite history, preserve point-in-time truth, or surface both current and historical labels side by side.
+
+## Core idea
+
+Ralph Kimball defines seven standard strategies (Types 0 through 6) for handling changing dimension attributes:
+
+- **Type 0 (Retain original):** Never overwrite (`original_signup_date`, `date_of_birth`).
+- **Type 1 (Overwrite in place):** Update the attribute directly (`email` typo fix). Simple and compact, yet erases historical state.
+- **Type 2 (Add new row):** Expire the active version by setting `valid_to = change_ts` and `is_current = FALSE`, then insert a new row with a fresh surrogate key (`customer_sk`), new `valid_from = change_ts`, open `valid_to = '9999-12-31'`, and `is_current = TRUE`. Every historical fact joins to the exact version active at event time via an **AS-OF range join**: `dim.valid_to > fact.ts AND fact.ts >= dim.valid_from`.
+- **Type 3 (Add previous-value column):** Keep one row per natural key with `current_territory` and `prior_territory`. Useful for one-step "before vs. after reorganization" reporting, though limited to fixed depth.
+- **Type 4 (Mini-dimension):** Split rapidly changing volatile attributes (`credit_band`, `age_bracket`, `spend_tier`) out of a huge `dim_customer` table into a compact `dim_customer_profile` mini-dimension whose surrogate key sits directly on the fact table, avoiding millions of Type 2 customer rows.
+- **Type 6 (Hybrid 1 + 2 + 3):** Combines Type 2 version rows with a `current_tier` column overwritten across _all_ historical rows for that customer (Type 1) plus a `prior_tier` column (Type 3). Analysts can slice 2022 orders either as-was (`historical_tier`) or as-is today (`current_tier`) without extra joins.
+
+```mermaid
+flowchart LR
+  SCD1["Type 1: Overwrite row (no history)"]
+  SCD2["Type 2: New row + surrogate key + valid_from/valid_to"]
+  SCD3["Type 3: Add prior_col (1-step history)"]
+  SCD4["Type 4: Split volatile attrs to mini-dim"]
+  SCD6["Type 6: Type 2 rows + Type 1 current_col + Type 3 prior_col"]
+```
+
+## Worked example
+
+First, let's simulate an SCD Type 2 customer tier dimension in DuckDB and join it against real `retail_orders` using a half-open `[valid_from, valid_to)` AS-OF join:
+
+```sql
+WITH dim_customer_scd2 AS (
+  SELECT 1 AS customer_sk, 1 AS customer_id, 'Standard' AS tier, TIMESTAMP '2021-01-01 00:00:00' AS valid_from, TIMESTAMP '2023-06-01 00:00:00' AS valid_to, FALSE AS is_current
+  UNION ALL
+  SELECT 2 AS customer_sk, 1 AS customer_id, 'Gold' AS tier, TIMESTAMP '2023-06-01 00:00:00' AS valid_from, TIMESTAMP '9999-12-31 00:00:00' AS valid_to, TRUE AS is_current
+  UNION ALL
+  SELECT 3 AS customer_sk, 2 AS customer_id, 'Standard' AS tier, TIMESTAMP '2021-01-01 00:00:00' AS valid_from, TIMESTAMP '9999-12-31 00:00:00' AS valid_to, TRUE AS is_current
+)
+SELECT
+  d.customer_id,
+  d.customer_sk,
+  d.tier AS tier_at_order_time,
+  COUNT(*) AS orders,
+  ROUND(SUM(o.total), 2) AS revenue
+FROM retail_orders o
+JOIN dim_customer_scd2 d
+  ON o.customer_id = d.customer_id
+ AND o.invoice_at >= d.valid_from
+ AND d.valid_to > o.invoice_at
+GROUP BY d.customer_id, d.customer_sk, d.tier
+ORDER BY d.customer_id, d.customer_sk;
+```
+
+DuckDB output:
+
+```text
+customer_id | customer_sk | tier_at_order_time | orders | revenue
+------------+-------------+--------------------+--------+--------
+          1 |           1 | Standard           |      4 |   14.87
+          1 |           2 | Gold               |      3 |   24.75
+          2 |           3 | Standard           |      7 |   37.62
+```
+
+Notice Customer 1's four pre-upgrade orders stay pinned to `customer_sk = 1` (`Standard`, `$14.87`) while post-June-2023 orders map to `customer_sk = 2` (`Gold`, `$24.75`). Next, let's verify the SCD Type 2 merge logic in Python: expire changed rows, leave unchanged rows untouched, and insert new entities with open `valid_to`:
+
+```python
+existing = [
+    {"sk": 1, "cid": 101, "tier": "Standard", "valid_from": "2024-01-01", "valid_to": "9999-12-31", "is_current": True},
+    {"sk": 2, "cid": 102, "tier": "Gold", "valid_from": "2024-01-01", "valid_to": "9999-12-31", "is_current": True},
+]
+incoming = [{"cid": 101, "tier": "Gold"}, {"cid": 102, "tier": "Gold"}, {"cid": 103, "tier": "Standard"}]
+
+
+def apply_scd2(dim_rows: list[dict], batch: list[dict], batch_date: str) -> list[dict]:
+    out = [dict(r) for r in dim_rows]
+    next_sk = max((r["sk"] for r in out), default=0) + 1
+    current = {r["cid"]: r for r in out if r["is_current"]}
+    for rec in batch:
+        cur = current.get(rec["cid"])
+        if cur is None:
+            out.append({"sk": next_sk, "cid": rec["cid"], "tier": rec["tier"], "valid_from": batch_date, "valid_to": "9999-12-31", "is_current": True})
+            next_sk += 1
+        elif cur["tier"] != rec["tier"]:
+            cur["valid_to"] = batch_date
+            cur["is_current"] = False
+            out.append({"sk": next_sk, "cid": rec["cid"], "tier": rec["tier"], "valid_from": batch_date, "valid_to": "9999-12-31", "is_current": True})
+            next_sk += 1
+    return out
+
+
+for row in apply_scd2(existing, incoming, "2024-06-01"):
+    print(row)
+```
+
+Python output:
+
+```text
+{'sk': 1, 'cid': 101, 'tier': 'Standard', 'valid_from': '2024-01-01', 'valid_to': '2024-06-01', 'is_current': False}
+{'sk': 2, 'cid': 102, 'tier': 'Gold', 'valid_from': '2024-01-01', 'valid_to': '9999-12-31', 'is_current': True}
+{'sk': 3, 'cid': 101, 'tier': 'Gold', 'valid_from': '2024-06-01', 'valid_to': '9999-12-31', 'is_current': True}
+{'sk': 4, 'cid': 103, 'tier': 'Standard', 'valid_from': '2024-06-01', 'valid_to': '9999-12-31', 'is_current': True}
+```
+
+Key mechanics explained:
+
+- `o.invoice_at >= d.valid_from AND d.valid_to > o.invoice_at`: half-open intervals guarantee an order timestamp landing exactly on `2023-06-01 00:00:00` matches only the new row (`sk = 2`), never both versions.
+- `elif cur["tier"] != rec["tier"]`: skips unchanged rows (`cid = 102`), preventing duplicate no-op SCD2 versions when daily snapshots repeat unchanged attributes.
+- Surrogate key `sk`: remains immutable per version even when natural key `cid` repeats across multiple rows.
+
+## Common mistakes
+
+- **Using `BETWEEN valid_from AND valid_to` instead of half-open `[valid_from, valid_to)`:** Symptom: when `valid_to` equals the next version's `valid_from` (`2023-06-01`), an event at midnight matches two dimension rows and doubles revenue. Fix: always join with `ts >= valid_from AND valid_to > ts` (or subtract 1 microsecond/day consistently if using `BETWEEN`).
+- **Joining fact tables to SCD2 dimensions on natural key without date range or `is_current`:** Symptom: a customer with three historical SCD2 rows triples every historical order row in BI totals. Fix: store the resolved `customer_sk` directly on the fact table at load time, or join using an explicit AS-OF range predicate.
+- **Triggering new SCD2 rows on unmonitored columns or NULL mismatches:** Symptom: comparing `NULL != NULL` in SQL returns `UNKNOWN`, or including `last_login_at` in SCD2 triggers millions of daily dimension rows. Fix: compare tracked attributes with `IS DISTINCT FROM` (or `hash_diff`) and move high-velocity attributes to a Type 4 mini-dimension.
+- **Forgetting Type 1 overwrite on `current_*` columns in Type 6:** Symptom: a Type 6 hybrid dimension leaves stale `current_territory` values on older SCD2 rows. Fix: update `current_territory` across all rows matching `natural_key` whenever a new version arrives.
+
+## Practice
+
+Implement SCD Type 2 and Type 6 schemas, AS-OF range joins, and Python merge logic across these exercises:
+
+- <a href={withBase('/problems/mod-06-scd-type2-customer-tier/')}>Design an SCD Type 2 Customer Tier Dimension</a>: model surrogate keys, validity windows, and current flags.
+- <a href={withBase('/problems/mod-07-scd-type6-hybrid-territory/')}>Model a Type 6 Hybrid Sales Territory Dimension</a>: combine historical rows with current and prior attributes.
+- <a href={withBase('/problems/sql-83-retail-scd2-pricing-history-simulation/')}>Simulate SCD Type 2 Pricing History in DuckDB</a>: run point-in-time AS-OF joins across changing track price windows.
+- <a href={withBase('/problems/sql-84-world-bank-scd2-income-group-transitions/')}>Track World Bank Income-Group SCD2 Transitions</a>: compress consecutive annual country snapshots into SCD Type 2
+  intervals.
+- <a href={withBase('/problems/py-34-scd2-dataframe-merge/')}>Implement an Idempotent SCD Type 2 Merge in Python</a>: expire changed records and assign surrogate keys cleanly.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="modeling-scd-0-to-6"
+  questions={[
+    {
+      id: 'q1-between-bug',
+      prompt: 'Why is fact.ts >= dim.valid_from AND fact.ts < dim.valid_to safer than BETWEEN when valid_to equals the next version valid_from?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'SQL BETWEEN does not work on TIMESTAMP columns.',
+          explanation: 'BETWEEN works on timestamps, which is why the boundary collision occurs silently.',
+        },
+        {
+          label: 'B',
+          text: 'Half-open intervals ensure an event landing exactly at the transition timestamp matches only the new row instead of both rows.',
+          explanation: 'With inclusive BETWEEN, midnight transition events match both the closing valid_to and opening valid_from.',
+        },
+        {
+          label: 'C',
+          text: 'Half-open intervals automatically delete expired dimension rows.',
+          explanation: 'They filter joins at query time without mutating stored rows.',
+        },
+        {
+          label: 'D',
+          text: 'BETWEEN requires is_current = TRUE.',
+          explanation: 'BETWEEN checks two bounds regardless of boolean flags.',
+        },
+      ],
+    },
+    {
+      id: 'q2-type4-mini-dim',
+      prompt: 'When should you move attributes into an SCD Type 4 mini-dimension?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'When an attribute never changes after signup.',
+          explanation: 'Immutable attributes fit Type 0 on the main dimension.',
+        },
+        {
+          label: 'B',
+          text: 'When you want to discard all history.',
+          explanation: 'Overwriting in place is Type 1.',
+        },
+        {
+          label: 'C',
+          text: 'When volatile attributes (such as credit score band or RFM segment) change frequently on a large customer dimension.',
+          explanation: 'Separating fast-changing banded attributes prevents massive SCD2 row bloat on the main customer table.',
+        },
+        {
+          label: 'D',
+          text: 'When a dimension has fewer than 10 rows.',
+          explanation: 'Tiny dimensions rarely suffer from row explosion.',
+        },
+      ],
+    },
+    {
+      id: 'q3-type6-components',
+      prompt: 'Which three SCD types combine to form SCD Type 6?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Types 1, 2, and 3 (1 + 2 + 3 = 6)',
+          explanation: 'Type 6 stores Type 2 version rows plus Type 1 current_* overwrites across all rows and Type 3 prior_* columns.',
+        },
+        {
+          label: 'B',
+          text: 'Types 0, 2, and 4',
+          explanation: 'Type 6 sums 1 + 2 + 3 rather than using Type 4 mini-dimensions.',
+        },
+        {
+          label: 'C',
+          text: 'Types 1 and 5 only',
+          explanation: 'Type 6 specifically combines 1, 2, and 3.',
+        },
+        {
+          label: 'D',
+          text: 'Types 0 and 1 only',
+          explanation: 'Neither Type 0 nor Type 1 preserves multi-version history rows.',
+        },
+      ],
+    },
+    {
+      id: 'q4-natural-key-join-trap',
+      prompt: 'What happens if an analyst joins retail_orders to dim_customer_scd2 on customer_id = customer_id without filtering is_current or valid_from/valid_to?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'The database automatically selects the latest version.',
+          explanation: 'SQL relational joins match every qualifying row unless told otherwise.',
+        },
+        {
+          label: 'B',
+          text: 'Historical orders return NULL.',
+          explanation: 'Every existing version matches, inflating rather than dropping rows.',
+        },
+        {
+          label: 'C',
+          text: 'Only Type 1 attributes are returned.',
+          explanation: 'The join returns columns from all matched SCD2 versions.',
+        },
+        {
+          label: 'D',
+          text: 'Every order for a customer with N historical versions is duplicated N times, inflating revenue totals.',
+          explanation: 'Always join by surrogate key stored on the fact or include a point-in-time range predicate.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (half-open intervals avoid boundary collisions), 2-C (Type 4 splits fast-changing attributes), 3-A (1 + 2 + 3 = 6),
+    4-D (unfiltered natural-key join duplicates facts across SCD2 versions).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Kimball Group: Slowly Changing Dimensions (Types 0 to 7)',
+      url: 'https://www.kimballgroup.com/data-warehouse-business-intelligence-resources/kimball-techniques/dimensional-modeling-techniques/',
+      note: 'Original Kimball definitions of SCD Types 0-6, mini-dimensions, and hybrid reporting patterns.',
+    },
+    {
+      title: 'dbt Labs: Snapshots (SCD Type 2 in SQL)',
+      url: 'https://docs.getdbt.com/docs/build/snapshots',
+      note: 'Production pattern generating valid_from and valid_to Type 2 tables with timestamp or check strategies.',
+    },
+    {
+      title: 'DuckDB Documentation: ASOF Joins',
+      url: 'https://duckdb.org/docs/sql/query_syntax/from.html#as-of-joins',
+      note: 'Native ASOF JOIN syntax for fast point-in-time temporal dimension lookups.',
+    },
+  ]}
+/>

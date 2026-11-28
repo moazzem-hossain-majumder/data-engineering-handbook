@@ -1,0 +1,102 @@
+---
+id: sql-86-retail-weighted-genre-basket-bridge
+title: Weighted Bridge Allocation for Multi-Genre Invoices
+type: sql
+difficulty: advanced
+module: data-modeling
+tags:
+  - bridge-table
+  - allocation
+  - kimball
+  - retail
+datasets:
+  - retail_orders
+  - retail_order_items
+  - retail_tracks
+prompt: 'An invoice in retail_orders can span multiple genres across its line items, so summing o.total across joined genres double-counts revenue. Build a weighted invoice-genre bridge by aggregating retail_order_items joined to retail_tracks per (invoice_id, genre_name), computing allocation_weight = genre_line_spend / SUM(genre_line_spend) OVER (PARTITION BY invoice_id), and joining to retail_orders. Return genre_name, invoice_touchpoints (COUNT(*)), naive_unweighted_revenue (ROUND(SUM(o.total), 2)), and weighted_allocated_revenue (ROUND(SUM(o.total * allocation_weight), 2)), ordered by weighted_allocated_revenue DESC, genre_name ASC.'
+starterCode: |
+  WITH order_genre_lines AS (
+    SELECT
+      oi.invoice_id,
+      t.genre_name,
+      SUM(oi.unit_price * oi.quantity) AS genre_line_spend
+    FROM retail_order_items oi
+    JOIN retail_tracks t
+      ON oi.track_id = t.track_id
+    GROUP BY oi.invoice_id, t.genre_name
+  )
+  -- Compute allocation_weight per invoice_id, join retail_orders, and compare naive vs weighted revenue
+  SELECT * FROM order_genre_lines LIMIT 10;
+hints:
+  - 'Inside a weighted CTE, compute ogl.genre_line_spend / SUM(ogl.genre_line_spend) OVER (PARTITION BY ogl.invoice_id) AS allocation_weight.'
+  - 'Join retail_orders o ON ogl.invoice_id = o.invoice_id so each (invoice_id, genre_name) pair carries o.total.'
+  - 'Aggregate by genre_name with ROUND(SUM(o.total), 2) AS naive_unweighted_revenue and ROUND(SUM(o.total * allocation_weight), 2) AS weighted_allocated_revenue.'
+expectedQuery: |
+  WITH order_genre_lines AS (
+    SELECT
+      oi.invoice_id,
+      t.genre_name,
+      SUM(oi.unit_price * oi.quantity) AS genre_line_spend
+    FROM retail_order_items oi
+    JOIN retail_tracks t
+      ON oi.track_id = t.track_id
+    GROUP BY oi.invoice_id, t.genre_name
+  ),
+  weighted AS (
+    SELECT
+      ogl.invoice_id,
+      ogl.genre_name,
+      ogl.genre_line_spend / SUM(ogl.genre_line_spend) OVER (PARTITION BY ogl.invoice_id) AS allocation_weight,
+      o.total AS invoice_total
+    FROM order_genre_lines ogl
+    JOIN retail_orders o
+      ON ogl.invoice_id = o.invoice_id
+  )
+  SELECT
+    genre_name,
+    COUNT(*) AS invoice_touchpoints,
+    ROUND(SUM(invoice_total), 2) AS naive_unweighted_revenue,
+    ROUND(SUM(invoice_total * allocation_weight), 2) AS weighted_allocated_revenue
+  FROM weighted
+  GROUP BY genre_name
+  ORDER BY weighted_allocated_revenue DESC, genre_name ASC;
+orderByMatters: true
+solution: |
+  WITH order_genre_lines AS (
+    SELECT
+      oi.invoice_id,
+      t.genre_name,
+      SUM(oi.unit_price * oi.quantity) AS genre_line_spend
+    FROM retail_order_items oi
+    JOIN retail_tracks t
+      ON oi.track_id = t.track_id
+    GROUP BY oi.invoice_id, t.genre_name
+  ),
+  weighted AS (
+    SELECT
+      ogl.invoice_id,
+      ogl.genre_name,
+      ogl.genre_line_spend / SUM(ogl.genre_line_spend) OVER (PARTITION BY ogl.invoice_id) AS allocation_weight,
+      o.total AS invoice_total
+    FROM order_genre_lines ogl
+    JOIN retail_orders o
+      ON ogl.invoice_id = o.invoice_id
+  )
+  SELECT
+    genre_name,
+    COUNT(*) AS invoice_touchpoints,
+    ROUND(SUM(invoice_total), 2) AS naive_unweighted_revenue,
+    ROUND(SUM(invoice_total * allocation_weight), 2) AS weighted_allocated_revenue
+  FROM weighted
+  GROUP BY genre_name
+  ORDER BY weighted_allocated_revenue DESC, genre_name ASC;
+explanation: Kimball weighted bridge tables ensure allocation weights per parent entity sum to 1.0, allowing invoice-level totals to roll up across many-to-many attributes without double-counting.
+---
+
+When an invoice contains tracks from up to 7 different genres, an unweighted join to `retail_orders.total` inflates reported genre totals well above actual company revenue. A Kimball weighted bridge assigns fractional weights summing to `1.0` per `invoice_id`.
+
+1. Aggregate `retail_order_items` joined to `retail_tracks` to `(invoice_id, genre_name)` with `genre_line_spend = SUM(oi.unit_price * oi.quantity)`.
+2. Compute `allocation_weight = genre_line_spend / SUM(genre_line_spend) OVER (PARTITION BY invoice_id)` and join to `retail_orders`.
+3. Aggregate by `genre_name` to return `genre_name`, `invoice_touchpoints`, `naive_unweighted_revenue` (`ROUND(SUM(o.total), 2)`), and `weighted_allocated_revenue` (`ROUND(SUM(o.total * allocation_weight), 2)`).
+
+Order by `weighted_allocated_revenue DESC, genre_name ASC`.

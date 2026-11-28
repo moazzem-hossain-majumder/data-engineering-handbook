@@ -1,0 +1,121 @@
+---
+id: sql-68-github-cdc-latest-repo-state-dedup
+title: CDC Stream Latest Repository State Deduplication
+type: sql
+difficulty: advanced
+module: databases
+tags:
+  - cdc
+  - deduplication
+  - window-functions
+  - github
+datasets:
+  - github_events
+prompt: 'Treat github_events as an append-only CDC event stream and materialize the single latest event per repo_id for active repositories having >= 10 events. Break same-second timestamp ties deterministically by created_at DESC, event_id DESC. Return repo_id, repo_name, latest_event_id, latest_event_type, latest_actor_login, latest_created_at, and total_events, ordered by total_events DESC, latest_created_at DESC, repo_id ASC.'
+starterCode: |
+  WITH repo_totals AS (
+    SELECT
+      repo_id,
+      COUNT(*) AS total_events
+    FROM github_events
+    GROUP BY repo_id
+    HAVING COUNT(*) >= 10
+  )
+  SELECT
+    e.repo_id,
+    e.repo_name,
+    e.event_id AS latest_event_id,
+    rt.total_events
+  FROM github_events e
+  JOIN repo_totals rt
+    ON e.repo_id = rt.repo_id
+  -- Deduplicate to the single latest row per repo_id using ROW_NUMBER() OVER (PARTITION BY e.repo_id ORDER BY e.created_at DESC, e.event_id DESC)
+  ;
+hints:
+  - 'In github_events, multiple events for the same repo_id can share an identical second in created_at, so include event_id DESC as a deterministic tie-breaker.'
+  - 'Use ROW_NUMBER() OVER (PARTITION BY e.repo_id ORDER BY e.created_at DESC, e.event_id DESC) = 1 inside a CTE or QUALIFY.'
+  - 'Order the final active-repo table by total_events DESC, latest_created_at DESC, repo_id ASC.'
+expectedQuery: |
+  WITH repo_totals AS (
+    SELECT
+      repo_id,
+      COUNT(*) AS total_events
+    FROM github_events
+    GROUP BY repo_id
+    HAVING COUNT(*) >= 10
+  ),
+  ranked_events AS (
+    SELECT
+      e.repo_id,
+      e.repo_name,
+      e.event_id AS latest_event_id,
+      e.event_type AS latest_event_type,
+      e.actor_login AS latest_actor_login,
+      e.created_at AS latest_created_at,
+      rt.total_events,
+      ROW_NUMBER() OVER (
+        PARTITION BY e.repo_id
+        ORDER BY e.created_at DESC, e.event_id DESC
+      ) AS rn
+    FROM github_events e
+    JOIN repo_totals rt
+      ON e.repo_id = rt.repo_id
+  )
+  SELECT
+    repo_id,
+    repo_name,
+    latest_event_id,
+    latest_event_type,
+    latest_actor_login,
+    latest_created_at,
+    total_events
+  FROM ranked_events
+  WHERE rn = 1
+  ORDER BY total_events DESC, latest_created_at DESC, repo_id ASC;
+orderByMatters: true
+solution: |
+  WITH repo_totals AS (
+    SELECT
+      repo_id,
+      COUNT(*) AS total_events
+    FROM github_events
+    GROUP BY repo_id
+    HAVING COUNT(*) >= 10
+  ),
+  ranked_events AS (
+    SELECT
+      e.repo_id,
+      e.repo_name,
+      e.event_id AS latest_event_id,
+      e.event_type AS latest_event_type,
+      e.actor_login AS latest_actor_login,
+      e.created_at AS latest_created_at,
+      rt.total_events,
+      ROW_NUMBER() OVER (
+        PARTITION BY e.repo_id
+        ORDER BY e.created_at DESC, e.event_id DESC
+      ) AS rn
+    FROM github_events e
+    JOIN repo_totals rt
+      ON e.repo_id = rt.repo_id
+  )
+  SELECT
+    repo_id,
+    repo_name,
+    latest_event_id,
+    latest_event_type,
+    latest_actor_login,
+    latest_created_at,
+    total_events
+  FROM ranked_events
+  WHERE rn = 1
+  ORDER BY total_events DESC, latest_created_at DESC, repo_id ASC;
+explanation: CDC ingestion streams often deliver multiple updates within the same timestamp second, so deduplicating to the latest row per primary key requires a secondary monotonic tie-breaker such as event_id DESC.
+---
+
+Change Data Capture (CDC) pipelines emit an append-only log of changes where multiple events for the same `repo_id` can share the exact same `created_at` second. Compacting a CDC log into a current-state table requires deterministic ordering.
+
+1. Identify active repositories in `github_events` with `COUNT(*) >= 10`.
+2. Keep only the latest event per `repo_id` ordered by `created_at DESC, event_id DESC`.
+
+Return `repo_id`, `repo_name`, `latest_event_id`, `latest_event_type`, `latest_actor_login`, `latest_created_at`, and `total_events`, ordered by `total_events DESC, latest_created_at DESC, repo_id ASC`.

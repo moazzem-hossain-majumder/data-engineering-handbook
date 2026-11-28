@@ -1,0 +1,292 @@
+---
+title: ACID Guarantees and Isolation Levels
+description: Contrast Read Committed, Repeatable Read (Snapshot Isolation), and Serializable (SSI) by tracing dirty reads, lost updates, phantoms, and write skew.
+track: storage-and-modeling
+module: databases
+moduleNumber: 5
+order: 3
+difficulty: intermediate
+estimatedMinutes: 20
+prerequisites:
+  - postgres-internals-and-mvcc
+tags:
+  - acid
+  - isolation-levels
+  - transactions
+  - write-skew
+  - ssi
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Two concurrent billing workers check whether a corporate account still has at least two active two-year subscriptions before applying a cancellation. Both transactions pass the `COUNT(*) >= 2` check and each cancels a different customer ID. Neither transaction touched the same row, so standard row locks and even PostgreSQL's `REPEATABLE READ` isolation allow both commits to succeed, leaving zero active subscriptions! Picking the wrong isolation level lets subtle concurrency races corrupt invariants silently under load.
+
+## Core idea
+
+**ACID** summarizes the four guarantees transactional databases uphold:
+
+- **Atomicity:** every write inside a transaction commits together or rolls back together via the Write-Ahead Log (WAL); partial failures never persist.
+- **Consistency:** database-enforced invariants (`NOT NULL`, `CHECK`, `UNIQUE`, foreign keys) hold at every committed state transition.
+- **Isolation:** concurrent transactions appear serialized to the degree configured by the isolation level.
+- **Durability:** once `COMMIT` returns success, WAL records have been flushed (`fsync`) to non-volatile disk so crashes never erase committed changes.
+
+Isolation spans four standard levels, trading concurrency anomalies against lock or retry overhead:
+
+| Isolation Level                      | Dirty Read                             | Non-Repeatable Read | Phantom Read    | Write Skew |
+| :----------------------------------- | :------------------------------------- | :------------------ | :-------------- | :--------- |
+| Read Uncommitted                     | Possible (PG treats as Read Committed) | Possible            | Possible        | Possible   |
+| Read Committed (PG default)          | Prevented                              | Possible            | Possible        | Possible   |
+| Repeatable Read (Snapshot Isolation) | Prevented                              | Prevented           | Prevented in PG | Possible   |
+| Serializable (SSI)                   | Prevented                              | Prevented           | Prevented       | Prevented  |
+
+Notice the crucial distinction inside MVCC engines such as PostgreSQL:
+
+1. **Read Committed:** every individual SQL statement inside a transaction receives a fresh snapshot at statement start. If another transaction commits between statement 1 and statement 2 inside the same block, statement 2 observes the new row values (a non-repeatable read).
+2. **Repeatable Read (Snapshot Isolation):** the entire transaction freezes a single snapshot at its first query. Concurrent inserts from other commits are invisible, preventing dirty reads, non-repeatable reads, and phantom reads, and concurrent updates to the _same_ row fail with a serialization error (`could not serialize access due to concurrent update`). However, Snapshot Isolation still allows **write skew** when two transactions read an overlapping set and update _disjoint_ rows.
+3. **Serializable (`SSI`, Serializable Snapshot Isolation):** tracks read/predicate dependencies (`SIREAD` locks) alongside MVCC snapshots without blocking readers. Whenever two transactions form a dangerous `rw`-antidependency cycle, PostgreSQL aborts one with SQLSTATE `40001` (`serialization_failure`) so the application cleanly retries.
+
+```mermaid
+sequenceDiagram
+  participant T1 as Tx 1 (Cancel A)
+  participant DB as Snapshot Isolation DB
+  participant T2 as Tx 2 (Cancel B)
+  T1->>DB: BEGIN REPEATABLE READ -> COUNT active = 2
+  T2->>DB: BEGIN REPEATABLE READ -> COUNT active = 2
+  T1->>DB: UPDATE row A = canceled -> COMMIT (ok)
+  T2->>DB: UPDATE row B = canceled -> COMMIT (ok under SI, 40001 under SSI)
+```
+
+## Worked example
+
+First, demonstrate a concrete **write skew** race using two real `Two year` contract accounts pulled from `telco_customer_churn.parquet`. Suppose a business rule requires keeping at least one `Two year` account active at all times:
+
+```python
+import os
+import pyarrow.parquet as pq
+
+data_dir = os.environ.get("DATA_DIR", "public/data")
+rows = pq.read_table(
+    os.path.join(data_dir, "telco_customer_churn.parquet"),
+    columns=["customer_id", "contract_type", "monthly_charges"],
+).to_pylist()
+
+two_year = [r for r in rows if r["contract_type"] == "Two year"][:2]
+c1, c2 = two_year[0]["customer_id"], two_year[1]["customer_id"]
+committed_state = {c1: "active", c2: "active"}
+
+# Under Repeatable Read (Snapshot Isolation), both transactions take the same snapshot
+snap_t1 = dict(committed_state)
+snap_t2 = dict(committed_state)
+
+active_seen_t1 = sum(1 for status in snap_t1.values() if status == "active")
+active_seen_t2 = sum(1 for status in snap_t2.values() if status == "active")
+
+# Each modifies a disjoint row (c1 vs c2), so row-level write conflict checks pass
+if active_seen_t1 >= 2:
+    committed_state[c1] = "canceled"
+if active_seen_t2 >= 2:
+    committed_state[c2] = "canceled"
+
+remaining = sum(1 for status in committed_state.values() if status == "active")
+print(f"Snapshot seen by both T1 & T2: {c1}=active, {c2}=active (count=2)")
+print(f"After SI commits: {committed_state} -> active_remaining={remaining} (write skew!)")
+```
+
+Running that simulation against `public/data/telco_customer_churn.parquet` confirms why Snapshot Isolation violates the multi-row invariant:
+
+```text
+Snapshot seen by both T1 & T2: 7469-LKBCI=active, 3655-SNQYZ=active (count=2)
+After SI commits: {'7469-LKBCI': 'canceled', '3655-SNQYZ': 'canceled'} -> active_remaining=0 (write skew!)
+```
+
+Second, verify why consistent snapshot aggregation in SQL keeps cohort totals aligned across `internet_service` segments instead of mixing pre-commit and post-commit counts mid-report:
+
+```sql
+SELECT
+  internet_service,
+  COUNT(*) AS accounts,
+  COUNT(total_charges) AS non_null_total_charges,
+  ROUND(SUM(monthly_charges), 2) AS monthly_mrr_usd
+FROM telco_customer_churn
+GROUP BY internet_service
+ORDER BY monthly_mrr_usd DESC;
+```
+
+DuckDB evaluates the aggregate over a single immutable snapshot:
+
+```text
+internet_service | accounts | non_null_total_charges | monthly_mrr_usd
+-----------------+----------+------------------------+----------------
+Fiber optic      |     3096 |                   3096 |       283284.40
+DSL              |     2421 |                   2416 |       140665.35
+No               |     1526 |                   1520 |        32166.85
+```
+
+Notice that `Fiber optic` accounts sum cleanly (`3096 = 3096`), whereas `DSL` and `No` show 5 and 6 `NULL` `total_charges` records respectively (new zero-tenure signups). Computing the account count and revenue sum in separate statements under `Read Committed` risks drifting totals if rows commit in between; placing both checks in one `REPEATABLE READ` transaction guarantees snapshot parity.
+
+## Common mistakes
+
+- **Performing read-modify-write balance updates under `Read Committed`:** Symptom: two workers read `balance = 100`, both add `20`, and both write `120`, losing one deposit (`lost update`). Fix: either issue an atomic relative update (`SET balance = balance + 20`), lock the row (`SELECT ... FOR UPDATE`), or run at `REPEATABLE READ` and retry `40001` conflicts.
+- **Enabling `SERIALIZABLE` without application retry loops:** Symptom: concurrent writes trigger `SQLSTATE 40001` aborts that bubble up as HTTP 500 errors to end users. Fix: wrap `REPEATABLE READ` and `SERIALIZABLE` transactions in an idempotent retry loop with jittered backoff on serialization failures.
+- **Assuming `REPEATABLE READ` prevents write skew:** Symptom: multi-row capacity limits (on-call doctor count, inventory reservation caps, seat limits) dip below zero when transactions update separate rows. Fix: upgrade the transaction to `SERIALIZABLE` (`SSI`) or explicitly lock a shared parent aggregate row with `SELECT ... FOR UPDATE`.
+- **Wrapping `CREATE TABLE` or multi-step ETL exports in `Read Committed`:** Symptom: exporting table A and table B in consecutive queries under `Read Committed` captures rows written between the two statements, producing orphan keys in the warehouse export. Fix: open a `REPEATABLE READ READ ONLY` transaction before running multi-table exports.
+
+## Practice
+
+Classify concurrency anomalies, analyze consistent cohort snapshots, and model normalized OLTP constraints:
+
+- <a href={withBase('/problems/py-28-isolation-anomaly-classifier/')}>Classify Concurrent Transaction Isolation Anomalies</a>: detect dirty reads, non-repeatable reads, lost updates, phantoms, and
+  write skew in execution logs.
+- <a href={withBase('/problems/sql-64-telco-mvcc-snapshot-churn-cohort/')}>Compute Telco Snapshot Churn Cohorts</a>: evaluate consistent multi-metric cohort summaries inside one snapshot.
+- <a href={withBase('/problems/mod-01-oltp-retail-3nf/')}>Design a 3NF OLTP Schema for Retail Orders</a>: encode `CHECK` and foreign-key invariants that uphold ACID consistency.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="db-acid-isolation"
+  questions={[
+    {
+      id: 'q1-read-committed-drift',
+      prompt: 'What happens when a single transaction under Read Committed runs two identical SELECT SUM(total) queries 5 seconds apart while another session commits a new order in between?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Both queries return the exact same sum because Read Committed freezes a transaction-level snapshot.',
+          explanation: 'Transaction-level snapshots begin at Repeatable Read, not Read Committed.',
+        },
+        {
+          label: 'B',
+          text: 'The second SELECT sees the newly committed order because Read Committed takes a fresh snapshot for every statement.',
+          explanation: 'Multi-table exports under Read Committed risk cross-table drift unless upgraded to Repeatable Read.',
+        },
+        {
+          label: 'C',
+          text: 'PostgreSQL aborts the first transaction with SQLSTATE 40001.',
+          explanation: 'Read Committed refreshes the snapshot cleanly rather than throwing serialization errors.',
+        },
+        {
+          label: 'D',
+          text: 'The second SELECT sees uncommitted dirty writes from in-flight sessions.',
+          explanation: 'PostgreSQL Read Committed never exposes uncommitted dirty writes.',
+        },
+      ],
+    },
+    {
+      id: 'q2-write-skew-definition',
+      prompt: 'Why can write skew still occur under Repeatable Read (Snapshot Isolation) in PostgreSQL?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Snapshot Isolation allows dirty reads of rolled-back rows.',
+          explanation: 'Snapshot Isolation strictly reads committed data from before the snapshot start.',
+        },
+        {
+          label: 'B',
+          text: 'PostgreSQL disables unique indexes at Repeatable Read.',
+          explanation: 'Unique constraints remain enforced at all isolation levels.',
+        },
+        {
+          label: 'C',
+          text: 'Two concurrent transactions read overlapping rows from the same snapshot and then update disjoint rows, bypassing write-write conflict checks.',
+          explanation: 'Preventing write skew requires Serializable (SSI) predicate tracking or explicit parent locking.',
+        },
+        {
+          label: 'D',
+          text: 'REPEATABLE READ commits every statement automatically as autocommit.',
+          explanation: 'Explicit BEGIN...COMMIT blocks keep all statements in one transaction.',
+        },
+      ],
+    },
+    {
+      id: 'q3-ssi-retry',
+      prompt: 'When PostgreSQL aborts one transaction under SERIALIZABLE (SSI) with SQLSTATE 40001, what should the caller do?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Catch SQLSTATE 40001, roll back cleanly, and retry the entire transaction from BEGIN with fresh reads.',
+          explanation: 'SSI uses optimistic predicate tracking instead of heavy read locks, so callers must handle occasional serialization retries.',
+        },
+        {
+          label: 'B',
+          text: 'Ignore the error and issue COMMIT anyway.',
+          explanation: 'Once a transaction enters an aborted state, COMMIT simply rolls back.',
+        },
+        {
+          label: 'C',
+          text: 'Switch the query to Read Uncommitted.',
+          explanation: 'Downgrading isolation sacrifices the invariant SSI was protecting.',
+        },
+        {
+          label: 'D',
+          text: 'Run VACUUM FULL immediately.',
+          explanation: 'Serialization failures reflect concurrent rw-antidependency cycles, not tuple bloat.',
+        },
+      ],
+    },
+    {
+      id: 'q4-lost-update-fix',
+      prompt: 'Which pattern prevents lost updates on a counter column without elevating the whole application to SERIALIZABLE?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Read the value in Python, pause 100 ms, and write back SET count = old_val + 1 under Read Committed.',
+          explanation: 'Read-modify-write in application memory under Read Committed causes classic lost updates.',
+        },
+        {
+          label: 'B',
+          text: 'Disable WAL fsync during updates.',
+          explanation: 'Disabling fsync breaks durability, not concurrency.',
+        },
+        {
+          label: 'C',
+          text: 'Remove primary keys from the table.',
+          explanation: 'Removing keys slows lookups and harms integrity.',
+        },
+        {
+          label: 'D',
+          text: 'Use an atomic single-statement update (SET count = count + 1) or SELECT ... FOR UPDATE inside the transaction.',
+          explanation: 'Atomic updates and explicit row locks serialize concurrent writes to the same row cleanly.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (Read Committed refreshes snapshots per statement), 2-C (disjoint updates bypass Snapshot Isolation write checks),
+    3-A (retry 40001 aborts from BEGIN), 4-D (atomic SET col = col + 1 or FOR UPDATE prevents lost updates).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'PostgreSQL Documentation: Transaction Isolation (Read Committed to SSI)',
+      url: 'https://www.postgresql.org/docs/current/transaction-iso.html',
+      note: 'Detailed breakdown of PostgreSQL Snapshot Isolation and Serializable Snapshot Isolation semantics.',
+    },
+    {
+      title: 'A Critique of ANSI SQL Isolation Levels (Berenson et al.)',
+      url: 'https://www.microsoft.com/en-us/research/publication/a-critique-of-ansi-sql-isolation-levels/',
+      note: 'Classic paper defining lost updates, cursor stability, and Snapshot Isolation write skew.',
+    },
+    {
+      title: 'data-engineering-community/data-engineering-wiki',
+      url: 'https://github.com/data-engineering-community/data-engineering-wiki',
+      note: 'Community architecture notes covering transactional guarantees and database concurrency patterns.',
+    },
+  ]}
+/>

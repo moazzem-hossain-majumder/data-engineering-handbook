@@ -1,0 +1,183 @@
+---
+id: sql-84-world-bank-scd2-income-group-transitions
+title: Multi-Version SCD Type 2 Tier Transitions
+type: sql
+difficulty: advanced
+module: data-modeling
+tags:
+  - scd-type-2
+  - window-functions
+  - world-bank
+datasets:
+  - world_bank_indicators
+prompt: "Derive an annual gdp_per_capita_tier on world_bank_indicators (filtering WHERE gdp_usd IS NOT NULL AND population > 0): 'High Tier' (>= 12000), 'Upper-Mid Tier' (>= 4000), 'Lower-Mid Tier' (>= 1200), else 'Low Tier'. Compress consecutive identical tiers per country_code into SCD Type 2 intervals (valid_from_year, valid_to_year = next valid_from_year - 1 or NULL, is_current = next valid_from_year IS NULL), and keep only countries with >= 2 SCD2 versions. Return country_code, country_name, gdp_per_capita_tier, valid_from_year, valid_to_year, and is_current, ordered by country_code ASC, valid_from_year ASC."
+starterCode: |
+  WITH classified AS (
+    SELECT
+      country_code,
+      country_name,
+      year,
+      CASE
+        WHEN gdp_usd / population >= 12000 THEN 'High Tier'
+        WHEN gdp_usd / population >= 4000 THEN 'Upper-Mid Tier'
+        WHEN gdp_usd / population >= 1200 THEN 'Lower-Mid Tier'
+        ELSE 'Low Tier'
+      END AS gdp_per_capita_tier
+    FROM world_bank_indicators
+    WHERE gdp_usd IS NOT NULL AND population > 0
+  )
+  -- Compress consecutive identical tiers into SCD2 intervals and filter to countries with >= 2 versions
+  SELECT * FROM classified LIMIT 10;
+hints:
+  - 'Use LAG(gdp_per_capita_tier) OVER (PARTITION BY country_code ORDER BY year ASC) and a cumulative SUM of change flags to group consecutive equal-tier years.'
+  - 'Aggregate each streak to valid_from_year = MIN(year), then compute valid_to_year = LEAD(valid_from_year) ... - 1 and is_current = (LEAD(...) IS NULL).'
+  - 'Add COUNT(*) OVER (PARTITION BY country_code) AS version_count and keep WHERE version_count >= 2.'
+expectedQuery: |
+  WITH classified AS (
+    SELECT
+      country_code,
+      country_name,
+      year,
+      CASE
+        WHEN gdp_usd / population >= 12000 THEN 'High Tier'
+        WHEN gdp_usd / population >= 4000 THEN 'Upper-Mid Tier'
+        WHEN gdp_usd / population >= 1200 THEN 'Lower-Mid Tier'
+        ELSE 'Low Tier'
+      END AS gdp_per_capita_tier
+    FROM world_bank_indicators
+    WHERE gdp_usd IS NOT NULL AND population > 0
+  ),
+  flagged AS (
+    SELECT
+      country_code,
+      country_name,
+      year,
+      gdp_per_capita_tier,
+      CASE
+        WHEN LAG(gdp_per_capita_tier) OVER (PARTITION BY country_code ORDER BY year ASC) = gdp_per_capita_tier
+        THEN 0
+        ELSE 1
+      END AS is_new_tier
+    FROM classified
+  ),
+  grouped AS (
+    SELECT
+      country_code,
+      country_name,
+      year,
+      gdp_per_capita_tier,
+      SUM(is_new_tier) OVER (PARTITION BY country_code ORDER BY year ASC) AS streak_id
+    FROM flagged
+  ),
+  intervals AS (
+    SELECT
+      country_code,
+      country_name,
+      gdp_per_capita_tier,
+      MIN(year) AS valid_from_year
+    FROM grouped
+    GROUP BY country_code, country_name, streak_id, gdp_per_capita_tier
+  ),
+  scd2 AS (
+    SELECT
+      country_code,
+      country_name,
+      gdp_per_capita_tier,
+      valid_from_year,
+      LEAD(valid_from_year) OVER (PARTITION BY country_code ORDER BY valid_from_year ASC) - 1 AS valid_to_year,
+      LEAD(valid_from_year) OVER (PARTITION BY country_code ORDER BY valid_from_year ASC) IS NULL AS is_current,
+      COUNT(*) OVER (PARTITION BY country_code) AS version_count
+    FROM intervals
+  )
+  SELECT
+    country_code,
+    country_name,
+    gdp_per_capita_tier,
+    valid_from_year,
+    valid_to_year,
+    is_current
+  FROM scd2
+  WHERE version_count >= 2
+  ORDER BY country_code ASC, valid_from_year ASC;
+orderByMatters: true
+solution: |
+  WITH classified AS (
+    SELECT
+      country_code,
+      country_name,
+      year,
+      CASE
+        WHEN gdp_usd / population >= 12000 THEN 'High Tier'
+        WHEN gdp_usd / population >= 4000 THEN 'Upper-Mid Tier'
+        WHEN gdp_usd / population >= 1200 THEN 'Lower-Mid Tier'
+        ELSE 'Low Tier'
+      END AS gdp_per_capita_tier
+    FROM world_bank_indicators
+    WHERE gdp_usd IS NOT NULL AND population > 0
+  ),
+  flagged AS (
+    SELECT
+      country_code,
+      country_name,
+      year,
+      gdp_per_capita_tier,
+      CASE
+        WHEN LAG(gdp_per_capita_tier) OVER (PARTITION BY country_code ORDER BY year ASC) = gdp_per_capita_tier
+        THEN 0
+        ELSE 1
+      END AS is_new_tier
+    FROM classified
+  ),
+  grouped AS (
+    SELECT
+      country_code,
+      country_name,
+      year,
+      gdp_per_capita_tier,
+      SUM(is_new_tier) OVER (PARTITION BY country_code ORDER BY year ASC) AS streak_id
+    FROM flagged
+  ),
+  intervals AS (
+    SELECT
+      country_code,
+      country_name,
+      gdp_per_capita_tier,
+      MIN(year) AS valid_from_year
+    FROM grouped
+    GROUP BY country_code, country_name, streak_id, gdp_per_capita_tier
+  ),
+  scd2 AS (
+    SELECT
+      country_code,
+      country_name,
+      gdp_per_capita_tier,
+      valid_from_year,
+      LEAD(valid_from_year) OVER (PARTITION BY country_code ORDER BY valid_from_year ASC) - 1 AS valid_to_year,
+      LEAD(valid_from_year) OVER (PARTITION BY country_code ORDER BY valid_from_year ASC) IS NULL AS is_current,
+      COUNT(*) OVER (PARTITION BY country_code) AS version_count
+    FROM intervals
+  )
+  SELECT
+    country_code,
+    country_name,
+    gdp_per_capita_tier,
+    valid_from_year,
+    valid_to_year,
+    is_current
+  FROM scd2
+  WHERE version_count >= 2
+  ORDER BY country_code ASC, valid_from_year ASC;
+explanation: Isolating countries that cross tier thresholds demonstrates full multi-version SCD Type 2 tracking, closing prior rows with non-overlapping valid_to_year values while leaving the latest state open with is_current = TRUE.
+---
+
+Real Slowly Changing Dimension Type 2 (SCD2) pipelines close out historical rows when an entity's tracked attribute changes and open a fresh current row.
+
+1. Filter `world_bank_indicators` to `gdp_usd IS NOT NULL AND population > 0` and classify each year's `gdp_per_capita_tier`:
+   - `>= 12000`: `'High Tier'`
+   - `>= 4000`: `'Upper-Mid Tier'`
+   - `>= 1200`: `'Lower-Mid Tier'`
+   - `< 1200`: `'Low Tier'`
+2. Compress consecutive identical tiers per `country_code` into non-overlapping `(valid_from_year, valid_to_year, is_current)` intervals.
+3. Keep only countries with `>= 2` SCD2 versions across 2015 to 2023.
+
+Return `country_code`, `country_name`, `gdp_per_capita_tier`, `valid_from_year`, `valid_to_year`, and `is_current`, ordered by `country_code ASC, valid_from_year ASC`.

@@ -1,0 +1,76 @@
+---
+id: sql-98-github-time-travel-cutoff-snapshot
+title: Lakehouse Time-Travel Snapshot Delta Audit
+type: sql
+difficulty: advanced
+module: warehouses-and-lakehouses
+tags:
+  - time-travel
+  - snapshots
+  - github
+datasets:
+  - github_events
+prompt: "Simulate comparing two lakehouse time-travel snapshots of github_events: version 1 as of TIMESTAMP '2024-01-15 15:15:00' (created_at <= TIMESTAMP '2024-01-15 15:15:00') and version 2 (all rows in the table). Group by event_type and return event_type, v1_events, v2_events, added_events (v2_events - v1_events), and growth_pct (ROUND(100.0 * added_events / NULLIF(v1_events, 0), 2)), ordered by added_events DESC, event_type ASC."
+starterCode: |
+  SELECT
+    event_type,
+    COUNT(*) FILTER (WHERE created_at <= TIMESTAMP '2024-01-15 15:15:00') AS v1_events,
+    COUNT(*) AS v2_events
+  FROM github_events
+  -- Add added_events and growth_pct
+  GROUP BY event_type;
+hints:
+  - "Compute added_events via COUNT(*) FILTER (WHERE created_at > TIMESTAMP '2024-01-15 15:15:00') or v2_events - v1_events."
+  - 'Guard division by zero using NULLIF(v1_events, 0) inside growth_pct = ROUND(100.0 * added_events / NULLIF(v1_events, 0), 2).'
+  - 'Order by added_events DESC, event_type ASC.'
+expectedQuery: |
+  WITH counts AS (
+    SELECT
+      event_type,
+      COUNT(*) FILTER (WHERE created_at <= TIMESTAMP '2024-01-15 15:15:00') AS v1_events,
+      COUNT(*) AS v2_events,
+      COUNT(*) FILTER (WHERE created_at > TIMESTAMP '2024-01-15 15:15:00') AS added_events
+    FROM github_events
+    GROUP BY event_type
+  )
+  SELECT
+    event_type,
+    v1_events,
+    v2_events,
+    added_events,
+    ROUND(100.0 * added_events / NULLIF(v1_events, 0), 2) AS growth_pct
+  FROM counts
+  ORDER BY added_events DESC, event_type ASC;
+orderByMatters: true
+solution: |
+  WITH counts AS (
+    SELECT
+      event_type,
+      COUNT(*) FILTER (WHERE created_at <= TIMESTAMP '2024-01-15 15:15:00') AS v1_events,
+      COUNT(*) AS v2_events,
+      COUNT(*) FILTER (WHERE created_at > TIMESTAMP '2024-01-15 15:15:00') AS added_events
+    FROM github_events
+    GROUP BY event_type
+  )
+  SELECT
+    event_type,
+    v1_events,
+    v2_events,
+    added_events,
+    ROUND(100.0 * added_events / NULLIF(v1_events, 0), 2) AS growth_pct
+  FROM counts
+  ORDER BY added_events DESC, event_type ASC;
+explanation: Time-travel queries let lakehouse engineers audit exactly which event types grew between two snapshot timestamps (for example before and after a micro-batch append) to validate incremental ingestion.
+---
+
+Open table formats (Iceberg, Delta, Hudi) track immutable snapshots so analysts can diff table state `TIMESTAMP AS OF` an earlier commit against the current head.
+
+Compare `v1` (`created_at <= TIMESTAMP '2024-01-15 15:15:00'`) against `v2` (full `github_events`) per `event_type`:
+
+- `event_type`
+- `v1_events`
+- `v2_events`
+- `added_events`: `v2_events - v1_events`
+- `growth_pct`: `ROUND(100.0 * added_events / NULLIF(v1_events, 0), 2)`
+
+Order by `added_events DESC, event_type ASC`.

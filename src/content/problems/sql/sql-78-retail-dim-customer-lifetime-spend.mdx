@@ -1,0 +1,90 @@
+---
+id: sql-78-retail-dim-customer-lifetime-spend
+title: Enriched Customer Dimension with Lifetime Spend
+type: sql
+difficulty: beginner
+module: data-modeling
+tags:
+  - dimensions
+  - lifetime-value
+  - retail
+datasets:
+  - retail_customers
+  - retail_orders
+prompt: "Build an enriched customer dimension combining retail_customers (c) with pre-aggregated metrics from retail_orders (o). Using a LEFT JOIN so zero-order customers remain intact with COALESCE(..., 0), return customer_id, full_name (c.first_name || ' ' || c.last_name), country, order_count, lifetime_spend (ROUND(COALESCE(..., 0.0), 2)), first_order_at, and last_order_at, ordered by lifetime_spend DESC, customer_id ASC."
+starterCode: |
+  WITH order_stats AS (
+    SELECT
+      customer_id,
+      COUNT(*) AS order_count
+    FROM retail_orders
+    -- Add SUM(total) AS lifetime_spend, MIN(invoice_at) AS first_order_at, MAX(invoice_at) AS last_order_at
+    GROUP BY customer_id
+  )
+  SELECT
+    c.customer_id,
+    c.first_name || ' ' || c.last_name AS full_name,
+    c.country
+  FROM retail_customers c
+  LEFT JOIN order_stats o
+    ON c.customer_id = o.customer_id;
+hints:
+  - 'Compute COUNT(*) AS order_count, SUM(total) AS lifetime_spend, MIN(invoice_at) AS first_order_at, and MAX(invoice_at) AS last_order_at in order_stats.'
+  - 'LEFT JOIN order_stats onto retail_customers and wrap order_count and lifetime_spend in COALESCE(..., 0).'
+  - 'Order by lifetime_spend DESC, c.customer_id ASC.'
+expectedQuery: |
+  WITH order_stats AS (
+    SELECT
+      customer_id,
+      COUNT(*) AS order_count,
+      SUM(total) AS lifetime_spend,
+      MIN(invoice_at) AS first_order_at,
+      MAX(invoice_at) AS last_order_at
+    FROM retail_orders
+    GROUP BY customer_id
+  )
+  SELECT
+    c.customer_id,
+    c.first_name || ' ' || c.last_name AS full_name,
+    c.country,
+    COALESCE(o.order_count, 0) AS order_count,
+    ROUND(COALESCE(o.lifetime_spend, 0.0), 2) AS lifetime_spend,
+    o.first_order_at,
+    o.last_order_at
+  FROM retail_customers c
+  LEFT JOIN order_stats o
+    ON c.customer_id = o.customer_id
+  ORDER BY lifetime_spend DESC, c.customer_id ASC;
+orderByMatters: true
+solution: |
+  WITH order_stats AS (
+    SELECT
+      customer_id,
+      COUNT(*) AS order_count,
+      SUM(total) AS lifetime_spend,
+      MIN(invoice_at) AS first_order_at,
+      MAX(invoice_at) AS last_order_at
+    FROM retail_orders
+    GROUP BY customer_id
+  )
+  SELECT
+    c.customer_id,
+    c.first_name || ' ' || c.last_name AS full_name,
+    c.country,
+    COALESCE(o.order_count, 0) AS order_count,
+    ROUND(COALESCE(o.lifetime_spend, 0.0), 2) AS lifetime_spend,
+    o.first_order_at,
+    o.last_order_at
+  FROM retail_customers c
+  LEFT JOIN order_stats o
+    ON c.customer_id = o.customer_id
+  ORDER BY lifetime_spend DESC, c.customer_id ASC;
+explanation: Pre-aggregating retail_orders to customer_id before a LEFT JOIN lets analytics engineers enrich dim_customer with lifetime spend and recency dates without multiplying rows.
+---
+
+Operational customer dimensions are frequently enriched with derived lifetime value (LTV) and first/last order timestamps from order facts.
+
+1. Pre-aggregate `retail_orders` per `customer_id` (`order_count`, `lifetime_spend`, `first_order_at`, `last_order_at`).
+2. `LEFT JOIN` to `retail_customers`, preserving `COALESCE(..., 0)` defaults.
+
+Return `customer_id`, `full_name` (`first_name || ' ' || last_name`), `country`, `order_count`, `lifetime_spend` (`ROUND(..., 2)`), `first_order_at`, and `last_order_at`, ordered by `lifetime_spend DESC, customer_id ASC`.
