@@ -1,0 +1,103 @@
+---
+id: py-05-structured-log-redactor
+title: Emit Single-Line Redacted JSON Logs
+type: python
+difficulty: beginner
+module: python-for-data
+tags:
+  - logging
+  - json
+  - security
+  - pii
+prompt: Implement format_safe_log(level, event, fields, sensitive_keys=None) to produce a sorted single-line JSON log string with sensitive fields recursively masked.
+starterCode: |
+  import json
+
+  DEFAULT_SENSITIVE_KEYS = {"password", "secret", "token", "api_key", "authorization", "ssn"}
+
+
+  def format_safe_log(
+      level: str,
+      event: str,
+      fields: dict[str, object],
+      sensitive_keys: set[str] | None = None,
+  ) -> str:
+      # Redact sensitive keys recursively and serialize as a single-line JSON string
+      raise NotImplementedError
+hints:
+  - 'Lowercase key names before checking membership in the sensitive key set.'
+  - 'Write a small recursive helper to sanitize nested dicts and lists of dicts without mutating the caller input.'
+  - 'Return json.dumps({"level": level.strip().upper(), "event": event, "fields": redacted}, sort_keys=True).'
+solution: |
+  import json
+
+  DEFAULT_SENSITIVE_KEYS = {"password", "secret", "token", "api_key", "authorization", "ssn"}
+
+
+  def _redact_value(val: object, blocked: set[str]) -> object:
+      if isinstance(val, dict):
+          out: dict[str, object] = {}
+          for k, v in val.items():
+              if str(k).lower() in blocked:
+                  out[str(k)] = "***REDACTED***"
+              else:
+                  out[str(k)] = _redact_value(v, blocked)
+          return out
+      if isinstance(val, list):
+          return [_redact_value(item, blocked) for item in val]
+      return val
+
+
+  def format_safe_log(
+      level: str,
+      event: str,
+      fields: dict[str, object],
+      sensitive_keys: set[str] | None = None,
+  ) -> str:
+      keys = DEFAULT_SENSITIVE_KEYS if sensitive_keys is None else sensitive_keys
+      blocked = {k.lower() for k in keys}
+      redacted_fields = _redact_value(fields, blocked)
+      payload = {
+          "level": level.strip().upper(),
+          "event": event,
+          "fields": redacted_fields,
+      }
+      return json.dumps(payload, sort_keys=True)
+tests: |
+  import json
+
+
+  def test_redacts_nested_credentials_and_keeps_single_line():
+      fields = {
+          "batch_id": "b-101",
+          "API_KEY": "live_abc123",
+          "headers": {"Authorization": "Bearer xyz", "User-Agent": "pipeline/1.0"},
+          "steps": [{"token": "t-9", "rows": 500}],
+      }
+      line = format_safe_log("info", "extract_finished\nnext", fields)
+      assert "\n" not in line
+      parsed = json.loads(line)
+      assert parsed["level"] == "INFO"
+      assert parsed["fields"]["API_KEY"] == "***REDACTED***"
+      assert parsed["fields"]["headers"]["Authorization"] == "***REDACTED***"
+      assert parsed["fields"]["headers"]["User-Agent"] == "pipeline/1.0"
+      assert parsed["fields"]["steps"][0]["token"] == "***REDACTED***"
+      assert parsed["fields"]["steps"][0]["rows"] == 500
+      assert fields["API_KEY"] == "live_abc123"
+
+  def test_custom_sensitive_keys_override_defaults():
+      line = format_safe_log("warn", "user_sync", {"email": "a@b.com", "token": "ok"}, {"email"})
+      parsed = json.loads(line)
+      assert parsed["level"] == "WARN"
+      assert parsed["fields"]["email"] == "***REDACTED***"
+      assert parsed["fields"]["token"] == "ok"
+explanation: Structured single-line JSON logs integrate directly with log aggregators while recursive key redaction prevents secrets from leaking into stdout.
+---
+
+Implement `format_safe_log(level: str, event: str, fields: dict[str, object], sensitive_keys: set[str] | None = None) -> str`.
+
+Requirements:
+
+- Build a single-line JSON string with top-level keys `"level"` (stripped and uppercased), `"event"`, and `"fields"`, serialized with `json.dumps(..., sort_keys=True)`.
+- If `sensitive_keys` is `None`, use `DEFAULT_SENSITIVE_KEYS` (`{"password", "secret", "token", "api_key", "authorization", "ssn"}`).
+- Match keys case-insensitively across `fields` (including nested `dict` objects and `list` items), replacing matching values with `"***REDACTED***"` without mutating the input dictionary.

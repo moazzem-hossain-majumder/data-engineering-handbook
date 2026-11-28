@@ -1,0 +1,69 @@
+---
+id: sql-60-quantile-trip-distance-by-borough
+title: Trip Distance Quantiles (p50, p90, p99) by Borough
+type: sql
+difficulty: advanced
+module: sql-in-depth
+tags:
+  - quantiles
+  - percentile-cont
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+  - nyc_taxi_zones
+prompt: 'Join nyc_yellow_taxi to nyc_taxi_zones on pu_location_id = location_id (excluding Unknown and N/A boroughs) and compute trip_count plus continuous quantiles of trip_distance using PERCENTILE_CONT: p50_distance (0.50), p90_distance (0.90), and p99_distance (0.99), all rounded to 2 decimals. Order by p90_distance descending then borough ascending.'
+starterCode: |
+  SELECT
+    z.borough,
+    COUNT(*) AS trip_count
+  FROM nyc_yellow_taxi t
+  JOIN nyc_taxi_zones z
+    ON t.pu_location_id = z.location_id
+  WHERE z.borough NOT IN ('Unknown', 'N/A')
+  -- Add p50_distance, p90_distance, and p99_distance using PERCENTILE_CONT(...) WITHIN GROUP (ORDER BY t.trip_distance)
+  GROUP BY z.borough;
+hints:
+  - 'Use PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY t.trip_distance) for exact continuous median interpolation.'
+  - 'Repeat with 0.90 and 0.99, wrapping each result in ROUND(..., 2).'
+  - 'Order by p90_distance DESC, z.borough ASC.'
+expectedQuery: |
+  SELECT
+    z.borough,
+    COUNT(*) AS trip_count,
+    ROUND(PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY t.trip_distance), 2) AS p50_distance,
+    ROUND(PERCENTILE_CONT(0.90) WITHIN GROUP (ORDER BY t.trip_distance), 2) AS p90_distance,
+    ROUND(PERCENTILE_CONT(0.99) WITHIN GROUP (ORDER BY t.trip_distance), 2) AS p99_distance
+  FROM nyc_yellow_taxi t
+  JOIN nyc_taxi_zones z
+    ON t.pu_location_id = z.location_id
+  WHERE z.borough NOT IN ('Unknown', 'N/A')
+  GROUP BY z.borough
+  ORDER BY p90_distance DESC, z.borough ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    z.borough,
+    COUNT(*) AS trip_count,
+    ROUND(PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY t.trip_distance), 2) AS p50_distance,
+    ROUND(PERCENTILE_CONT(0.90) WITHIN GROUP (ORDER BY t.trip_distance), 2) AS p90_distance,
+    ROUND(PERCENTILE_CONT(0.99) WITHIN GROUP (ORDER BY t.trip_distance), 2) AS p99_distance
+  FROM nyc_yellow_taxi t
+  JOIN nyc_taxi_zones z
+    ON t.pu_location_id = z.location_id
+  WHERE z.borough NOT IN ('Unknown', 'N/A')
+  GROUP BY z.borough
+  ORDER BY p90_distance DESC, z.borough ASC;
+explanation: Ordered-set quantile aggregates (p50, p90, p99) capture skewed tail behavior such as Queens airport rides far more accurately than a simple mean.
+---
+
+Join `nyc_yellow_taxi` (`t`) with `nyc_taxi_zones` (`z`) on `t.pu_location_id = z.location_id`, excluding `z.borough IN ('Unknown', 'N/A')`.
+
+Compute per pickup `borough`:
+
+- `borough`
+- `trip_count`
+- `p50_distance`: `ROUND(PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY t.trip_distance), 2)`
+- `p90_distance`: `ROUND(PERCENTILE_CONT(0.90) WITHIN GROUP (ORDER BY t.trip_distance), 2)`
+- `p99_distance`: `ROUND(PERCENTILE_CONT(0.99) WITHIN GROUP (ORDER BY t.trip_distance), 2)`
+
+Order by `p90_distance` descending then `borough` ascending.

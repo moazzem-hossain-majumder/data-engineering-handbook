@@ -1,0 +1,103 @@
+---
+id: py-02-git-ignore-matcher
+title: Filter Trackable Pipeline Files Using Gitignore Rules
+type: python
+difficulty: beginner
+module: python-for-data
+tags:
+  - gitignore
+  - fnmatch
+  - hygiene
+  - paths
+prompt: Implement filter_trackable_files(paths, ignore_patterns) to exclude local data dumps, logs, and wildcard artifacts matching simplified .gitignore patterns.
+starterCode: |
+  import fnmatch
+
+
+  def filter_trackable_files(paths: list[str], ignore_patterns: list[str]) -> list[str]:
+      # Return paths that do not match any active ignore pattern
+      raise NotImplementedError
+hints:
+  - 'Ignore blank patterns and lines starting with "#".'
+  - 'Normalize candidate paths by stripping any leading "./", and split directory rules (ending with "/") from file/glob rules.'
+  - 'For directory rules like "data/", check parent path segments; for root-anchored rules starting with "/", match from the repository root.'
+solution: |
+  import fnmatch
+
+
+  def _is_ignored(path: str, raw_pattern: str) -> bool:
+      pat = raw_pattern.strip()
+      if not pat or pat.startswith("#"):
+          return False
+
+      anchored = pat.startswith("/")
+      if anchored:
+          pat = pat[1:]
+
+      if pat.endswith("/"):
+          dir_name = pat.rstrip("/")
+          if not dir_name:
+              return False
+          if anchored or "/" in dir_name:
+              return path == dir_name or path.startswith(dir_name + "/")
+          parts = path.split("/")[:-1]
+          return dir_name in parts
+
+      if anchored or "/" in pat:
+          return fnmatch.fnmatch(path, pat)
+
+      basename = path.rsplit("/", 1)[-1]
+      return fnmatch.fnmatch(basename, pat) or fnmatch.fnmatch(path, pat)
+
+
+  def filter_trackable_files(paths: list[str], ignore_patterns: list[str]) -> list[str]:
+      kept: list[str] = []
+      for raw_path in paths:
+          norm = raw_path[2:] if raw_path.startswith("./") else raw_path
+          if not any(_is_ignored(norm, p) for p in ignore_patterns):
+              kept.append(norm)
+      return kept
+tests: |
+  def test_filters_data_dirs_wildcards_and_dotenv():
+      paths = [
+          "./src/extract.py",
+          "tests/test_extract.py",
+          ".env",
+          "config/.env",
+          "data/raw/trips.parquet",
+          "logs/run.log",
+          "nested/logs/worker.txt",
+          "tmp/cache.bin",
+      ]
+      patterns = [
+          "# Secrets and local data",
+          "",
+          ".env",
+          "*.parquet",
+          "logs/",
+          "/tmp/",
+      ]
+      assert filter_trackable_files(paths, patterns) == [
+          "src/extract.py",
+          "tests/test_extract.py",
+      ]
+
+  def test_anchored_pattern_only_ignores_root_path():
+      paths = ["build.log", "src/build.log", "sub/cache.tmp"]
+      patterns = ["/build.log", "src/*.tmp"]
+      assert filter_trackable_files(paths, patterns) == ["src/build.log", "sub/cache.tmp"]
+
+  def test_empty_patterns_keeps_all_normalized_paths():
+      assert filter_trackable_files(["./a.py", "b/c.sql"], ["#", "   "]) == ["a.py", "b/c.sql"]
+explanation: Separating directory-prefix rules from file-glob rules prevents large Parquet exports, credentials, and temporary logs from leaking into version control.
+---
+
+Implement `filter_trackable_files(paths: list[str], ignore_patterns: list[str]) -> list[str]` to simulate `.gitignore` hygiene checks in a data engineering repository.
+
+Rules:
+
+- Strip a leading `./` from candidate POSIX paths before matching and in the returned list.
+- Ignore blank lines and `#` comment lines in `ignore_patterns`.
+- Patterns ending with `/` match directories: if anchored with a leading `/` or containing an internal `/`, they match that relative path prefix; otherwise they match any parent directory component of a file.
+- File patterns starting with `/` or containing `/` match against the normalized relative path via `fnmatch.fnmatch`; plain file patterns match against either the file basename or full relative path.
+- Preserve the original order of trackable paths.

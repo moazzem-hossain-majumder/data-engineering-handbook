@@ -1,0 +1,288 @@
+---
+title: Structured Logging and Twelve-Factor Configuration
+description: Replace print statements and hardcoded credentials with validated startup configuration, single-line JSON logs, and automated secret redaction.
+track: foundations
+module: python-for-data
+moduleNumber: 3
+order: 3
+difficulty: beginner
+estimatedMinutes: 15
+prerequisites: ['typing-and-dataclasses']
+tags:
+  - python
+  - logging
+  - configuration
+  - security
+  - json
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+When an overnight batch job stalls or writes zero rows, plain `print("done")` statements provide no timestamp, no severity level, no pipeline run identifier, and no row counts you can query in a log aggregator. Even worse, dumping full request dictionaries or connection strings into logs routinely exposes API tokens and database passwords to anyone with log-read permissions. Clean configuration validation and structured logging turn cryptic failures into searchable operational facts without leaking secrets.
+
+## Core idea
+
+Production data scripts follow two simple rules drawn from Twelve-Factor application design:
+
+1. **Separate configuration from code:** Never hardcode hosts, bucket names, feature flags, or API keys inside Python modules. Read configuration from environment variables (`os.environ`) or an explicit startup loader (reading `.env` locally in development, and container/orchestrator environment variables in production), validate every required field at startup, and fail immediately before touching downstream APIs or warehouses.
+2. **Emit structured, single-line JSON logs via `logging`:** Instead of human-only prose printed to `stdout`, configure Python's standard `logging` hierarchy at the entrypoint so each log event serializes as one JSON object containing timestamp, severity level, logger name, event key, and operational metadata (`run_id`, `batch_size`, `elapsed_ms`).
+
+```mermaid
+flowchart TD
+  Env["Environment Variables or .env"] -->|"Validate once at startup"| Cfg["PipelineConfig (frozen)"]
+  Cfg -->|"Pass explicit config"| Worker["Ingestion Task"]
+  Worker -->|"logger.info + extra fields"| Redact["Secret Redactor"]
+  Redact -->|"Single-line JSON"| Stream["stderr or stdout Collector"]
+```
+
+Using Python's `logging` module rather than `print()` also gives you hierarchical logger names (`logging.getLogger(__name__)`) and severity levels (`DEBUG`, `INFO`, `WARNING`, `ERROR`). Reusable library modules should only create a logger and log events; only the top-level CLI entrypoint attaches handlers or calls `logging.basicConfig()`. Before serializing contextual dictionaries into JSON logs, recursively mask keys such as `password`, `token`, `secret`, `api_key`, and `authorization` so credentials never reach disk or centralized logging dashboards.
+
+## Worked example
+
+Here is a self-contained configuration loader paired with a single-line JSON log formatter that redacts sensitive keys recursively before writing to `stderr`:
+
+```python
+from dataclasses import dataclass
+import json
+import logging
+import os
+import sys
+
+SENSITIVE_KEYS = {"password", "secret", "token", "api_key", "authorization"}
+
+
+@dataclass(frozen=True)
+class IngestConfig:
+    source_url: str
+    warehouse_dsn: str
+    api_key: str
+    batch_size: int = 500
+
+    @classmethod
+    def from_env(cls) -> "IngestConfig":
+        missing = [
+            key
+            for key in ("SOURCE_URL", "WAREHOUSE_DSN", "API_KEY")
+            if not os.environ.get(key, "").strip()
+        ]
+        if missing:
+            raise ValueError(f"Missing required environment variables: {missing}")
+        return cls(
+            source_url=os.environ["SOURCE_URL"].strip(),
+            warehouse_dsn=os.environ["WAREHOUSE_DSN"].strip(),
+            api_key=os.environ["API_KEY"].strip(),
+            batch_size=int(os.environ.get("BATCH_SIZE", "500")),
+        )
+
+
+def redact_fields(value: object) -> object:
+    if isinstance(value, dict):
+        return {
+            str(k): ("***REDACTED***" if str(k).lower() in SENSITIVE_KEYS else redact_fields(v))
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [redact_fields(item) for item in value]
+    return value
+
+
+class JsonFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        fields = getattr(record, "fields", {})
+        payload = {
+            "timestamp": self.formatTime(record, "%Y-%m-%dT%H:%M:%SZ"),
+            "level": record.levelname,
+            "logger": record.name,
+            "event": record.getMessage(),
+            "fields": redact_fields(fields),
+        }
+        return json.dumps(payload, sort_keys=True)
+
+
+def configure_logging(level: int = logging.INFO) -> logging.Logger:
+    root = logging.getLogger("ingest")
+    root.setLevel(level)
+    if not root.handlers:
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setFormatter(JsonFormatter())
+        root.addHandler(handler)
+    return root
+```
+
+Notice how `IngestConfig.from_env()` checks every required variable upfront, and `JsonFormatter` emits one valid JSON line per record regardless of embedded newlines in exception messages or HTTP responses.
+
+Key design choices explained:
+
+- `IngestConfig.from_env()`: validates required keys (`SOURCE_URL`, `WAREHOUSE_DSN`, `API_KEY`) before any HTTP call or database handshake begins, listing all missing variable names in one clear exception rather than failing one variable at a time across multiple deploys.
+- `redact_fields()`: walks nested dictionaries and lists recursively and matches lowercased keys against `SENSITIVE_KEYS`, ensuring nested HTTP headers (`Authorization`) or query token fields cannot slip out through logs.
+- `if not root.handlers:`: prevents duplicate log emission if `configure_logging()` is invoked more than once within the same worker process or test session.
+- `logging.StreamHandler(sys.stderr)`: routes operational logs to standard error so structured data streams written to standard output stay clean when tasks compose with shell pipes or container log drivers.
+
+## Common mistakes
+
+- **Using `print()` for pipeline telemetry:** Symptom: progress messages mix with `stdout` data streams, omit timestamps and levels, and cannot be silenced by log-level configuration in tests. Fix: use `logging.getLogger(__name__)` with structured JSON formatting on `stderr`.
+- **Calling `logging.basicConfig()` inside library modules:** Symptom: importing a helper module silently hijacks Airflow or pytest root log handlers and duplicates every log line. Fix: configure handlers only once inside the CLI entrypoint (`main()`).
+- **Logging unredacted headers or DSNs:** Symptom: debugging an HTTP 401 prints `Authorization: Bearer ...` or `postgres://user:password@host` directly into CI output. Fix: strip or recursively redact sensitive keys before calling `json.dumps`.
+- **Deferring environment lookups until mid-run:** Symptom: a job fetches 50 pages from an API for ten minutes, then crashes with `KeyError: 'S3_BUCKET'` when writing output. Fix: parse and validate all required config variables at process startup.
+- **Formatting multi-line JSON inside logs:** Symptom: passing `indent=2` to `json.dumps` splits one logical event across twenty lines, breaking line-oriented log shippers. Fix: always emit compact single-line JSON (`json.dumps(..., sort_keys=True)`).
+
+## Practice
+
+Build configuration parsing, secret redaction, and safe JSON line loading in these interactive Python problems:
+
+- <a href={withBase('/problems/py-01-env-config-parser/')}>Parse and Validate Pipeline Env Configuration</a>: parse dotenv lines, strip quotes and comments, and fail early when required keys are
+  missing.
+- <a href={withBase('/problems/py-05-structured-log-redactor/')}>Emit Single-Line Redacted JSON Logs</a>: mask sensitive credentials recursively across nested fields and serialize clean single-line
+  JSON.
+- <a href={withBase('/problems/py-06-safe-json-loader/')}>Load NDJSON Streams Without Failing on Corrupt Lines</a>: parse newline-delimited JSON records safely with line-accurate error capture.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="py-logging-and-configuration"
+  questions={[
+    {
+      id: 'q1-single-line-json',
+      prompt: 'Why should structured JSON logs avoid indent=2 pretty printing in production?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'json.dumps raises a ValueError if indent is passed with strings.',
+          explanation: 'json.dumps supports indent=2 on valid JSON data; the issue is log-shipping behavior, not Python syntax.',
+        },
+        {
+          label: 'B',
+          text: 'Line-oriented log collectors treat every newline as a separate log event, fragmenting multi-line JSON.',
+          explanation: 'Keeping one JSON object per line lets log shippers index every field reliably.',
+        },
+        {
+          label: 'C',
+          text: 'indent=2 exposes redacted values automatically.',
+          explanation: 'Indentation only changes whitespace formatting and does not alter values.',
+        },
+        {
+          label: 'D',
+          text: 'Pretty-printed JSON uses YAML syntax instead of JSON.',
+          explanation: 'Indented JSON remains valid JSON, just spread across multiple lines.',
+        },
+      ],
+    },
+    {
+      id: 'q2-fail-fast-config',
+      prompt: 'When should a data pipeline validate required environment variables?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Immediately at startup before extracting data or opening network connections.',
+          explanation: 'Failing fast prevents wasted API quota, partial extracts, and confusing mid-job KeyError crashes.',
+        },
+        {
+          label: 'B',
+          text: 'Right before writing the final output table.',
+          explanation: 'Waiting until the end wastes compute and leaves downstream stages unexecuted after long extracts.',
+        },
+        {
+          label: 'C',
+          text: 'Inside a try/except block that falls back to empty strings silently.',
+          explanation: 'Silent empty fallbacks mask missing credentials or paths and corrupt downstream targets.',
+        },
+        {
+          label: 'D',
+          text: 'Only in local development, never inside Docker containers.',
+          explanation: 'Container deployments rely on environment variables and benefit most from strict startup validation.',
+        },
+      ],
+    },
+    {
+      id: 'q3-logger-hierarchy',
+      prompt: 'Where should logging handlers and formatting be configured in a Python data project?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'At the top level of every module before class definitions.',
+          explanation: 'Configuring handlers at import time causes duplicate handlers and overrides caller settings.',
+        },
+        {
+          label: 'B',
+          text: 'Inside every helper function call.',
+          explanation: 'Attaching handlers per function call adds duplicate handlers on every invocation.',
+        },
+        {
+          label: 'C',
+          text: 'Once in the CLI or application entrypoint, while library modules only call logging.getLogger(__name__).',
+          explanation: 'Separating logger creation from handler setup prevents handler duplication and keeps modules reusable across orchestrators.',
+        },
+        {
+          label: 'D',
+          text: 'Inside pyproject.toml under [project].dependencies.',
+          explanation: 'pyproject.toml declares dependencies rather than runtime logging handler pipelines.',
+        },
+      ],
+    },
+    {
+      id: 'q4-secret-redaction',
+      prompt: 'What is the safest way to handle nested dictionary fields like {"headers": {"Authorization": "Bearer abc"}} when logging?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Truncate the entire log message to 80 characters.',
+          explanation: 'Truncation can still expose short tokens or drop critical debugging context.',
+        },
+        {
+          label: 'B',
+          text: 'Skip logging any dictionary that has nested dicts.',
+          explanation: 'Dropping structured context removes useful metadata such as User-Agent or request IDs.',
+        },
+        {
+          label: 'C',
+          text: 'Encode the password with base64 before logging.',
+          explanation: 'Base64 is trivial encoding, not redaction, and exposes the original secret immediately.',
+        },
+        {
+          label: 'D',
+          text: 'Recursively check key names case-insensitively and replace matching values with a redaction marker.',
+          explanation: 'Recursive case-insensitive key masking protects nested credentials while preserving non-sensitive operational fields.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (log collectors split on newlines), 2-A (validate config at startup), 3-C (configure handlers once at entrypoint),
+    4-D (recursively redact sensitive keys case-insensitively).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Python Official Docs: Logging HOWTO',
+      url: 'https://docs.python.org/3/howto/logging.html',
+      note: 'Covers logger hierarchy, handlers, formatters, and why library modules avoid basicConfig.',
+    },
+    {
+      title: 'danielbeach/data-engineering-practice',
+      url: 'https://github.com/danielbeach/data-engineering-practice',
+      note: 'Hands-on data engineering exercises emphasizing clean project configuration and operational hygiene.',
+    },
+    {
+      title: 'data-engineering-community/data-engineering-wiki',
+      url: 'https://github.com/data-engineering-community/data-engineering-wiki',
+      note: 'Community notes covering pipeline observability, structured logging, and secrets management.',
+    },
+  ]}
+/>

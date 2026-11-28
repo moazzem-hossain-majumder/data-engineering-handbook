@@ -1,0 +1,251 @@
+---
+title: Feature Branching and Pull Requests for Data Pipelines
+description: Ship SQL models, schema migrations, and ingestion updates safely with short-lived Git branches, atomic commits, and data-aware Pull Requests.
+track: foundations
+module: git-and-github
+moduleNumber: 2
+order: 1
+difficulty: beginner
+estimatedMinutes: 15
+prerequisites:
+  - shell-and-linux
+tags:
+  - git
+  - branching
+  - pull-requests
+  - code-review
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Committing an untested SQL transformation or column rename directly to `main` breaks downstream warehouse tables, stalls Airflow DAGs, and corrupts executive dashboards before anyone reviews the diff. Short-lived feature branches paired with small, focused Pull Requests (PRs) isolate schema and pipeline changes until automated checks and teammates verify row counts, grain assumptions, and backward compatibility.
+
+## Core idea
+
+Git tracks project history as a directed acyclic graph (DAG) of immutable commit snapshots. `main` acts as the deployable trunk branch, while `HEAD` points to whichever branch or commit you currently inspect. Creating an isolated feature branch (`git switch -c feat/taxi-tip-filter`) records new work without disturbing production code on `main`.
+
+```mermaid
+flowchart LR
+  M1["main: C1 (initial mart)"] --> M2["main: C2 (docs fix)"]
+  M1 --> F1["feat/taxi-tip-filter: C3 (SQL fix)"]
+  F1 --> F2["feat/taxi-tip-filter: C4 (schema test)"]
+  F2 -->|"CI checks + PR review"| M3["main: C5 (squash merge)"]
+  M2 --> M3
+```
+
+Effective data engineering teams pair trunk-based branching with three habits:
+
+- Keep branches short-lived (1 to 3 days) and diffs small (under 300 lines when feasible). Long-lived branches drift away from `main`, turning routine `schema.yml` edits into painful merge conflicts.
+- Craft atomic commits using `git add -p` (patch staging) and `git diff --staged`. Instead of committing ten unrelated changes under `"wip"`, stage only the SQL fix and its corresponding unit/schema test together so `git revert` can undo one logical change cleanly later.
+- Match the PR merge strategy to team history conventions:
+  - **Squash and merge**: collapses messy local commits on a feature branch into one clean commit on `main`. Ideal when engineers iterate rapidly with multiple `"fix lint"` commits.
+  - **Merge commit**: creates a two-parent commit preserving exact branch topology. Useful when release managers track grouped feature branches.
+  - **Rebase and merge**: replays each atomic commit linearly on `main` without a merge commit. Works best when every commit already builds and passes tests independently.
+
+Unlike pure application code, a SQL or ingestion PR should include data validation evidence in its description: affected downstream tables, whether a full refresh or backfill is required, and before/after row counts on a staging dataset. Setting up a `.github/CODEOWNERS` rule ensures changes inside `models/marts/` or `migrations/` automatically request review from platform or domain owners.
+
+## Worked example
+
+Suppose an analyst reports that zero-fare complimentary rides skew the average tip percentage in `models/marts/mart_taxi_tips.sql`. You want to create a clean feature branch from up-to-date `main`, inspect exact staged changes before committing, and prepare the PR summary.
+
+Run this workflow in a repository sandbox:
+
+```bash
+# 1. Start from the latest main branch and create a descriptive feature branch
+git switch main
+git pull --ff-only origin main
+git switch -c fix/exclude-zero-fare-tips
+
+# 2. Check modified files and stage only the intended SQL and test changes
+git status --short
+git add models/marts/mart_taxi_tips.sql tests/test_mart_taxi_tips.sql
+git diff --staged --stat
+
+# 3. Commit atomically with a clear scope and push to origin
+git commit -m "fix(marts): exclude zero-fare rows from average tip percentage"
+git push -u origin fix/exclude-zero-fare-tips
+
+# 4. Inspect branch topology compared with main
+git log --oneline --graph --decorate -n 4
+```
+
+Example terminal output across those commands:
+
+```text
+Switched to a new branch 'fix/exclude-zero-fare-tips'
+ M models/marts/mart_taxi_tips.sql
+ M tests/test_mart_taxi_tips.sql
+?? scratch_export.csv
+ models/marts/mart_taxi_tips.sql | 4 +++-
+ tests/test_mart_taxi_tips.sql   | 9 +++++++++
+ 2 files changed, 12 insertions(+), 1 deletion(-)
+[fix/exclude-zero-fare-tips 8b4d21f] fix(marts): exclude zero-fare rows from average tip percentage
+ 2 files changed, 12 insertions(+), 1 deletion(-)
+* 8b4d21f (HEAD -> fix/exclude-zero-fare-tips, origin/fix/exclude-zero-fare-tips) fix(marts): exclude zero-fare rows from average tip percentage
+* 31c0a9e (origin/main, main) docs: add warehouse SLA notes
+* 9f12e44 feat(ingest): add retry jitter to weather extractor
+```
+
+Notice two intentional safeguards in the output above. First, `git status --short` revealed an untracked `scratch_export.csv` in the working directory; naming explicit paths in `git add` kept that local CSV out of the commit instead of sweeping it up with `git add .`. Second, `git diff --staged --stat` confirmed only 12 insertions and 1 deletion across two files before writing commit `8b4d21f`. In the GitHub PR description, you can now attach concrete verification numbers (for example: `Staging row count unchanged at 2,964,624 rows; Manhattan average tip_pct moved from 14.1% to 15.8% after dropping 11,420 zero-fare records`).
+
+## Common mistakes
+
+- **Sweeping temporary data files into commits with `git add .`:** Symptom: local `.csv`, `.parquet`, or debug scripts slip into a PR, forcing awkward follow-up removal commits. Fix: review `git status` and stage explicit file paths or interactive hunks (`git add -p`), then verify with `git diff --staged`.
+- **Opening 2,000-line multi-purpose PRs:** Symptom: mixing a column rename, a Python dependency bump, and whitespace reformatting across 35 files causes reviewers to miss a subtle `LEFT JOIN` fan-out bug. Fix: split formatting, refactoring, and business logic changes into separate small PRs.
+- **Pushing or committing directly to `main`:** Symptom: local experiments bypass CI SQL linting and break scheduled production runs. Fix: enable GitHub branch protection rules requiring PR review and passing status checks before merging to `main`.
+- **Merging PRs without checking backfill or downstream impact:** Symptom: changing a dbt incremental model's `WHERE` filter passes unit tests, yet historical partitions in production retain stale numbers because no backfill ran. Fix: document required backfill steps and affected downstream tables in a PR template.
+
+## Practice
+
+On any local practice repository, inspect `git status --short`, modify two files, stage only one hunk with `git add -p`, and run `git diff --staged` before committing so you build muscle memory for reviewing staged diffs. Then complete <a href={withBase('/problems/py-02-git-ignore-matcher/')}>Git Ignore Matcher</a> and browse more exercises in the <a href={withBase('/problems/')}>Problems catalog</a>.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="git-branching-and-prs"
+  questions={[
+    {
+      id: 'q1-branch-isolation',
+      prompt: 'Why should data engineers develop SQL model updates on short-lived feature branches instead of directly on main?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Git forbids running git commit on main when .sql files are modified.',
+          explanation: 'Local Git allows commits on main unless prevented by hooks or remote branch protection rules.',
+        },
+        {
+          label: 'B',
+          text: 'Feature branches isolate unverified changes until CI checks, row-count validations, and peer review complete.',
+          explanation: 'Protecting main keeps production pipelines deployable while each PR validates its diff independently.',
+        },
+        {
+          label: 'C',
+          text: 'Branches compress SQL files automatically to save disk space.',
+          explanation: 'Branches are lightweight pointers to commits; object compression happens across the whole repository regardless of branch.',
+        },
+        {
+          label: 'D',
+          text: 'Working on a feature branch bypasses the need for tests before deployment.',
+          explanation: 'Feature branches exist specifically to run automated tests and reviews before changes hit main.',
+        },
+      ],
+    },
+    {
+      id: 'q2-staged-review',
+      prompt: 'What is the main risk of running git add . blindly before committing a data pipeline fix?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Untracked local exports, scratch scripts, or unrelated edits get committed silently into the branch.',
+          explanation: 'Checking git status and running git diff --staged or git add -p prevents accidental files from entering commits.',
+        },
+        {
+          label: 'B',
+          text: 'git add . immediately pushes all local files to origin/main.',
+          explanation: 'git add updates only the local staging index and never pushes to a remote.',
+        },
+        {
+          label: 'C',
+          text: 'git add . deletes files listed in .gitignore.',
+          explanation: 'git add . respects .gitignore rules and leaves ignored files untouched on disk.',
+        },
+        {
+          label: 'D',
+          text: 'git add . converts line endings into binary blobs.',
+          explanation: 'Staging preserves normal text diffs unless configured otherwise via .gitattributes.',
+        },
+      ],
+    },
+    {
+      id: 'q3-squash-merge',
+      prompt: 'When is GitHub "Squash and merge" especially helpful for a feature branch?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'When you want every "fix typo" and "try again" commit preserved forever on main.',
+          explanation: 'Squash and merge collapses all branch commits into a single commit on main rather than preserving individual trial commits.',
+        },
+        {
+          label: 'B',
+          text: 'When you want to delete main and rename the feature branch.',
+          explanation: 'Squash and merge appends one new commit onto main without deleting main.',
+        },
+        {
+          label: 'C',
+          text: 'When a PR contains noisy iterative commits that should land on main as one clean, revertible commit.',
+          explanation: 'One atomic commit per PR keeps main readable and lets operators revert the entire feature in one command.',
+        },
+        {
+          label: 'D',
+          text: 'When you need Git to resolve merge conflicts without human input.',
+          explanation: 'Conflicts must still be resolved before any merge strategy can complete.',
+        },
+      ],
+    },
+    {
+      id: 'q4-pr-evidence',
+      prompt: 'Besides clean syntax, what concrete validation belongs in a Pull Request modifying a warehouse mart model?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Only the commit hash of the initial repository creation.',
+          explanation: 'The initial repo commit provides zero context about the current table transformation.',
+        },
+        {
+          label: 'B',
+          text: 'Full plaintext warehouse admin passwords so reviewers can connect.',
+          explanation: 'Never place credentials inside PR descriptions, comments, or commits.',
+        },
+        {
+          label: 'C',
+          text: 'A raw copy of the entire 50 GB production table.',
+          explanation: 'Summaries and aggregate checks belong in PR descriptions, never raw production dumps.',
+        },
+        {
+          label: 'D',
+          text: 'Before/after staging row counts, affected downstream models, and any required backfill steps.',
+          explanation: 'Documenting grain, row-count shifts, and backfill needs lets reviewers catch data regressions early.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (branches isolate unverified work), 2-A (git add . risks staging scratch files), 3-C (squash creates one clean
+    commit on main), 4-D (include row counts and backfill impact in data PRs).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Pro Git Book: Branches in a Nutshell',
+      url: 'https://git-scm.com/book/en/v2/Git-Branching-Branches-in-a-Nutshell',
+      note: 'Visual explanation of Git commit snapshots, HEAD pointers, and branch creation.',
+    },
+    {
+      title: 'GitHub Docs: About Pull Requests',
+      url: 'https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/proposing-changes-to-your-work-with-pull-requests/about-pull-requests',
+      note: 'Covers draft PRs, merge options (merge, squash, rebase), and status checks.',
+    },
+    {
+      title: 'josephmachado/data_engineering_project_template',
+      url: 'https://github.com/josephmachado/data_engineering_project_template',
+      note: 'Reference repository layout with CI workflows, SQL tests, and PR-ready pipeline structure.',
+    },
+  ]}
+/>

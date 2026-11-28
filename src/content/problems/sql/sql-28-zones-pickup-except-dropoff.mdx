@@ -1,0 +1,70 @@
+---
+id: sql-28-zones-pickup-except-dropoff
+title: Zones with Pickups Except Dropoffs
+type: sql
+difficulty: intermediate
+module: sql-in-depth
+tags:
+  - set-operations
+  - except
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+  - nyc_taxi_zones
+prompt: 'Use EXCEPT to find taxi zone IDs that appear as a pickup (pu_location_id) in nyc_yellow_taxi but never as a dropoff (do_location_id), then join nyc_taxi_zones to return location_id, borough, and zone. Order by location_id ascending.'
+starterCode: |
+  WITH pu_only AS (
+    SELECT pu_location_id AS location_id FROM nyc_yellow_taxi
+    -- Subtract dropoff location IDs with EXCEPT
+  )
+  SELECT
+    z.location_id,
+    z.borough,
+    z.zone
+  FROM pu_only p
+  JOIN nyc_taxi_zones z
+    ON p.location_id = z.location_id
+  ORDER BY z.location_id ASC;
+hints:
+  - 'EXCEPT automatically deduplicates rows while computing set difference (A minus B).'
+  - 'Alias both columns as location_id: SELECT pu_location_id AS location_id FROM nyc_yellow_taxi EXCEPT SELECT do_location_id AS location_id FROM nyc_yellow_taxi.'
+  - 'Join the resulting IDs to nyc_taxi_zones on location_id and sort by z.location_id ASC.'
+expectedQuery: |
+  WITH pu_only AS (
+    SELECT pu_location_id AS location_id
+    FROM nyc_yellow_taxi
+    EXCEPT
+    SELECT do_location_id AS location_id
+    FROM nyc_yellow_taxi
+  )
+  SELECT
+    z.location_id,
+    z.borough,
+    z.zone
+  FROM pu_only p
+  JOIN nyc_taxi_zones z
+    ON p.location_id = z.location_id
+  ORDER BY z.location_id ASC;
+orderByMatters: true
+solution: |
+  WITH pu_only AS (
+    SELECT pu_location_id AS location_id
+    FROM nyc_yellow_taxi
+    EXCEPT
+    SELECT do_location_id AS location_id
+    FROM nyc_yellow_taxi
+  )
+  SELECT
+    z.location_id,
+    z.borough,
+    z.zone
+  FROM pu_only p
+  JOIN nyc_taxi_zones z
+    ON p.location_id = z.location_id
+  ORDER BY z.location_id ASC;
+explanation: EXCEPT returns distinct elements present in the left query and absent from the right query, cleanly finding pickup-only zones in one set expression.
+---
+
+Use `EXCEPT` to find `location_id` values present in `nyc_yellow_taxi.pu_location_id` that never appear in `nyc_yellow_taxi.do_location_id`.
+
+Join those IDs to `nyc_taxi_zones` and return `location_id`, `borough`, and `zone`, ordered by `location_id` ascending.

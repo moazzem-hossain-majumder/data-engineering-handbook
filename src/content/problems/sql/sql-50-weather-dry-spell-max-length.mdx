@@ -1,0 +1,102 @@
+---
+id: sql-50-weather-dry-spell-max-length
+title: Longest Dry Spell per City
+type: sql
+difficulty: advanced
+module: sql-in-depth
+tags:
+  - gaps-and-islands
+  - window-functions
+  - weather
+datasets:
+  - open_meteo_weather
+prompt: 'For each city in open_meteo_weather, identify its single longest consecutive dry-day spell (precip_mm = 0.0) in 2024, breaking ties by earliest spell_start ascending. Return city, spell_start, spell_end, and max_dry_days, ordered by max_dry_days DESC, city ASC.'
+starterCode: |
+  WITH dry_days AS (
+    SELECT
+      city,
+      obs_date,
+      ROW_NUMBER() OVER (PARTITION BY city ORDER BY obs_date ASC) AS rn
+    FROM open_meteo_weather
+    WHERE precip_mm = 0.0
+  ),
+  spells AS (
+    SELECT
+      city,
+      MIN(obs_date) AS spell_start,
+      MAX(obs_date) AS spell_end,
+      COUNT(*) AS max_dry_days
+    FROM dry_days
+    GROUP BY city, obs_date - CAST(rn AS INT)
+  )
+  -- Pick the single longest spell per city using ROW_NUMBER() or QUALIFY
+  SELECT * FROM spells LIMIT 10;
+hints:
+  - 'Apply ROW_NUMBER() OVER (PARTITION BY city ORDER BY max_dry_days DESC, spell_start ASC) = 1 to the spells CTE.'
+  - 'You can filter directly using QUALIFY without adding another subquery layer.'
+  - 'Order final output by max_dry_days DESC, city ASC.'
+expectedQuery: |
+  WITH dry_days AS (
+    SELECT
+      city,
+      obs_date,
+      ROW_NUMBER() OVER (PARTITION BY city ORDER BY obs_date ASC) AS rn
+    FROM open_meteo_weather
+    WHERE precip_mm = 0.0
+  ),
+  spells AS (
+    SELECT
+      city,
+      MIN(obs_date) AS spell_start,
+      MAX(obs_date) AS spell_end,
+      COUNT(*) AS max_dry_days
+    FROM dry_days
+    GROUP BY city, obs_date - CAST(rn AS INT)
+  )
+  SELECT
+    city,
+    spell_start,
+    spell_end,
+    max_dry_days
+  FROM spells
+  QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY city
+    ORDER BY max_dry_days DESC, spell_start ASC
+  ) = 1
+  ORDER BY max_dry_days DESC, city ASC;
+orderByMatters: true
+solution: |
+  WITH dry_days AS (
+    SELECT
+      city,
+      obs_date,
+      ROW_NUMBER() OVER (PARTITION BY city ORDER BY obs_date ASC) AS rn
+    FROM open_meteo_weather
+    WHERE precip_mm = 0.0
+  ),
+  spells AS (
+    SELECT
+      city,
+      MIN(obs_date) AS spell_start,
+      MAX(obs_date) AS spell_end,
+      COUNT(*) AS max_dry_days
+    FROM dry_days
+    GROUP BY city, obs_date - CAST(rn AS INT)
+  )
+  SELECT
+    city,
+    spell_start,
+    spell_end,
+    max_dry_days
+  FROM spells
+  QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY city
+    ORDER BY max_dry_days DESC, spell_start ASC
+  ) = 1
+  ORDER BY max_dry_days DESC, city ASC;
+explanation: Combining the gaps-and-islands grouping CTE with a partitioned ROW_NUMBER() filter surfaces each city's record drought window cleanly.
+---
+
+Find each city's single longest consecutive dry-day spell (`precip_mm = 0.0`) in `open_meteo_weather` across 2024 (breaking any length ties by earliest `spell_start` ascending).
+
+Return 4 rows with `city`, `spell_start`, `spell_end`, and `max_dry_days`, ordered by `max_dry_days` descending then `city` ascending.

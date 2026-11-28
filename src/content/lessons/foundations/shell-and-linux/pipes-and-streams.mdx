@@ -99,7 +99,10 @@ Key lines explained:
 
 ## Practice
 
-Module 1 focuses on terminal mechanics before interactive SQL and Python grading begin in Modules 3 and 4. Review the self-check items below and inspect the planned exercise breakdown on the <a href={withBase('/problems/')}>Practice Problems</a> page.
+Shell stream discipline carries straight into streaming Python ETL scripts and environment validation. Try these browser-graded drills ordered by difficulty, or open the full <a href={withBase('/problems/')}>Practice Problems</a> catalog:
+
+1. <a href={withBase('/problems/py-01-env-config-parser/')}>Parse Exported Pipeline Environment Config</a>: validate `KEY=VALUE` configuration exports cleanly without leaking shell syntax errors.
+2. <a href={withBase('/problems/py-09-streaming-csv-filter/')}>Stream Filter Large CSV Rows in Python</a>: carry the line-by-line Unix pipe mental model into constant-memory Python filtering.
 
 ## Check yourself
 
@@ -109,33 +112,28 @@ Module 1 focuses on terminal mechanics before interactive SQL and Python grading
   questions={[
     {
       id: 'q1-redirection-order',
-      prompt:
-        'Why does python extract.py 2>&1 > output.csv fail to capture tracebacks inside output.csv?',
+      prompt: 'Why does python extract.py 2>&1 > output.csv fail to capture tracebacks inside output.csv?',
       correctIndex: 1,
       options: [
         {
           label: 'A',
           text: 'Python flushes stderr asynchronously after the shell exits.',
-          explanation:
-            'Flush timing does not bypass descriptor routing; stderr writes to whichever descriptor fd 2 points to when the process starts.',
+          explanation: 'Flush timing does not bypass descriptor routing; stderr writes to whichever descriptor fd 2 points to when the process starts.',
         },
         {
           label: 'B',
           text: 'Redirections evaluate left to right, so 2>&1 copies the terminal descriptor before > redirects stdout to output.csv.',
-          explanation:
-            'Putting > output.csv first updates fd 1 to the file, after which 2>&1 duplicates fd 1 so both streams write to output.csv.',
+          explanation: 'Putting > output.csv first updates fd 1 to the file, after which 2>&1 duplicates fd 1 so both streams write to output.csv.',
         },
         {
           label: 'C',
           text: 'File descriptor 2 cannot be redirected to regular files on Linux.',
-          explanation:
-            'Any open file descriptor can be redirected to a regular file with 2> error.log or 2>&1.',
+          explanation: 'Any open file descriptor can be redirected to a regular file with 2> error.log or 2>&1.',
         },
         {
           label: 'D',
           text: '2>&1 merges stdout into stderr instead of the reverse.',
-          explanation:
-            '2>&1 redirects fd 2 (stderr) to the current target of fd 1 (stdout), not the other way around.',
+          explanation: '2>&1 redirects fd 2 (stderr) to the current target of fd 1 (stdout), not the other way around.',
         },
       ],
     },
@@ -147,26 +145,22 @@ Module 1 focuses on terminal mechanics before interactive SQL and Python grading
         {
           label: 'A',
           text: 'It pauses cmd_b until cmd_a finishes completely on disk.',
-          explanation:
-            'Unix pipes still stream concurrently across bounded kernel buffers; pipefail only changes exit-status reporting.',
+          explanation: 'Unix pipes still stream concurrently across bounded kernel buffers; pipefail only changes exit-status reporting.',
         },
         {
           label: 'B',
           text: 'It doubles the kernel pipe buffer from 64 KB to 128 KB.',
-          explanation:
-            'Kernel pipe buffer capacity is controlled via fcntl F_SETPIPE_SZ, not shell options.',
+          explanation: 'Kernel pipe buffer capacity is controlled via fcntl F_SETPIPE_SZ, not shell options.',
         },
         {
           label: 'C',
           text: 'It returns the rightmost non-zero exit status from any stage instead of only the last command.',
-          explanation:
-            'Any upstream stage returning non-zero makes the pipeline status non-zero so silent partial failures abort loudly.',
+          explanation: 'Any upstream stage returning non-zero makes the pipeline status non-zero so silent partial failures abort loudly.',
         },
         {
           label: 'D',
           text: 'It automatically restarts failed stages once before aborting.',
-          explanation:
-            'Bash never retries pipeline stages automatically; orchestrators or explicit retry loops handle retries.',
+          explanation: 'Bash never retries pipeline stages automatically; orchestrators or explicit retry loops handle retries.',
         },
       ],
     },
@@ -178,14 +172,12 @@ Module 1 focuses on terminal mechanics before interactive SQL and Python grading
         {
           label: 'A',
           text: 'awk compresses lines in kernel space before reading them.',
-          explanation:
-            'awk reads plain uncompressed bytes from stdin; it relies on streaming, not compression.',
+          explanation: 'awk reads plain uncompressed bytes from stdin; it relies on streaming, not compression.',
         },
         {
           label: 'B',
           text: 'awk processes one line at a time from stdin and discards non-matching records instead of loading every line into RAM.',
-          explanation:
-            'Memory stays bounded to distinct summary keys rather than growing linearly with total file bytes.',
+          explanation: 'Memory stays bounded to distinct summary keys rather than growing linearly with total file bytes.',
         },
         {
           label: 'C',
@@ -195,8 +187,7 @@ Module 1 focuses on terminal mechanics before interactive SQL and Python grading
         {
           label: 'D',
           text: 'Python cannot read from standard input (stdin).',
-          explanation:
-            'Python reads streaming stdin via sys.stdin line iteration, though readlines() specifically buffers the whole stream in memory.',
+          explanation: 'Python reads streaming stdin via sys.stdin line iteration, though readlines() specifically buffers the whole stream in memory.',
         },
       ],
     },
@@ -208,20 +199,17 @@ Module 1 focuses on terminal mechanics before interactive SQL and Python grading
         {
           label: 'A',
           text: 'sort buffers the file in /tmp before opening orders.csv for writing.',
-          explanation:
-            'The shell opens and truncates the > target before launching sort, so sort opens an already-empty file.',
+          explanation: 'The shell opens and truncates the > target before launching sort, so sort opens an already-empty file.',
         },
         {
           label: 'B',
           text: 'The shell truncates orders.csv to 0 bytes before sort reads its first line, losing the data.',
-          explanation:
-            'Redirections take effect before command execution; always write to a temporary file and mv on success.',
+          explanation: 'Redirections take effect before command execution; always write to a temporary file and mv on success.',
         },
         {
           label: 'C',
           text: 'Bash blocks the command with a permission error.',
-          explanation:
-            'Unless noclobber is enabled (set -o noclobber), Bash overwrites existing files without warning.',
+          explanation: 'Unless noclobber is enabled (set -o noclobber), Bash overwrites existing files without warning.',
         },
         {
           label: 'D',

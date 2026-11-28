@@ -1,0 +1,90 @@
+---
+id: sql-45-taxi-daily-revenue-wow-diff
+title: Week-over-Week Daily Taxi Revenue Delta
+type: sql
+difficulty: advanced
+module: sql-in-depth
+tags:
+  - window-functions
+  - lag
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+prompt: 'Aggregate nyc_yellow_taxi by trip_date (CAST(pickup_at AS DATE)) to raw SUM(total_amount), then use LAG(raw_daily_revenue, 7) OVER (ORDER BY trip_date ASC) to compare each day against 7 days prior. Excluding the first 7 days where prev_week_revenue is NULL, return trip_date, daily_revenue, prev_week_revenue, wow_diff, and wow_pct (all monetary/pct values rounded to 2 decimals), ordered by trip_date ascending.'
+starterCode: |
+  WITH daily AS (
+    SELECT
+      CAST(pickup_at AS DATE) AS trip_date,
+      SUM(total_amount) AS raw_daily_revenue
+    FROM nyc_yellow_taxi
+    GROUP BY 1
+  )
+  -- Use LAG(raw_daily_revenue, 7) OVER (ORDER BY trip_date ASC), filter non-null, and compute wow_diff and wow_pct
+  SELECT trip_date, ROUND(raw_daily_revenue, 2) AS daily_revenue FROM daily ORDER BY trip_date ASC;
+hints:
+  - 'Compute LAG(raw_daily_revenue, 7) OVER (ORDER BY trip_date ASC) AS raw_prev_week_revenue in a second CTE.'
+  - 'Filter WHERE raw_prev_week_revenue IS NOT NULL (leaving Jan 8 through Jan 31).'
+  - 'Compute wow_diff = ROUND(raw_daily_revenue - raw_prev_week_revenue, 2) and wow_pct = ROUND(100.0 * (raw_daily_revenue - raw_prev_week_revenue) / raw_prev_week_revenue, 2).'
+expectedQuery: |
+  WITH daily AS (
+    SELECT
+      CAST(pickup_at AS DATE) AS trip_date,
+      SUM(total_amount) AS raw_daily_revenue
+    FROM nyc_yellow_taxi
+    GROUP BY 1
+  ),
+  with_lag AS (
+    SELECT
+      trip_date,
+      raw_daily_revenue,
+      LAG(raw_daily_revenue, 7) OVER (ORDER BY trip_date ASC) AS raw_prev_week_revenue
+    FROM daily
+  )
+  SELECT
+    trip_date,
+    ROUND(raw_daily_revenue, 2) AS daily_revenue,
+    ROUND(raw_prev_week_revenue, 2) AS prev_week_revenue,
+    ROUND(raw_daily_revenue - raw_prev_week_revenue, 2) AS wow_diff,
+    ROUND(100.0 * (raw_daily_revenue - raw_prev_week_revenue) / raw_prev_week_revenue, 2) AS wow_pct
+  FROM with_lag
+  WHERE raw_prev_week_revenue IS NOT NULL
+  ORDER BY trip_date ASC;
+orderByMatters: true
+solution: |
+  WITH daily AS (
+    SELECT
+      CAST(pickup_at AS DATE) AS trip_date,
+      SUM(total_amount) AS raw_daily_revenue
+    FROM nyc_yellow_taxi
+    GROUP BY 1
+  ),
+  with_lag AS (
+    SELECT
+      trip_date,
+      raw_daily_revenue,
+      LAG(raw_daily_revenue, 7) OVER (ORDER BY trip_date ASC) AS raw_prev_week_revenue
+    FROM daily
+  )
+  SELECT
+    trip_date,
+    ROUND(raw_daily_revenue, 2) AS daily_revenue,
+    ROUND(raw_prev_week_revenue, 2) AS prev_week_revenue,
+    ROUND(raw_daily_revenue - raw_prev_week_revenue, 2) AS wow_diff,
+    ROUND(100.0 * (raw_daily_revenue - raw_prev_week_revenue) / raw_prev_week_revenue, 2) AS wow_pct
+  FROM with_lag
+  WHERE raw_prev_week_revenue IS NOT NULL
+  ORDER BY trip_date ASC;
+explanation: Passing an offset of 7 to LAG() aligns each weekday against the same weekday one week earlier on a dense daily series.
+---
+
+Aggregate `nyc_yellow_taxi` by pickup date (`trip_date = CAST(pickup_at AS DATE)`) to compute raw `SUM(total_amount)`.
+
+Because every calendar day in January 2024 has trips, use `LAG(raw_daily_revenue, 7) OVER (ORDER BY trip_date ASC)` to fetch the prior week's revenue. Exclude the first 7 days where the lagged value is `NULL`, and return:
+
+- `trip_date`
+- `daily_revenue` (`ROUND(raw_daily_revenue, 2)`)
+- `prev_week_revenue` (`ROUND(raw_prev_week_revenue, 2)`)
+- `wow_diff` (`ROUND(raw_daily_revenue - raw_prev_week_revenue, 2)`)
+- `wow_pct` (`ROUND(100.0 * (raw_daily_revenue - raw_prev_week_revenue) / raw_prev_week_revenue, 2)`)
+
+Order by `trip_date` ascending.

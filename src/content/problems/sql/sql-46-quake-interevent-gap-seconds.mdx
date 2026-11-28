@@ -1,0 +1,93 @@
+---
+id: sql-46-quake-interevent-gap-seconds
+title: Shortest Inter-Event Gaps Between Major Quakes
+type: sql
+difficulty: advanced
+module: sql-in-depth
+tags:
+  - window-functions
+  - lag
+  - earthquakes
+datasets:
+  - usgs_earthquakes
+prompt: "Filter usgs_earthquakes to events with magnitude >= 5.0, order chronologically by occurred_at ASC, id ASC, and use LAG(occurred_at) plus DATE_DIFF('second', prev_occurred_at, occurred_at) to compute gap_seconds. Exclude the very first event (prev_occurred_at IS NULL) and return the 20 shortest gaps: id, occurred_at, place, magnitude, and gap_seconds, ordered by gap_seconds ASC, occurred_at ASC, id ASC."
+starterCode: |
+  WITH major_quakes AS (
+    SELECT
+      id,
+      occurred_at,
+      place,
+      magnitude,
+      LAG(occurred_at) OVER (ORDER BY occurred_at ASC, id ASC) AS prev_occurred_at
+    FROM usgs_earthquakes
+    WHERE magnitude >= 5.0
+  )
+  SELECT
+    id,
+    occurred_at,
+    place,
+    magnitude
+  FROM major_quakes
+  -- Exclude NULL prev_occurred_at, compute DATE_DIFF('second', prev_occurred_at, occurred_at) AS gap_seconds, sort top 20 shortest
+  LIMIT 20;
+hints:
+  - 'Filter WHERE prev_occurred_at IS NOT NULL before sorting.'
+  - "Compute DATE_DIFF('second', prev_occurred_at, occurred_at) AS gap_seconds."
+  - 'Order by gap_seconds ASC, occurred_at ASC, id ASC and take LIMIT 20.'
+expectedQuery: |
+  WITH major_quakes AS (
+    SELECT
+      id,
+      occurred_at,
+      place,
+      magnitude,
+      LAG(occurred_at) OVER (ORDER BY occurred_at ASC, id ASC) AS prev_occurred_at
+    FROM usgs_earthquakes
+    WHERE magnitude >= 5.0
+  )
+  SELECT
+    id,
+    occurred_at,
+    place,
+    magnitude,
+    DATE_DIFF('second', prev_occurred_at, occurred_at) AS gap_seconds
+  FROM major_quakes
+  WHERE prev_occurred_at IS NOT NULL
+  ORDER BY gap_seconds ASC, occurred_at ASC, id ASC
+  LIMIT 20;
+orderByMatters: true
+solution: |
+  WITH major_quakes AS (
+    SELECT
+      id,
+      occurred_at,
+      place,
+      magnitude,
+      LAG(occurred_at) OVER (ORDER BY occurred_at ASC, id ASC) AS prev_occurred_at
+    FROM usgs_earthquakes
+    WHERE magnitude >= 5.0
+  )
+  SELECT
+    id,
+    occurred_at,
+    place,
+    magnitude,
+    DATE_DIFF('second', prev_occurred_at, occurred_at) AS gap_seconds
+  FROM major_quakes
+  WHERE prev_occurred_at IS NOT NULL
+  ORDER BY gap_seconds ASC, occurred_at ASC, id ASC
+  LIMIT 20;
+explanation: Pairing LAG(occurred_at) with DATE_DIFF('second', prev, curr) turns an irregular seismic event log into inter-arrival durations that surface tightly clustered aftershock bursts.
+---
+
+Filter `usgs_earthquakes` to `magnitude >= 5.0`. Order events chronologically (`occurred_at ASC, id ASC`), compute `prev_occurred_at` with `LAG(occurred_at)`, and exclude the initial row where `prev_occurred_at IS NULL`.
+
+Compute `gap_seconds = DATE_DIFF('second', prev_occurred_at, occurred_at)` and return the 20 shortest inter-event gaps:
+
+- `id`
+- `occurred_at`
+- `place`
+- `magnitude`
+- `gap_seconds`
+
+Order by `gap_seconds ASC, occurred_at ASC, id ASC`.

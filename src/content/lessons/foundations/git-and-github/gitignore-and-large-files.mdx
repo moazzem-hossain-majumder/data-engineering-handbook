@@ -1,0 +1,267 @@
+---
+title: Ignoring Data Artifacts and Avoiding Large Binary Blobs
+description: Keep Git repositories lean and secret-free with well-structured .gitignore rules, git rm --cached, and external data storage patterns.
+track: foundations
+module: git-and-github
+moduleNumber: 2
+order: 3
+difficulty: beginner
+estimatedMinutes: 15
+prerequisites:
+  - branching-and-prs
+tags:
+  - gitignore
+  - large-files
+  - secrets
+  - parquet
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Every blob ever committed to Git stays permanently inside `.git/objects` across every clone until history is rewritten. Committing a single 180 MB Parquet snapshot, a 45 MB `.duckdb` database file, or an `.env` file containing database credentials slows CI checkouts, exceeds GitHub's 100 MB hard file limit on push, and leaks secrets even if you delete the file in a follow-up commit. Well-crafted `.gitignore` rules separate versioned code from reproducible or external data artifacts before a bad `git add` happens.
+
+## Core idea
+
+Git evaluates `.gitignore` patterns against **untracked** working-tree paths using glob rules:
+
+- `*.parquet` or `*.duckdb`: ignores matching extensions anywhere in the repository.
+- `target/` or `logs/`: trailing slash restricts the match to directories (`target/` skips dbt build output everywhere, whereas `/target/` matches only at the repo root).
+- `!data/seeds/`: negation (`!`) re-includes a path that matched an earlier wildcard pattern.
+- Crucial negation rule: **Git never descends into an ignored parent directory.** If you write `data/` followed by `!data/seeds/zones.csv`, `zones.csv` remains ignored because Git stopped scanning at `data/`. To ignore contents while keeping one subfolder tracked, ignore `data/*` (files and folders inside `data/`) and then negate `!data/seeds/` and `!data/seeds/**`.
+
+```mermaid
+flowchart TD
+  File["Working tree file (e.g. raw_trips.parquet)"] --> Tracked{"Already tracked in Git index?"}
+  Tracked -->|"Yes"| AlwaysTracked["Git ignores .gitignore and keeps tracking changes"]
+  AlwaysTracked --> Untrack["Run git rm --cached to stop tracking while keeping disk file"]
+  Tracked -->|"No"| MatchRule{"Matches .gitignore pattern?"}
+  MatchRule -->|"Yes"| Ignored["Skipped by git status and git add"]
+  MatchRule -->|"No"| Candidate["Available as untracked file to stage"]
+```
+
+Notice the second critical rule shown in that diagram: `.gitignore` prevents **untracked** files from being staged, yet has zero effect on files already committed to the Git index. To remove an accidentally tracked data file from Git without deleting your local working copy, run `git rm --cached <file>`.
+
+As a rule of thumb for data engineering repositories:
+
+- **Commit to Git**: SQL models, Python scripts, schema YAML, `pyproject.toml`, small test fixtures (typically under 1 MB), `.env.example` templates with dummy placeholders, and deterministic download scripts (like `scripts/fetch_data.py`).
+- **Keep out of Git**: `.env` credentials, `.venv/`, `__pycache__/`, `dbt_packages/`, `target/`, `.duckdb` / `.sqlite` databases, multi-megabyte CSV/Parquet extracts, and model checkpoints. Store shared datasets in S3/GCS buckets, DVC, or Git LFS.
+
+If you do need to version medium-sized reference assets (for example, a 25 MB lookup table or ML model artifact) alongside code, Git LFS (`git lfs track "*.parquet"`) commits a tiny 130-byte text pointer file into `.git/objects` and stores the binary payload in a dedicated LFS store rather than inflating every developer's clone history. Even then, keep multi-gigabyte analytical tables in object storage (`s3://` or `gs://`) so CI containers stay light and fast. To check whether an existing repository has accumulated hidden blob bloat, inspect object sizes with `git count-objects -vH` or scan pack objects before pushing.
+
+## Worked example
+
+Create a clean data-engineering `.gitignore`, debug why a seed file was unexpectedly skipped using `git check-ignore -v`, and untrack a 120 MB Parquet file safely without deleting it from local disk:
+
+```text
+# .gitignore for a data engineering project
+.env
+.env.*
+!.env.example
+
+.venv/
+__pycache__/
+*.pyc
+
+# dbt and DuckDB artifacts
+target/
+dbt_packages/
+logs/
+*.duckdb
+*.duckdb.wal
+
+# Ignore downloaded raw data while allowing versioned seed CSVs
+data/*
+!data/seeds/
+*.parquet
+!tests/fixtures/*.parquet
+```
+
+Now test ignore resolution and untrack an accidentally committed extract:
+
+```bash
+# 1. Inspect which exact .gitignore line caused a file to be ignored
+git check-ignore -v data/raw_trips.parquet data/seeds/taxi_zones.csv
+
+# 2. If raw_trips.parquet was committed earlier, untrack it WITHOUT deleting local disk copy
+git rm --cached data/raw_trips.parquet
+ls -lh data/raw_trips.parquet
+git status --short
+```
+
+Example output:
+
+```text
+.gitignore:19:*.parquet	data/raw_trips.parquet
+rm 'data/raw_trips.parquet'
+-rw-r--r-- 1 analyst staff 120M Nov 28 02:15 data/raw_trips.parquet
+D  data/raw_trips.parquet
+?? .gitignore
+```
+
+Look closely at three details in that output:
+
+1. `git check-ignore -v` printed the exact file and line number (`.gitignore:19:*.parquet`) matching `data/raw_trips.parquet`, while printing nothing for `data/seeds/taxi_zones.csv` because `data/*` + `!data/seeds/` kept the seed directory scannable.
+2. `git rm --cached` staged a deletion (`D  data/raw_trips.parquet`) from the Git index so future commits no longer track it.
+3. `ls -lh` confirmed the 120 MB `data/raw_trips.parquet` stayed intact on local disk for DuckDB queries.
+
+## Common mistakes
+
+- **Expecting `.gitignore` to untrack already-committed files:** Symptom: you add `*.duckdb` to `.gitignore`, yet edits to `warehouse.duckdb` still show up in `git status`. Fix: run `git rm --cached warehouse.duckdb` and commit the index removal.
+- **Negating inside an ignored directory (`data/` + `!data/seeds/`):** Symptom: `git status` still refuses to show `data/seeds/zones.csv` even with `!data/seeds/` in `.gitignore`. Fix: ignore `data/*` instead of `data/` so Git enters `data/` before applying negation exceptions.
+- **Assuming `git rm .env` erases leaked API keys:** Symptom: you accidentally commit `.env` with `AWS_SECRET_ACCESS_KEY`, then make a second commit deleting `.env` and push both commits to GitHub. Fix: the secret remains readable in the earlier commit forever; rotate/revoke the leaked credentials immediately and purge history with `git filter-repo` if required.
+- **Running `git rm` without `--cached` on a local dataset:** Symptom: forgetting `--cached` deletes your only local copy of a 500 MB data extract from disk as well as staging its removal from Git. Fix: always pass `--cached` when removing tracked data artifacts.
+
+## Practice
+
+Inspect your project's `.gitignore` using `git check-ignore -v <path>` on sample `.parquet`, `.env`, and fixture paths to verify which rules fire. Then implement `.gitignore` glob matching rules from scratch in Python with <a href={withBase('/problems/py-02-git-ignore-matcher/')}>Git Ignore Matcher</a> and explore the <a href={withBase('/problems/')}>Problems catalog</a>.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="git-gitignore-and-large-files"
+  questions={[
+    {
+      id: 'q1-rm-cached',
+      prompt: 'You committed raw_events.parquet yesterday and added *.parquet to .gitignore today, yet git status still shows raw_events.parquet as modified. Why?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: '.gitignore ignores wildcard extensions starting with an asterisk.',
+          explanation: '*.parquet is valid standard glob syntax in .gitignore.',
+        },
+        {
+          label: 'B',
+          text: 'Binary files over 10 MB bypass .gitignore rules automatically.',
+          explanation: 'Git checks .gitignore strictly by pathname, independent of file size.',
+        },
+        {
+          label: 'C',
+          text: '.gitignore applies only to untracked files; run git rm --cached raw_events.parquet to stop tracking it.',
+          explanation: 'Once a file enters the Git index, .gitignore no longer applies until you untrack it with --cached.',
+        },
+        {
+          label: 'D',
+          text: 'You must run git push --force before .gitignore takes effect locally.',
+          explanation: '.gitignore evaluation is completely local and immediate for untracked paths.',
+        },
+      ],
+    },
+    {
+      id: 'q2-negation-dir',
+      prompt: 'Why does writing data/ followed by !data/seeds/zones.csv fail to track zones.csv?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Once Git ignores parent directory data/, it does not descend inside to check negation patterns.',
+          explanation: 'Ignore data/* instead of data/ so Git scans immediate children and can apply !data/seeds/ exceptions.',
+        },
+        {
+          label: 'B',
+          text: 'Negation rules in .gitignore only support .sql files.',
+          explanation: 'Negation works on any file extension as long as its parent directories are not excluded.',
+        },
+        {
+          label: 'C',
+          text: 'Leading exclamation marks act as comments in .gitignore.',
+          explanation: 'Hash (#) starts comments; ! starts negation patterns.',
+        },
+        {
+          label: 'D',
+          text: 'CSV files require Git LFS before negation works.',
+          explanation: 'Small CSV seed files track cleanly in standard Git without Git LFS.',
+        },
+      ],
+    },
+    {
+      id: 'q3-leaked-secret',
+      prompt: 'An engineer commits an .env file with a production Snowflake password, then immediately creates a second commit running git rm .env and pushes. What must happen next?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Nothing; the second commit deleted the file from GitHub so the password is gone.',
+          explanation: 'Every previous commit remains intact in Git history and is browsable via git log -p.',
+        },
+        {
+          label: 'B',
+          text: 'Adding .env to .gitignore retroactively deletes the password from commit 1.',
+          explanation: '.gitignore never alters historical commit objects already stored in .git/objects.',
+        },
+        {
+          label: 'C',
+          text: 'Run chmod 600 .env locally to hide the remote commit.',
+          explanation: 'Local file permissions have zero effect on commits already pushed to GitHub.',
+        },
+        {
+          label: 'D',
+          text: 'Rotate/revoke the Snowflake password immediately, and rewrite repo history if necessary.',
+          explanation: 'Once pushed to any remote, treat committed credentials as compromised and rotate them first.',
+        },
+      ],
+    },
+    {
+      id: 'q4-check-ignore',
+      prompt: 'Which Git command identifies the exact .gitignore file and line number hiding a working-tree path?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'git status --ignored-only',
+          explanation: 'git status --ignored lists ignored files without pinpointing the matching rule and line number.',
+        },
+        {
+          label: 'B',
+          text: 'git check-ignore -v path/to/file',
+          explanation: 'git check-ignore -v prints the source file, line number, and exact pattern responsible for ignoring the path.',
+        },
+        {
+          label: 'C',
+          text: 'git diff --check',
+          explanation: 'git diff --check scans staged/unstaged text for conflict markers and trailing whitespace.',
+        },
+        {
+          label: 'D',
+          text: 'git blame .gitignore',
+          explanation: 'git blame shows who edited lines in .gitignore, not which pattern matched a given working-tree path.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-C (git rm --cached untracks committed files), 2-A (Git skips excluded parent dirs), 3-D (rotate leaked secrets
+    immediately), 4-B (git check-ignore -v pinpoints the matching rule).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Git Reference: gitignore',
+      url: 'https://git-scm.com/docs/gitignore',
+      note: 'Exact pattern matching rules, directory trailing slashes, and negation behavior.',
+    },
+    {
+      title: 'Git LFS: Large File Storage',
+      url: 'https://git-lfs.com/',
+      note: 'Pointer-file mechanism for versioning large binary assets when object storage links are insufficient.',
+    },
+    {
+      title: 'josephmachado/data_engineering_project_template',
+      url: 'https://github.com/josephmachado/data_engineering_project_template',
+      note: 'Production-oriented data repository layout separating code, configs, and transient artifacts.',
+    },
+  ]}
+/>

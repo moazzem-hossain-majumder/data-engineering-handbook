@@ -1,0 +1,78 @@
+---
+id: sql-49-weather-dry-spell-islands
+title: Consecutive Dry-Spell Islands by City
+type: sql
+difficulty: advanced
+module: sql-in-depth
+tags:
+  - gaps-and-islands
+  - window-functions
+  - weather
+datasets:
+  - open_meteo_weather
+prompt: 'Find all consecutive dry-day spells (precip_mm = 0.0) lasting at least 7 days per city in open_meteo_weather. Return city, spell_start, spell_end, and dry_days, ordered by dry_days DESC, city ASC, spell_start ASC.'
+starterCode: |
+  WITH dry_days AS (
+    SELECT
+      city,
+      obs_date,
+      ROW_NUMBER() OVER (PARTITION BY city ORDER BY obs_date ASC) AS rn
+    FROM open_meteo_weather
+    WHERE precip_mm = 0.0
+  )
+  -- Group dry islands by (city, obs_date - CAST(rn AS INT)) with HAVING COUNT(*) >= 7
+  SELECT * FROM dry_days LIMIT 10;
+hints:
+  - 'Filter WHERE precip_mm = 0.0 inside the CTE before assigning ROW_NUMBER() OVER (PARTITION BY city ORDER BY obs_date ASC).'
+  - 'Compute island_key = obs_date - CAST(rn AS INT) and group by city, island_key.'
+  - 'Filter HAVING COUNT(*) >= 7 and sort by dry_days DESC, city ASC, spell_start ASC.'
+expectedQuery: |
+  WITH dry_days AS (
+    SELECT
+      city,
+      obs_date,
+      ROW_NUMBER() OVER (PARTITION BY city ORDER BY obs_date ASC) AS rn
+    FROM open_meteo_weather
+    WHERE precip_mm = 0.0
+  )
+  SELECT
+    city,
+    MIN(obs_date) AS spell_start,
+    MAX(obs_date) AS spell_end,
+    COUNT(*) AS dry_days
+  FROM dry_days
+  GROUP BY city, obs_date - CAST(rn AS INT)
+  HAVING COUNT(*) >= 7
+  ORDER BY dry_days DESC, city ASC, spell_start ASC;
+orderByMatters: true
+solution: |
+  WITH dry_days AS (
+    SELECT
+      city,
+      obs_date,
+      ROW_NUMBER() OVER (PARTITION BY city ORDER BY obs_date ASC) AS rn
+    FROM open_meteo_weather
+    WHERE precip_mm = 0.0
+  )
+  SELECT
+    city,
+    MIN(obs_date) AS spell_start,
+    MAX(obs_date) AS spell_end,
+    COUNT(*) AS dry_days
+  FROM dry_days
+  GROUP BY city, obs_date - CAST(rn AS INT)
+  HAVING COUNT(*) >= 7
+  ORDER BY dry_days DESC, city ASC, spell_start ASC;
+explanation: Grouping by obs_date - rn collapses contiguous zero-precipitation runs into single rows with exact start date, end date, and duration.
+---
+
+Filter `open_meteo_weather` to completely dry days (`precip_mm = 0.0`) and detect all consecutive dry spells of `7` or more days per `city`.
+
+Return:
+
+- `city`
+- `spell_start`
+- `spell_end`
+- `dry_days`
+
+Order by `dry_days DESC, city ASC, spell_start ASC`.

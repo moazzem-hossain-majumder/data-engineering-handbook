@@ -1,0 +1,56 @@
+---
+id: sql-33-rank-vs-dense-rank-quakes
+title: Compare RANK and DENSE_RANK on Major Earthquakes
+type: sql
+difficulty: intermediate
+module: sql-in-depth
+tags:
+  - window-functions
+  - rank
+  - earthquakes
+datasets:
+  - usgs_earthquakes
+prompt: 'For all earthquakes in usgs_earthquakes with magnitude >= 6.0, compute both RANK() OVER (ORDER BY magnitude DESC) AS mag_rank and DENSE_RANK() OVER (ORDER BY magnitude DESC) AS mag_dense_rank. Return id, place, magnitude, mag_rank, and mag_dense_rank, ordered by magnitude descending then id ascending.'
+starterCode: |
+  SELECT
+    id,
+    place,
+    magnitude
+  FROM usgs_earthquakes
+  WHERE magnitude >= 6.0
+  -- Add mag_rank and mag_dense_rank using RANK() and DENSE_RANK(), then order deterministically
+  ;
+hints:
+  - 'Use RANK() OVER (ORDER BY magnitude DESC) AS mag_rank and DENSE_RANK() OVER (ORDER BY magnitude DESC) AS mag_dense_rank.'
+  - 'Notice how four tied 6.4 events cause RANK() to jump from 8 to 12 while DENSE_RANK() advances from 8 to 9.'
+  - 'Add ORDER BY magnitude DESC, id ASC so tied rows appear in reproducible order.'
+expectedQuery: |
+  SELECT
+    id,
+    place,
+    magnitude,
+    RANK() OVER (ORDER BY magnitude DESC) AS mag_rank,
+    DENSE_RANK() OVER (ORDER BY magnitude DESC) AS mag_dense_rank
+  FROM usgs_earthquakes
+  WHERE magnitude >= 6.0
+  ORDER BY magnitude DESC, id ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    id,
+    place,
+    magnitude,
+    RANK() OVER (ORDER BY magnitude DESC) AS mag_rank,
+    DENSE_RANK() OVER (ORDER BY magnitude DESC) AS mag_dense_rank
+  FROM usgs_earthquakes
+  WHERE magnitude >= 6.0
+  ORDER BY magnitude DESC, id ASC;
+explanation: RANK() leaves gaps equal to the count of tied peers before advancing, whereas DENSE_RANK() increments consecutively with no gaps across magnitude tiers.
+---
+
+Filter `usgs_earthquakes` to major events (`magnitude >= 6.0`) and compute side-by-side tie rankings over `ORDER BY magnitude DESC`:
+
+- `mag_rank`: `RANK() OVER (ORDER BY magnitude DESC)`
+- `mag_dense_rank`: `DENSE_RANK() OVER (ORDER BY magnitude DESC)`
+
+Return `id`, `place`, `magnitude`, `mag_rank`, and `mag_dense_rank`, ordered by `magnitude` descending then `id` ascending.

@@ -1,0 +1,255 @@
+---
+title: Window Functions and Ranking
+description: Partition and rank analytical records without collapsing rows using ROW_NUMBER, RANK, DENSE_RANK, QUALIFY, and deduplication patterns.
+track: foundations
+module: sql-in-depth
+moduleNumber: 4
+order: 5
+difficulty: intermediate
+estimatedMinutes: 25
+prerequisites:
+  - aggregations-case-and-grouping-sets
+tags:
+  - sql
+  - window-functions
+  - ranking
+  - qualify
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+`GROUP BY` crushes multiple detail rows into a single summary row, which destroys columns you often still need to inspect: which specific earthquake ID hit the highest magnitude per `mag_type`, or which latest webhook payload should survive table deduplication? Self-joining an aggregated `MAX()` table back onto the raw table scans the data twice and still breaks whenever two events tie for first place. Window functions compute rankings, ratios, and neighbor lookups _alongside_ each original row in one pass, and `QUALIFY` filters those computed ranks cleanly without nested subqueries.
+
+## Core idea
+
+A window function computes a value across a set of table rows related to the current row, defined by `OVER (PARTITION BY ... ORDER BY ...)`. Unlike `GROUP BY`, `OVER (...)` never collapses rows: 1,000 input rows yield 1,000 output rows prior to filtering.
+
+SQL evaluates query clauses in a strict logical order:
+
+```mermaid
+flowchart LR
+  From["1. FROM / JOIN"] --> Where["2. WHERE"]
+  Where --> Group["3. GROUP BY / HAVING"]
+  Group --> Window["4. WINDOW functions"]
+  Window --> Qualify["5. QUALIFY (filter windows)"]
+  Qualify --> Select["6. SELECT / DISTINCT"]
+  Select --> Order["7. ORDER BY / LIMIT"]
+```
+
+Because `WINDOW` executes _after_ `WHERE` and `GROUP BY`, you cannot reference a window expression inside `WHERE`. In PostgreSQL or older dialects, filtering on `ROW_NUMBER() = 1` requires wrapping the window step in a CTE and filtering in the outer `WHERE`. In analytical engines like DuckDB, Snowflake, and BigQuery, `QUALIFY` filters window outputs directly at step 5.
+
+Choosing among the three ranking functions depends on how you want ties handled:
+
+- `ROW_NUMBER()`: always assigns unique consecutive integers (`1, 2, 3, 4`). Ties break arbitrarily unless you supply deterministic tie-breaker columns inside `ORDER BY`. Ideal for deduplicating primary keys (keep `ROW_NUMBER() = 1`).
+- `RANK()`: assigns identical ranks to ties and leaves gaps afterward (`1, 1, 3, 4`). Ideal when tied winners consume slots (like Olympic medals).
+- `DENSE_RANK()`: assigns identical ranks to ties with zero gaps afterward (`1, 1, 2, 3`). Ideal for "top N distinct magnitude tiers" or "top 3 hottest temperatures."
+
+When computing multiple ranks in the same query, repeating identical `OVER (PARTITION BY mag_type ORDER BY magnitude DESC)` definitions can be simplified using a named `WINDOW w AS (...)` clause at the bottom of the `SELECT`, keeping tie-breaking rules synchronized across functions.
+
+## Worked example
+
+Suppose a seismic review dashboard needs the top earthquake magnitude tiers for regional moment magnitude (`mag_type = 'mwr'`) in `usgs_earthquakes`, exposing how ties behave across all three ranking functions:
+
+```sql
+SELECT
+  mag_type,
+  id,
+  magnitude,
+  occurred_at,
+  ROW_NUMBER() OVER (PARTITION BY mag_type ORDER BY magnitude DESC, occurred_at ASC) AS row_num,
+  RANK() OVER (PARTITION BY mag_type ORDER BY magnitude DESC) AS rnk,
+  DENSE_RANK() OVER (PARTITION BY mag_type ORDER BY magnitude DESC) AS dense_rnk
+FROM usgs_earthquakes
+WHERE mag_type = 'mwr'
+QUALIFY DENSE_RANK() OVER (PARTITION BY mag_type ORDER BY magnitude DESC) BETWEEN 1 AND 4
+ORDER BY row_num
+LIMIT 9;
+```
+
+Executing this in DuckDB returns:
+
+```text
+mag_type | id         | magnitude | occurred_at             | row_num | rnk | dense_rnk
+---------+------------+-----------+-------------------------+---------+-----+----------
+mwr      | us7000lt29 |       5.1 | 2024-01-23 05:19:25.792 |       1 |   1 |         1
+mwr      | us6000mkzs |       5.0 | 2024-03-25 01:50:11.425 |       2 |   2 |         2
+mwr      | us6000m4sd |       4.8 | 2024-01-20 00:05:56.359 |       3 |   3 |         3
+mwr      | us7000lzjv |       4.8 | 2024-02-16 12:27:38.814 |       4 |   3 |         3
+mwr      | us7000m1ir |       4.8 | 2024-02-25 22:50:20.009 |       5 |   3 |         3
+mwr      | us7000m4jl |       4.8 | 2024-03-10 19:55:57.564 |       6 |   3 |         3
+mwr      | us6000mkgs |       4.8 | 2024-03-22 16:36:33.408 |       7 |   3 |         3
+mwr      | us6000m21h |       4.7 | 2024-01-05 21:47:51.196 |       8 |   8 |         4
+mwr      | us6000m3wx |       4.7 | 2024-01-16 15:42:16.421 |       9 |   8 |         4
+```
+
+Look closely at rows 3 through 9:
+
+- Five earthquakes tied at `magnitude = 4.8`, so `RANK()` jumps from `3` straight to `8` on the `4.7` quakes, whereas `DENSE_RANK()` moves smoothly from `3` to `4`.
+- `ROW_NUMBER()` orders the five `4.8` ties deterministically because `occurred_at ASC` acts as a secondary sort key (add `id` as a final tie-breaker whenever timestamps can tie).
+- `QUALIFY` evaluates after the window functions without wrapping the query in a CTE, though rewriting `QUALIFY` as a CTE plus outer `WHERE` guarantees portability to PostgreSQL or SQLite.
+
+## Common mistakes
+
+- **Trying to filter a window function inside `WHERE`:** Symptom: `WHERE ROW_NUMBER() OVER (...) = 1` fails with a syntax or planning error because `WHERE` runs before windowing. Fix: use `QUALIFY` in DuckDB/Snowflake/BigQuery, or compute the rank in a CTE and filter in the outer `WHERE`.
+- **Non-deterministic `ROW_NUMBER()` tie-breaking in deduplication:** Symptom: rerunning `QUALIFY ROW_NUMBER() OVER (PARTITION BY pu_location_id ORDER BY pickup_at DESC) = 1` picks a different tied trip after Parquet compaction or parallel scans. Fix: always append a unique column (`dropoff_at DESC, total_amount DESC` or a primary key `id`) to the `ORDER BY` inside `OVER`.
+- **Confusing `RANK()` and `DENSE_RANK()` for Top-N tiers:** Symptom: asking for "top 4 magnitude tiers" with `RANK() BETWEEN 1 AND 4` skips magnitude `4.7` completely because five tied `4.8` events pushed the next `RANK()` to `8`. Fix: filter `DENSE_RANK() BETWEEN 1 AND 4` when counting distinct value tiers, and `ROW_NUMBER()` when picking a fixed row budget per group.
+- **Omitting `PARTITION BY` unintentionally:** Symptom: ranking returns only the global top 1 across the entire dataset instead of 1 row per `mag_type` or `borough`. Fix: explicitly verify whether the window should reset per group (`PARTITION BY group_col`) or cover the whole table (`OVER (ORDER BY ...)`).
+
+## Practice
+
+Drill ranking, tie-handling, `QUALIFY`, and deduplication on earthquakes, weather, and taxi pickups:
+
+- <a href={withBase('/problems/sql-31-top-quake-per-mag-type/')}>sql-31-top-quake-per-mag-type</a>: select the strongest earthquake per `mag_type` with window ranking.
+- <a href={withBase('/problems/sql-34-dense-rank-hottest-days/')}>sql-34-dense-rank-hottest-days</a>: rank top temperature tiers per city with `DENSE_RANK()`.
+- <a href={withBase('/problems/sql-37-dedup-latest-pickup-per-zone/')}>sql-37-dedup-latest-pickup-per-zone</a>: deduplicate down to the latest taxi pickup per pickup zone.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="sql-window-functions-and-ranking"
+  questions={[
+    {
+      id: 'q1-rank-vs-dense',
+      prompt: 'Scores in a partition are [95, 90, 90, 85]. What do RANK() and DENSE_RANK() assign to 85 respectively?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'RANK() = 3, DENSE_RANK() = 3',
+          explanation: 'RANK() skips rank 3 because two rows tied at rank 2.',
+        },
+        {
+          label: 'B',
+          text: 'RANK() = 4, DENSE_RANK() = 3',
+          explanation: 'RANK() leaves a gap for the two rows at rank 2 (jumping to 4), while DENSE_RANK() increments consecutively to 3.',
+        },
+        {
+          label: 'C',
+          text: 'RANK() = 4, DENSE_RANK() = 4',
+          explanation: 'DENSE_RANK() never skips rank numbers after ties.',
+        },
+        {
+          label: 'D',
+          text: 'RANK() = 3, DENSE_RANK() = 4',
+          explanation: 'That swaps the two functions; DENSE_RANK() produces the smaller, gap-free number.',
+        },
+      ],
+    },
+    {
+      id: 'q2-qualify-stage',
+      prompt: 'Why does SELECT id, ROW_NUMBER() OVER (...) AS rn FROM t WHERE rn = 1 fail?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'WHERE evaluates before WINDOW functions and SELECT aliases, so rn does not exist yet during WHERE.',
+          explanation: 'Use QUALIFY rn = 1 (in DuckDB/Snowflake/BigQuery) or wrap the window calculation inside a CTE before filtering in WHERE.',
+        },
+        {
+          label: 'B',
+          text: 'ROW_NUMBER() returns a VARCHAR instead of an integer.',
+          explanation: 'ROW_NUMBER() returns an integer; the failure comes strictly from SQL logical execution order.',
+        },
+        {
+          label: 'C',
+          text: 'Window functions can only appear in HAVING clauses.',
+          explanation: 'Window functions belong in SELECT or ORDER BY (and QUALIFY in supported dialects), never in WHERE or HAVING.',
+        },
+        {
+          label: 'D',
+          text: 'DuckDB forbids filtering on window columns even with a CTE.',
+          explanation: 'Both CTE + WHERE and QUALIFY are fully supported for filtering window results.',
+        },
+      ],
+    },
+    {
+      id: 'q3-deterministic-dedup',
+      prompt: 'Which window ORDER BY makes latest-trip deduplication deterministic even if two trips start at the exact same timestamp?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'ORDER BY pickup_at DESC',
+          explanation: 'If two trips share the same pickup_at, either row could win rank 1 depending on scan thread order.',
+        },
+        {
+          label: 'B',
+          text: 'PARTITION BY pickup_at ORDER BY pu_location_id',
+          explanation: 'Partitioning by pickup_at fails to deduplicate down to one row per location.',
+        },
+        {
+          label: 'C',
+          text: 'ORDER BY pickup_at DESC, dropoff_at DESC, total_amount DESC',
+          explanation: 'Adding secondary tie-breaker columns resolves identical pickup_at timestamps deterministically.',
+        },
+        {
+          label: 'D',
+          text: 'DENSE_RANK() OVER (ORDER BY pickup_at DESC)',
+          explanation: 'DENSE_RANK() keeps all tied rows at rank 1 instead of picking exactly one winner.',
+        },
+      ],
+    },
+    {
+      id: 'q4-group-by-plus-window',
+      prompt: 'If a query has both GROUP BY z.borough and RANK() OVER (ORDER BY SUM(t.total_amount) DESC), which runs first?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'RANK() runs on raw ungrouped trips first, then GROUP BY collapses rows.',
+          explanation: 'SUM(t.total_amount) does not exist until GROUP BY aggregates rows per borough.',
+        },
+        {
+          label: 'B',
+          text: 'SQL forbids combining GROUP BY and window functions in the same SELECT.',
+          explanation: 'Combining GROUP BY with window functions over the aggregated columns is valid and idiomatic.',
+        },
+        {
+          label: 'C',
+          text: 'ORDER BY runs before GROUP BY.',
+          explanation: 'ORDER BY always runs after aggregation and window evaluation.',
+        },
+        {
+          label: 'D',
+          text: 'GROUP BY aggregates rows to one row per borough first, and then RANK() ranks those aggregated borough rows.',
+          explanation: 'Windowing executes after GROUP BY and HAVING, letting you rank aggregated KPIs in a single SELECT.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (RANK skips to 4 while DENSE_RANK is 3), 2-A (WHERE runs before WINDOW), 3-C (tie-breakers make ROW_NUMBER
+    deterministic), 4-D (GROUP BY runs before window functions).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'DuckDB Documentation: Window Functions',
+      url: 'https://duckdb.org/docs/sql/functions/window_functions.html',
+      note: 'Complete reference for ranking functions, QUALIFY, and evaluation semantics in DuckDB.',
+    },
+    {
+      title: 'DuckDB Documentation: QUALIFY Clause',
+      url: 'https://duckdb.org/docs/sql/query_syntax/qualify.html',
+      note: 'How QUALIFY simplifies Top-N-per-group filtering after window execution.',
+    },
+    {
+      title: 'PostgreSQL Tutorial: Window Functions',
+      url: 'https://www.postgresql.org/docs/current/tutorial-window.html',
+      note: 'Classic introduction to PARTITION BY, ORDER BY, and logical evaluation order.',
+    },
+  ]}
+/>

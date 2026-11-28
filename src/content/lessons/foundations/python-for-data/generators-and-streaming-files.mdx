@@ -1,0 +1,276 @@
+---
+title: Generators, Lazy Pipelines, and Streaming Files
+description: Process multi-gigabyte CSV and NDJSON exports in constant memory by chaining Python generators, eager argument checks, and bounded batch chunks.
+track: foundations
+module: python-for-data
+moduleNumber: 3
+order: 5
+difficulty: intermediate
+estimatedMinutes: 20
+prerequisites: ['error-handling-and-context-managers']
+tags:
+  - python
+  - generators
+  - streaming
+  - memory
+  - itertools
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Calling `f.readlines()`, `json.load(f)`, or `list(csv.DictReader(f))` loads an entire file into RAM before your first transformation runs. On a 2 GB container parsing a 6 GB daily export, Python triggers an out-of-memory kill even if you only keep five percent of the rows or upload them in 1,000-row batches. Streaming data through Python generators lets your pipeline inspect gigabytes of rows with flat, predictable memory usage.
+
+## Core idea
+
+A generator function uses `yield` instead of `return` to produce an iterator on demand. Each time a downstream consumer calls `next()` (explicitly or via a `for` loop), Python executes only until the next `yield`, pauses the function's local stack frame, hands back one record, and waits until the next item is requested.
+
+Because values move one item at a time from source to sink, chaining multiple generator functions builds a lazy pull-based pipeline where intermediate lists never exist in memory:
+
+```mermaid
+flowchart LR
+  File["Disk CSV (6 GB)"] -->|"csv.DictReader (1 row)"| Filter["stream_filtered (yield)"]
+  Filter -->|"1 valid row"| Dedup["dedup_stream (yield)"]
+  Dedup -->|"accumulate 1000 rows"| Batch["iter_batches (yield list)"]
+  Batch -->|"Bulk INSERT or Parquet row group"| DB["Target Warehouse"]
+```
+
+Two practical rules prevent subtle bugs when designing generator pipelines:
+
+1. **Validate arguments eagerly before returning an inner generator:** Python does not run a single line inside a generator function until the caller pulls the first value with `next()`. If `iter_batches(rows, batch_size=0)` has `yield` directly in its body, calling it returns an iterator without raising `ValueError` until much later. Validate arguments in an outer wrapper function, then return an inner `_stream()` generator.
+2. **Understand state memory vs row memory:** Filtering (`stream_filtered`) and fixed-size chunking (`itertools.islice`) run in O(1) memory regardless of input length. Streaming deduplication (`seen: set[tuple]`) holds one compact tuple key per distinct entity rather than entire row payloads, which keeps memory bounded to key cardinality rather than raw file size (and warns you when cardinality grows too large for single-node RAM).
+
+## Worked example
+
+Suppose an overnight settlement export arrives as a multi-gigabyte CSV file containing duplicate transaction keys and malformed amounts. You want to stream valid rows, drop duplicate `(source, tx_id)` keys lazily, and load fixed-size batches of 1,000 rows into a warehouse connector:
+
+```python
+import csv
+from itertools import islice
+import math
+from pathlib import Path
+from typing import Iterable, Iterator, TypeVar
+
+T = TypeVar("T")
+
+
+def stream_valid_rows(csv_path: str | Path, min_amount: float) -> Iterator[dict[str, object]]:
+    with open(csv_path, mode="r", encoding="utf-8", newline="") as fh:
+        for row in csv.DictReader(fh):
+            try:
+                amount = float((row.get("amount") or "").strip())
+            except ValueError:
+                continue
+            if not math.isfinite(amount) or amount < min_amount:
+                continue
+            yield {**row, "amount": amount}
+
+
+def dedup_by_key(
+    records: Iterable[dict[str, object]],
+    key_fields: tuple[str, ...],
+) -> Iterator[dict[str, object]]:
+    if not key_fields:
+        raise ValueError("key_fields must not be empty")
+
+    def _dedup() -> Iterator[dict[str, object]]:
+        seen: set[tuple[object, ...]] = set()
+        for rec in records:
+            key = tuple(rec[f] for f in key_fields)
+            if key in seen:
+                continue
+            seen.add(key)
+            yield rec
+
+    return _dedup()
+
+
+def iter_batches(records: Iterable[T], batch_size: int) -> Iterator[list[T]]:
+    if batch_size < 1:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+
+    def _chunks() -> Iterator[list[T]]:
+        it = iter(records)
+        while True:
+            batch = list(islice(it, batch_size))
+            if not batch:
+                break
+            yield batch
+
+    return _chunks()
+```
+
+Composing `iter_batches(dedup_by_key(stream_valid_rows("tx.csv", 10.0), ("source", "tx_id")), 1000)` never buffers the CSV file or the full filtered stream. Only up to 1,000 clean dictionaries and the `seen` key tuples live in memory at once. Note also the `it = iter(records)` call inside `iter_batches`: converting `records` once guarantees `islice` advances smoothly across single-pass generators as well as reusable lists.
+
+Key streaming mechanics explained:
+
+- `with open(csv_path, ...)`: keeps the underlying file descriptor open across `yield` iterations and closes it automatically when the generator reaches `StopIteration` or exits early via `.close()`.
+- `if not key_fields:` and `if batch_size == 0:` checks placed outside `_dedup()` and `_chunks()`: force parameter errors to surface immediately at pipeline construction time rather than waiting for the first batch pull.
+- Lazy composition: downstream stages pull upstream rows on demand, giving natural backpressure whenever warehouse batch inserts slow down.
+
+## Common mistakes
+
+- **Materializing streams prematurely with `list(...)`:** Symptom: calling `rows = list(stream_valid_rows(path, 0))` before batching defeats streaming completely and triggers OOM kills on large files. Fix: pass generators directly from stage to stage until the final batch write.
+- **Re-iterating an exhausted generator:** Symptom: looping over `gen` to count rows and looping over `gen` again to write Parquet produces zero output on the second loop. Fix: count records inline as they pass through a single pass (or use `enumerate`) rather than consuming the stream twice.
+- **Deferring argument validation inside `yield` functions:** Symptom: passing `batch_size=-5` succeeds silently when constructing a pipeline and crashes minutes later inside an unrelated loop. Fix: validate parameters eagerly in the outer function before returning a nested generator.
+- **Calling `islice(records, batch_size)` without `iter(records)`:** Symptom: when `records` is a reusable `list` instead of a generator, `islice(records, 1000)` repeatedly slices the first 1,000 items forever in an infinite loop. Fix: create `it = iter(records)` once before the `while` loop.
+- **Unbounded `seen` sets on high-cardinality streams:** Symptom: deduplicating 200 million unique UUIDs in a single-node Python `set` exhausts container RAM. Fix: partition inputs by date or hash bucket first, or push large deduplication joins to DuckDB, Polars, or warehouse `MERGE` queries.
+
+## Practice
+
+Build streaming CSV filters, `islice` batch generators, and composite-key deduplicators in these Python exercises:
+
+- <a href={withBase('/problems/py-09-streaming-csv-filter/')}>Stream and Filter Large CSV Files with Generators</a>: stream CSV rows lazily with `csv.DictReader` and filter numeric thresholds without
+  buffering the file.
+- <a href={withBase('/problems/py-10-chunked-batch-generator/')}>Yield Fixed-Size Batches from a Streaming Iterable</a>: validate batch size eagerly and emit `list` chunks via `itertools.islice`.
+- <a href={withBase('/problems/py-11-dedup-stream-generator/')}>Deduplicate Streaming Records by Composite Key</a>: yield first-seen events lazily by composite tuple key.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="py-generators-and-streaming-files"
+  questions={[
+    {
+      id: 'q1-eager-validation',
+      prompt: 'Why should iter_batches validate batch_size < 1 in an outer function rather than right above yield?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Python forbids raise ValueError inside generator functions.',
+          explanation: 'Generators allow raise statements, though they do not run until iteration starts.',
+        },
+        {
+          label: 'B',
+          text: 'Code inside a generator function does not execute until next() is called, delaying invalid-argument errors.',
+          explanation: 'Splitting eager validation from an inner generator fails immediately at call time.',
+        },
+        {
+          label: 'C',
+          text: 'Inner generators double CPU speed via bytecode inlining.',
+          explanation: 'Nested generators exist for eager validation timing, not CPU speedups.',
+        },
+        {
+          label: 'D',
+          text: 'itertools.islice ignores exceptions inside top-level functions.',
+          explanation: 'islice does not catch or ignore exceptions.',
+        },
+      ],
+    },
+    {
+      id: 'q2-iter-before-islice',
+      prompt: 'What bug happens if iter_batches calls islice(records, batch_size) directly when records is a Python list?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'islice raises TypeError on lists.',
+          explanation: 'islice accepts any iterable, including lists.',
+        },
+        {
+          label: 'B',
+          text: 'islice deletes items from the list in place.',
+          explanation: 'islice reads without mutating the underlying sequence.',
+        },
+        {
+          label: 'C',
+          text: 'Each loop iteration creates a new iterator at index 0, yielding the first batch infinitely.',
+          explanation: 'Calling it = iter(records) once before the loop ensures islice resumes from where the prior chunk stopped.',
+        },
+        {
+          label: 'D',
+          text: 'It reverses the order of every batch.',
+          explanation: 'islice preserves forward order.',
+        },
+      ],
+    },
+    {
+      id: 'q3-exhausted-generator',
+      prompt: 'What occurs if you run len(list(stream)) to log row count and then pass stream to a file writer?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'list(stream) consumes and exhausts the generator, so the file writer sees zero rows.',
+          explanation: 'Generators are single-pass iterators; track counts inline as rows flow through the writer instead.',
+        },
+        {
+          label: 'B',
+          text: 'The generator automatically rewinds to line 1 after list() finishes.',
+          explanation: 'Python generators never reset automatically after StopIteration.',
+        },
+        {
+          label: 'C',
+          text: 'The file writer skips only the first row.',
+          explanation: 'Every row has already been consumed by list(stream).',
+        },
+        {
+          label: 'D',
+          text: 'Python raises MemoryError before list() returns even on 10 rows.',
+          explanation: 'Small streams fit in a list, though exhausting the generator leaves nothing for downstream steps.',
+        },
+      ],
+    },
+    {
+      id: 'q4-constant-memory',
+      prompt: 'Which pipeline operation runs in O(1) memory with respect to total file size?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Sorting all rows in Python with sorted(reader, key=...).',
+          explanation: 'Sorting requires loading every record into RAM.',
+        },
+        {
+          label: 'B',
+          text: 'Loading the full JSON array with json.load(f).',
+          explanation: 'json.load builds the entire object tree in memory at once.',
+        },
+        {
+          label: 'C',
+          text: 'Storing every full row dictionary in a list before returning.',
+          explanation: 'Buffering all rows grows memory linearly with input size.',
+        },
+        {
+          label: 'D',
+          text: 'Streaming rows line by line through a filter generator and fixed-size islice batches.',
+          explanation: 'Memory stays proportional only to the single active row or fixed batch size.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (generator bodies defer until next()), 2-C (call iter() once before islice loop), 3-A (list() exhausts single-pass
+    generators), 4-D (row-by-row filtering and fixed batches keep memory constant).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Python Official Docs: itertools',
+      url: 'https://docs.python.org/3/library/itertools.html',
+      note: 'Reference for islice, chain, batched, and lazy iterator building blocks.',
+    },
+    {
+      title: 'Python Official Docs: Generators',
+      url: 'https://docs.python.org/3/tutorial/classes.html#generators',
+      note: 'Core semantics of yield, generator state suspension, and StopIteration.',
+    },
+    {
+      title: 'danielbeach/data-engineering-practice',
+      url: 'https://github.com/danielbeach/data-engineering-practice',
+      note: 'Practical exercises processing large files and streams in Python without exhausting memory.',
+    },
+  ]}
+/>

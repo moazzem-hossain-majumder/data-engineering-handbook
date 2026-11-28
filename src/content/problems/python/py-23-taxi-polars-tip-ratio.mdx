@@ -1,0 +1,76 @@
+---
+id: py-23-taxi-polars-tip-ratio
+title: Compute Card Tip Ratios by Taxi Vendor with Polars LazyFrame
+type: python
+difficulty: intermediate
+module: python-for-data
+tags:
+  - polars
+  - lazy
+  - nyc-taxi
+  - parquet
+datasets:
+  - nyc_yellow_taxi
+prompt: Implement card_tip_ratio_by_vendor(parquet_path) using a Polars LazyFrame loaded via pyarrow.parquet to compute trip_count, avg_tip_ratio, and median_tip_ratio per vendor for valid card trips.
+starterCode: |
+  import polars as pl
+  import pyarrow.parquet as pq
+
+
+  def card_tip_ratio_by_vendor(parquet_path: str) -> list[dict[str, object]]:
+      lf = pl.from_arrow(pq.read_table(parquet_path)).lazy()
+      # Filter card payments with fare_amount > 0 and tip_amount >= 0, compute ratio per vendor_id
+      raise NotImplementedError
+hints:
+  - 'Filter with (pl.col("payment_type") == 1) & (pl.col("fare_amount") > 0) & (pl.col("tip_amount") >= 0) before dividing to prevent ZeroDivisionError or inf ratios.'
+  - 'Use pl.len() for trip_count, plus .mean().round(4) and .median().round(4) on tip_amount / fare_amount.'
+  - 'Sort by "vendor_id" ascending, call .collect(), and return .to_dicts().'
+solution: |
+  import polars as pl
+  import pyarrow.parquet as pq
+
+
+  def card_tip_ratio_by_vendor(parquet_path: str) -> list[dict[str, object]]:
+      lf = pl.from_arrow(pq.read_table(parquet_path)).lazy()
+      df = (
+          lf.filter(
+              (pl.col("payment_type") == 1)
+              & (pl.col("fare_amount") > 0)
+              & (pl.col("tip_amount") >= 0)
+          )
+          .with_columns((pl.col("tip_amount") / pl.col("fare_amount")).alias("tip_ratio"))
+          .group_by("vendor_id")
+          .agg(
+              pl.len().cast(pl.Int64).alias("trip_count"),
+              pl.col("tip_ratio").mean().round(4).alias("avg_tip_ratio"),
+              pl.col("tip_ratio").median().round(4).alias("median_tip_ratio"),
+          )
+          .sort("vendor_id")
+          .collect()
+      )
+      return df.to_dicts()
+tests: |
+  import os
+
+
+  def test_card_tip_ratios_per_vendor():
+      path = os.path.join(os.environ.get("DATA_DIR", "/data"), "nyc_yellow_taxi.parquet")
+      rows = card_tip_ratio_by_vendor(path)
+      assert [r["vendor_id"] for r in rows] == [1, 2]
+      total_card_valid = sum(r["trip_count"] for r in rows)
+      assert 31000 < total_card_valid <= 31243
+      for row in rows:
+          assert 0.15 < row["avg_tip_ratio"] < 0.40
+          assert 0.15 < row["median_tip_ratio"] < 0.35
+explanation: Filtering out zero and negative fares inside the LazyFrame before division avoids infinite ratios and exposes why mean and median tip rates diverge when outlier tips skew the mean.
+---
+
+Implement `card_tip_ratio_by_vendor(parquet_path: str) -> list[dict[str, object]]` using a Polars `LazyFrame`.
+
+Requirements:
+
+- Load `/data/nyc_yellow_taxi.parquet` via `pl.from_arrow(pq.read_table(parquet_path)).lazy()`.
+- Filter rows to card trips (`payment_type == 1`) with `fare_amount > 0` and `tip_amount >= 0`.
+- Compute `tip_ratio = tip_amount / fare_amount` per trip.
+- Group by `vendor_id` and aggregate `trip_count` (integer count), `avg_tip_ratio` (mean rounded to 4 decimals), and `median_tip_ratio` (median rounded to 4 decimals).
+- Sort by `vendor_id` ascending, collect, and return `.to_dicts()`.

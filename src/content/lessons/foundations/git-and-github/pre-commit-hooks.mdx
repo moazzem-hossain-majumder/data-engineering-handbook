@@ -1,0 +1,282 @@
+---
+title: Automating SQL and Python Checks with pre-commit Hooks
+description: Catch broken YAML, unformatted Python, SQL style errors, oversized files, and private keys locally in seconds using pre-commit.
+track: foundations
+module: git-and-github
+moduleNumber: 2
+order: 4
+difficulty: intermediate
+estimatedMinutes: 15
+prerequisites:
+  - gitignore-and-large-files
+tags:
+  - pre-commit
+  - ruff
+  - sqlfluff
+  - ci
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Waiting 8 minutes for remote GitHub Actions to reject a PR over a syntax error in `schema.yml`, an unused Python import, an accidentally staged 40 MB Parquet file, or a hardcoded AWS private key wastes engineering focus across the whole team. Local `pre-commit` hooks catch formatting defects, SQL lint issues, large artifacts, and credential patterns in under 2 seconds right at `git commit` time, before bad code leaves your machine.
+
+## Core idea
+
+Git supports local client hooks under `.git/hooks/` (such as `.git/hooks/pre-commit`), yet files inside `.git/` are never committed or shared across clones. The `pre-commit` framework solves distribution and reproducibility through a version-controlled `.pre-commit-config.yaml` file at the repository root. Running `pre-commit install` once per clone wires `.git/hooks/pre-commit` to execute pinned tool versions inside isolated, cached virtual environments.
+
+```mermaid
+flowchart TD
+  Commit["Developer runs git commit"] --> Hook[".git/hooks/pre-commit invokes pre-commit"]
+  Hook --> Staged["Run hooks on staged files only"]
+  Staged --> Checks{"All hooks pass?"}
+  Checks -->|"Yes"| Done["Commit created cleanly"]
+  Checks -->|"No (file modified or error)"| Block["Commit aborted -> review/re-stage fixes and retry"]
+```
+
+Four hook categories deliver high return in data engineering repositories:
+
+- **Hygiene and safety (`pre-commit-hooks`)**: `check-added-large-files --maxkb=1000` blocks oversized data files; `check-yaml` parses `dbt` schema configs; `check-merge-conflict` catches leftover conflict markers; `detect-private-key` blocks PEM keys; `end-of-file-fixer` normalizes trailing newlines.
+- **Python formatting and linting (`ruff-pre-commit`)**: `ruff-check --fix` and `ruff-format` lint and format Python code in milliseconds, replacing slower multi-tool chains.
+- **SQL linting (`sqlfluff`)**: `sqlfluff-lint` validates dialect rules (for example `--dialect duckdb` or `postgres`), consistent keyword casing, and explicit table aliases across `models/**/*.sql`.
+- **Secret scanning (`gitleaks` or `detect-secrets`)**: flags API tokens and connection strings before commits enter `.git/objects`.
+
+Two operational rules keep `pre-commit` fast and trustworthy:
+
+1. **Always pin immutable version tags (`rev: v5.0.0`), never branch names (`rev: main`)**: pinning exact tags guarantees every developer and CI runner gets identical behavior. When your team decides to upgrade hook versions, run `pre-commit autoupdate` inside a dedicated maintenance PR so unrelated feature PRs never fail from sudden linter updates.
+2. **Enforce `pre-commit run --all-files` in CI**: developers can bypass local hooks at any time with `git commit --no-verify` during an emergency or when offline. Running `pre-commit run --all-files` on Pull Requests ensures CI remains the unbypassable gate.
+3. **Keep SQL templater plugins explicit**: if your repository uses Jinja inside dbt models, configure `.sqlfluff` with `templater = dbt` (or `jinja`) and declare matching versions under `additional_dependencies` on the `sqlfluff-lint` hook so local hooks and CI parse `{{ ref('...') }}` blocks identically.
+
+## Worked example
+
+Define a practical `.pre-commit-config.yaml` for a Python and SQL repository, install the Git hook, and inspect what happens when `pre-commit run --all-files` catches a staged 2.4 MB CSV and a `ruff` unused import:
+
+```yaml
+# .pre-commit-config.yaml
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: check-added-large-files
+        args: ['--maxkb=1000']
+      - id: check-yaml
+      - id: check-merge-conflict
+      - id: detect-private-key
+      - id: end-of-file-fixer
+
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.8.2
+    hooks:
+      - id: ruff-check
+        args: ['--fix']
+      - id: ruff-format
+
+  - repo: https://github.com/sqlfluff/sqlfluff
+    rev: 3.2.5
+    hooks:
+      - id: sqlfluff-lint
+        args: ['--dialect', 'duckdb']
+        files: '^models/.*\.sql$'
+```
+
+Install the hook locally and test against staged changes:
+
+```bash
+pre-commit install
+git add data/sample_2400kb.csv src/ingest.py models/stg_trips.sql
+git commit -m "feat: add trip ingestion"
+```
+
+Example blocked commit output:
+
+```text
+check for added large files.............................................Failed
+- hook id: check-added-large-files
+- exit code: 1
+
+data/sample_2400kb.csv (2400 KB) exceeds 1000 KB.
+
+check yaml...........................................(no files to check)Skipped
+check for merge conflicts................................................Passed
+detect private key.......................................................Passed
+fix end of files.........................................................Failed
+- hook id: end-of-file-fixer
+- files were modified by this hook
+
+Fixing src/ingest.py
+
+ruff-check...............................................................Passed
+ruff-format..............................................................Passed
+sqlfluff-lint............................................................Passed
+```
+
+Notice what happened automatically: `check-added-large-files` blocked the 2.4 MB CSV before it polluted `.git/objects`, and `end-of-file-fixer` fixed the missing trailing newline in `src/ingest.py`. Because `end-of-file-fixer` modified `src/ingest.py` on disk, the commit stayed aborted so you can unstage the large CSV, re-stage the auto-fixed `src/ingest.py`, and re-run `git commit`:
+
+```bash
+git reset HEAD data/sample_2400kb.csv
+git add src/ingest.py
+git commit -m "feat: add trip ingestion"
+```
+
+Every hook now prints `Passed` and commit creation finishes in under 2 seconds.
+
+## Common mistakes
+
+- **Treating local hooks as sufficient without CI verification:** Symptom: an engineer runs `git commit --no-verify` on a Friday evening hotfix and merges unlinted SQL straight to `main`. Fix: run `pre-commit run --all-files` as a required GitHub Actions check on every PR.
+- **Forgetting to re-stage auto-formatted files:** Symptom: `ruff-format` modifies `ingest.py`, fails the commit attempt, and the developer runs `git commit` again immediately without `git add src/ingest.py`, committing old unformatted code or looping on failures. Fix: review and `git add` hook modifications before retrying `git commit`.
+- **Running `sqlfluff` across 500 legacy SQL files on day one:** Symptom: enabling `sqlfluff-lint` without scoping blocks every developer's PR with 200 pre-existing formatting errors in untouched files. Fix: scope `files: '^models/v2/'` initially or clean legacy folders in a dedicated formatting PR before tightening rules.
+- **Pinning `rev: main` instead of release tags:** Symptom: an upstream linter releases a breaking rule overnight, breaking builds randomly across teammates. Fix: pin explicit release tags and update them deliberately with `pre-commit autoupdate` in its own PR.
+
+## Practice
+
+Draft the `.pre-commit-config.yaml` above in a test repository, run `pre-commit validate-config`, and verify how `check-added-large-files` catches a dummy 1.5 MB generated file (`dd if=/dev/zero of=test_big.bin bs=1M count=2`). Next, practice writing path-matching logic with <a href={withBase('/problems/py-02-git-ignore-matcher/')}>Git Ignore Matcher</a> or browse the <a href={withBase('/problems/')}>Problems catalog</a>.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="git-pre-commit-hooks"
+  questions={[
+    {
+      id: 'q1-no-verify-ci',
+      prompt: 'Why should teams run pre-commit run --all-files in CI even when every developer ran pre-commit install locally?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'pre-commit install only works for Python files and ignores SQL in local Git.',
+          explanation: 'Local hooks run any configured language hook, including sqlfluff and YAML checks.',
+        },
+        {
+          label: 'B',
+          text: 'Developers can skip local hooks with git commit --no-verify or forget pre-commit install on a fresh clone.',
+          explanation: 'Local Git hooks are advisory conveniences; CI enforcement guarantees every merged commit satisfies checks.',
+        },
+        {
+          label: 'C',
+          text: 'CI deletes .pre-commit-config.yaml if it is not run remotely.',
+          explanation: '.pre-commit-config.yaml is a normal versioned file and is never deleted by CI.',
+        },
+        {
+          label: 'D',
+          text: 'GitHub blocks pushes unless pre-commit runs inside Actions.',
+          explanation: 'GitHub only enforces checks configured explicitly in branch protection rules.',
+        },
+      ],
+    },
+    {
+      id: 'q2-restage-autofix',
+      prompt: 'ruff-format passes changes to src/extract.py, modifies the file on disk, and aborts your git commit. What should you do next?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Inspect the formatted diff, run git add src/extract.py to stage the fix, and re-run git commit.',
+          explanation: 'Auto-fix hooks modify the working tree, not the Git index, so you must re-stage the updated file before committing.',
+        },
+        {
+          label: 'B',
+          text: 'Run git commit --amend immediately.',
+          explanation: 'The aborted commit was never created, so amending would alter the previous unrelated commit.',
+        },
+        {
+          label: 'C',
+          text: 'Delete .git/hooks/pre-commit and push.',
+          explanation: 'Removing the hook leaves unformatted code and violates repo standards.',
+        },
+        {
+          label: 'D',
+          text: 'Run git rm --cached src/extract.py.',
+          explanation: 'Untracking the Python module would remove source code from the repository.',
+        },
+      ],
+    },
+    {
+      id: 'q3-pin-revisions',
+      prompt: 'Why does .pre-commit-config.yaml pin exact version tags like rev: v0.8.2 instead of rev: main?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'pre-commit refuses to parse YAML if rev contains letters.',
+          explanation: 'Tags like v0.8.2 already contain letters; pre-commit explicitly discourages mutable branch names.',
+        },
+        {
+          label: 'B',
+          text: 'Immutable tags disable caching so hooks re-download on every commit.',
+          explanation: 'Exact immutable tags enable deterministic local caching in ~/.cache/pre-commit.',
+        },
+        {
+          label: 'C',
+          text: 'Mutable branch names cause unexpected linter upgrades across teammates and fail reproducible builds.',
+          explanation: 'Pinning release tags ensures everyone runs the exact same rules until updated intentionally with pre-commit autoupdate.',
+        },
+        {
+          label: 'D',
+          text: 'Branch names do not support args flags like --dialect.',
+          explanation: 'Hook arguments work independently of the pinned rev value.',
+        },
+      ],
+    },
+    {
+      id: 'q4-staged-scope',
+      prompt: 'When triggered by git commit, which files does pre-commit normally pass to configured hooks?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Every file across the entire repository, including untracked files in data/.',
+          explanation: 'Only pre-commit run --all-files scans all tracked files; normal commits scope to staged files.',
+        },
+        {
+          label: 'B',
+          text: 'Only files committed in the last 30 days.',
+          explanation: 'Hook file selection depends on staging status, not commit timestamps.',
+        },
+        {
+          label: 'C',
+          text: 'Only YAML configuration files.',
+          explanation: 'Each hook filters staged files by its configured types or files regex.',
+        },
+        {
+          label: 'D',
+          text: 'Only staged files matching each hook filter pattern, keeping commit latency fast.',
+          explanation: 'Passing only staged files keeps typical pre-commit checks under 1 to 2 seconds even in huge repos.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (local --no-verify requires CI enforcement), 2-A (re-stage auto-formatted files before retrying commit), 3-C (pin
+    immutable tags for deterministic checks), 4-D (commits check only staged files).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Official pre-commit Documentation',
+      url: 'https://pre-commit.com/',
+      note: 'Configuration schema, CLI subcommands (install, run --all-files, autoupdate), and hook filtering.',
+    },
+    {
+      title: 'SQLFluff Documentation: Getting Started and Dialects',
+      url: 'https://docs.sqlfluff.com/',
+      note: 'Covers DuckDB, Postgres, BigQuery, and Snowflake SQL linting rules and dbt templater integration.',
+    },
+    {
+      title: 'josephmachado/data_engineering_project_template',
+      url: 'https://github.com/josephmachado/data_engineering_project_template',
+      note: 'Shows pre-commit, linting, and automated testing wired together in a data engineering project.',
+    },
+  ]}
+/>

@@ -1,0 +1,55 @@
+---
+id: sql-06-weather-freezing-days
+title: Count Freezing Days by City
+type: sql
+difficulty: beginner
+module: sql-in-depth
+tags:
+  - filtering
+  - aggregation
+  - weather
+datasets:
+  - open_meteo_weather
+prompt: 'From open_meteo_weather, find cities that recorded at least one freezing day (temp_min_c < 0.0) in 2024. Return city, freezing_days, and coldest_temp_c (minimum temp_min_c), ordered by freezing_days descending then city ascending.'
+starterCode: |
+  SELECT
+    city,
+    COUNT(*) AS freezing_days
+  FROM open_meteo_weather
+  -- Filter temp_min_c < 0.0 and compute MIN(temp_min_c) AS coldest_temp_c
+  GROUP BY city;
+hints:
+  - 'Apply WHERE temp_min_c < 0.0 before grouping by city.'
+  - 'Add MIN(temp_min_c) AS coldest_temp_c to the SELECT list.'
+  - 'Order by freezing_days DESC, city ASC.'
+expectedQuery: |
+  SELECT
+    city,
+    COUNT(*) AS freezing_days,
+    MIN(temp_min_c) AS coldest_temp_c
+  FROM open_meteo_weather
+  WHERE temp_min_c < 0.0
+  GROUP BY city
+  ORDER BY freezing_days DESC, city ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    city,
+    COUNT(*) AS freezing_days,
+    MIN(temp_min_c) AS coldest_temp_c
+  FROM open_meteo_weather
+  WHERE temp_min_c < 0.0
+  GROUP BY city
+  ORDER BY freezing_days DESC, city ASC;
+explanation: Filtering in WHERE before GROUP BY excludes cities with zero freezing days (such as San Francisco) and computes the minimum temperature exclusively across sub-zero days.
+---
+
+Query `open_meteo_weather` for days where `temp_min_c < 0.0`.
+
+Return one row per city that experienced at least one freezing day, with columns:
+
+- `city`
+- `freezing_days`
+- `coldest_temp_c` (`MIN(temp_min_c)`)
+
+Order by `freezing_days` descending, then `city` ascending.

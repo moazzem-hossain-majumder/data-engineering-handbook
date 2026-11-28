@@ -1,0 +1,116 @@
+---
+id: sql-55-quake-aftershock-sessions
+title: Cluster Major Earthquakes into Seismic Sessions
+type: sql
+difficulty: advanced
+module: sql-in-depth
+tags:
+  - sessionization
+  - window-functions
+  - earthquakes
+datasets:
+  - usgs_earthquakes
+prompt: 'Sessionize global earthquakes in usgs_earthquakes with magnitude >= 5.0 ordered chronologically by occurred_at ASC, id ASC. Start a new session when the time gap from the prior event exceeds 21600 seconds (6 hours), assigning session_id via running SUM of new-session flags. Return clusters with event_count >= 3: session_id, session_start, session_end, event_count, and max_magnitude, ordered by event_count DESC, session_start ASC.'
+starterCode: |
+  WITH ordered_quakes AS (
+    SELECT
+      id,
+      occurred_at,
+      magnitude,
+      DATE_DIFF(
+        'second',
+        LAG(occurred_at) OVER (ORDER BY occurred_at ASC, id ASC),
+        occurred_at
+      ) AS gap_seconds
+    FROM usgs_earthquakes
+    WHERE magnitude >= 5.0
+  )
+  -- Compute cumulative session_id using a 21600-second threshold, then aggregate clusters with >= 3 events
+  SELECT * FROM ordered_quakes LIMIT 10;
+hints:
+  - 'Use SUM(CASE WHEN gap_seconds IS NULL OR gap_seconds > 21600 THEN 1 ELSE 0 END) OVER (ORDER BY occurred_at ASC, id ASC) AS session_id.'
+  - 'Group by session_id and compute MIN(occurred_at) AS session_start, MAX(occurred_at) AS session_end, COUNT(*) AS event_count, MAX(magnitude) AS max_magnitude.'
+  - 'Filter HAVING COUNT(*) >= 3 and order by event_count DESC, session_start ASC.'
+expectedQuery: |
+  WITH ordered_quakes AS (
+    SELECT
+      id,
+      occurred_at,
+      magnitude,
+      DATE_DIFF(
+        'second',
+        LAG(occurred_at) OVER (ORDER BY occurred_at ASC, id ASC),
+        occurred_at
+      ) AS gap_seconds
+    FROM usgs_earthquakes
+    WHERE magnitude >= 5.0
+  ),
+  sessioned AS (
+    SELECT
+      occurred_at,
+      magnitude,
+      SUM(CASE WHEN gap_seconds IS NULL OR gap_seconds > 21600 THEN 1 ELSE 0 END) OVER (
+        ORDER BY occurred_at ASC, id ASC
+      ) AS session_id
+    FROM ordered_quakes
+  )
+  SELECT
+    session_id,
+    MIN(occurred_at) AS session_start,
+    MAX(occurred_at) AS session_end,
+    COUNT(*) AS event_count,
+    MAX(magnitude) AS max_magnitude
+  FROM sessioned
+  GROUP BY session_id
+  HAVING COUNT(*) >= 3
+  ORDER BY event_count DESC, session_start ASC;
+orderByMatters: true
+solution: |
+  WITH ordered_quakes AS (
+    SELECT
+      id,
+      occurred_at,
+      magnitude,
+      DATE_DIFF(
+        'second',
+        LAG(occurred_at) OVER (ORDER BY occurred_at ASC, id ASC),
+        occurred_at
+      ) AS gap_seconds
+    FROM usgs_earthquakes
+    WHERE magnitude >= 5.0
+  ),
+  sessioned AS (
+    SELECT
+      occurred_at,
+      magnitude,
+      SUM(CASE WHEN gap_seconds IS NULL OR gap_seconds > 21600 THEN 1 ELSE 0 END) OVER (
+        ORDER BY occurred_at ASC, id ASC
+      ) AS session_id
+    FROM ordered_quakes
+  )
+  SELECT
+    session_id,
+    MIN(occurred_at) AS session_start,
+    MAX(occurred_at) AS session_end,
+    COUNT(*) AS event_count,
+    MAX(magnitude) AS max_magnitude
+  FROM sessioned
+  GROUP BY session_id
+  HAVING COUNT(*) >= 3
+  ORDER BY event_count DESC, session_start ASC;
+explanation: Time-gap sessionization groups mainshocks and immediate large aftershocks into discrete temporal episodes without fixed-hour bucket boundaries.
+---
+
+Filter `usgs_earthquakes` to `magnitude >= 5.0` and order chronologically by `occurred_at ASC, id ASC`.
+
+Start a new `session_id` whenever `LAG(occurred_at)` is `NULL` or `DATE_DIFF('second', prev_occurred_at, occurred_at) > 21600` (6 hours), accumulating `session_id` with a running `SUM`.
+
+Return all clusters containing `event_count >= 3`:
+
+- `session_id`
+- `session_start`
+- `session_end`
+- `event_count`
+- `max_magnitude`
+
+Order by `event_count DESC, session_start ASC`.

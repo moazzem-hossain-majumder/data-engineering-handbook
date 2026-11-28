@@ -1,0 +1,273 @@
+---
+title: Type Hints, Coercion Boundaries, and Dataclasses
+description: Replace fragile untyped dictionaries with Python type annotations, boundary validation, and frozen dataclasses to catch schema drift before loading data.
+track: foundations
+module: python-for-data
+moduleNumber: 3
+order: 2
+difficulty: beginner
+estimatedMinutes: 20
+prerequisites: ['virtual-envs-and-uv']
+tags:
+  - python
+  - typing
+  - dataclasses
+  - validation
+  - schema
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+External APIs and CSV exports routinely deliver `"42"` as a string, `"NA"` instead of `null`, or unexpected booleans inside numeric fields. When pipeline code passes around raw `dict[str, Any]` objects without boundary validation, those bad values travel across three transformation steps before raising an obscure `TypeError` deep inside a warehouse loader or silently corrupting aggregations. Explicit types and dataclasses push failures to the edge of your pipeline where broken records can be inspected or routed cleanly.
+
+## Core idea
+
+Python uses gradual static typing (PEP 484): annotations such as `amount_cents: int`, `pickup_at: datetime | None`, and `list[OrderEvent]` tell static type checkers (`mypy`, `pyright`) and editors what shapes functions expect. However, Python does not enforce type hints at runtime. Annotating `def load(x: int)` will not reject `"hello"` when JSON arrives over HTTP.
+
+Because type annotations are erased at runtime, reliable data pipelines validate and coerce inputs once at the ingestion boundary, converting raw strings and nested dicts into strongly typed `@dataclass(frozen=True, slots=True)` domain records:
+
+```mermaid
+flowchart LR
+  Raw["Raw JSON or CSV dict"] -->|"Boundary Coercion"| Check{"Valid types?"}
+  Check -->|"Yes"| DC["OrderEvent (frozen dataclass)"]
+  Check -->|"No"| DLQ["Rejected record + error reason"]
+  DC -->|"Typed pipeline steps"| Sink["Parquet or Warehouse Sink"]
+```
+
+Using `@dataclass(frozen=True, slots=True)` provides concrete benefits over plain dictionaries:
+
+- **Immutability (`frozen=True`):** Prevents downstream functions from mutating fields in place, eliminating subtle order-dependent bugs and making records hashable when all fields are hashable.
+- **Memory efficiency (`slots=True`):** Eliminates per-instance `__dict__` hash tables, cutting memory overhead significantly when buffering tens of thousands of event objects.
+- **Explicit schema:** Misspelling `event.amout_cents` fails immediately with `AttributeError` and static analysis errors rather than silently returning `None` or inserting a stray dictionary key.
+
+When writing boundary validators manually (or using libraries like Pydantic), watch out for Python's numeric gotchas: `bool` is a subclass of `int`, so `isinstance(True, int)` evaluates to `True`, and `float("nan")` or `float("inf")` parses without raising `ValueError` unless checked with `math.isfinite()`.
+
+## Worked example
+
+Consider ingesting raw order JSON records where `amount_cents` must be a positive integer (never a boolean), `currency` defaults to `"USD"`, and whitespace or bad types must route to a structured rejection list instead of crashing the batch:
+
+```python
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True, slots=True)
+class OrderEvent:
+    order_id: str
+    user_id: str
+    amount_cents: int
+    currency: str = "USD"
+
+
+def parse_order_events(
+    raw_records: list[dict[str, object]],
+) -> tuple[list[OrderEvent], list[dict[str, object]]]:
+    valid: list[OrderEvent] = []
+    rejected: list[dict[str, object]] = []
+
+    for rec in raw_records:
+        order_id = rec.get("order_id")
+        user_id = rec.get("user_id")
+        amount = rec.get("amount_cents")
+        currency = rec.get("currency", "USD")
+
+        if not isinstance(order_id, str) or not order_id.strip():
+            rejected.append({**rec, "error": "order_id must be a non-empty string"})
+            continue
+        if not isinstance(user_id, str) or not user_id.strip():
+            rejected.append({**rec, "error": "user_id must be a non-empty string"})
+            continue
+        if isinstance(amount, bool) or not isinstance(amount, int) or not (amount > 0):
+            rejected.append({**rec, "error": "amount_cents must be a positive integer"})
+            continue
+        if not isinstance(currency, str) or len(currency.strip()) != 3:
+            rejected.append({**rec, "error": "currency must be a 3-letter code"})
+            continue
+
+        valid.append(
+            OrderEvent(
+                order_id=order_id.strip(),
+                user_id=user_id.strip(),
+                amount_cents=amount,
+                currency=currency.strip().upper(),
+            )
+        )
+
+    return valid, rejected
+```
+
+Key lines explained:
+
+- `@dataclass(frozen=True, slots=True)`: freezes field reassignment after instantiation and eliminates per-instance attribute dictionaries, reducing memory pressure when validating large micro-batches.
+- `isinstance(amount, bool) or not isinstance(amount, int)`: explicitly blocks Python's `bool`-is-an-`int` inheritance behavior before checking positivity.
+- `{**rec, "error": ...}`: creates a fresh dictionary copy for the rejection list so the caller's original payload buffer stays unmodified.
+
+Once `parse_order_events` returns `(valid, rejected)`, every downstream aggregator can read `ev.amount_cents` and `ev.currency` with full static type safety and zero defensive `.get()` checks. You can also compare expected column schemas against incoming payload schemas before parsing starts so additive columns pass safely while missing columns or incompatible type changes trigger alerts before loading starts.
+
+## Common mistakes
+
+- **Assuming annotations validate runtime data:** Symptom: adding `def ingest(rows: list[int])` still lets strings or `None` enter downstream SQL builders without error until SQLite or DuckDB rejects the batch. Fix: run explicit parsing and validation functions at ingestion boundaries.
+- **Using mutable default values in dataclasses:** Symptom: declaring `tags: list[str] = []` raises `ValueError: mutable default` (or in standard classes leaks items across every instance). Fix: use `field(default_factory=list)` or immutable tuples (`tuple[str, ...] = ()`).
+- **Forgetting `bool` subclasses `int`:** Symptom: `isinstance(True, int)` passes an integer check and silently stores `1` in an amount or count column. Fix: always check `not isinstance(val, bool) and isinstance(val, int)`.
+- **Allowing `NaN` or `Inf` floats into JSON/SQL sinks:** Symptom: `float("nan")` succeeds during CSV parsing, then crashes strict JSON serialization or skews averages. Fix: validate every parsed float with `math.isfinite(val)`.
+- **Mutating input dictionaries in place:** Symptom: attaching `"error"` directly onto `rec` corrupts upstream caches or replay buffers. Fix: build a shallow copy (`{**rec, "error": msg}` or `dict(rec)`) for rejected records.
+
+## Practice
+
+Put type coercion, frozen dataclass validation, and schema drift checks to work in these interactive Python drills:
+
+- <a href={withBase('/problems/py-03-dataclass-event-validator/')}>Validate Order Events with a Frozen Dataclass</a>: turn raw event dictionaries into frozen `OrderEvent` instances and reject
+  malformed inputs cleanly.
+- <a href={withBase('/problems/py-04-type-coercion-pipeline/')}>Coerce String Payloads to Typed Schema Columns</a>: parse string values into `int`, `float`, `bool`, and `str` while converting null
+  sentinels to `None`.
+- <a href={withBase('/problems/py-24-schema-drift-detector/')}>Detect Breaking vs Additive Schema Drift</a>: compare expected and observed column-to-type schemas to flag breaking changes.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="py-typing-and-dataclasses"
+  questions={[
+    {
+      id: 'q1-runtime-hints',
+      prompt: 'What happens at runtime if an untyped JSON dictionary passes a string into a function parameter annotated as count: int?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Python automatically raises a TypeError before entering the function body.',
+          explanation: 'Python stores type hints as metadata and does not enforce them automatically during normal calls.',
+        },
+        {
+          label: 'B',
+          text: 'Python executes the function with the string unless explicit validation or a runtime validator library runs.',
+          explanation: 'Static type checkers inspect hints ahead of time, so ingestion entrypoints still require explicit runtime checks or coercion.',
+        },
+        {
+          label: 'C',
+          text: 'Python implicitly casts numeric strings like "42" into int.',
+          explanation: 'Python never casts values implicitly based on type annotations.',
+        },
+        {
+          label: 'D',
+          text: 'The interpreter strips the function from the module at import time.',
+          explanation: 'Type annotations have no effect on module registration or execution unless inspected manually.',
+        },
+      ],
+    },
+    {
+      id: 'q2-bool-int',
+      prompt: 'Why does isinstance(True, int) return True in Python validation code?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'JSON decoders convert integers to booleans automatically.',
+          explanation: 'JSON keeps true/false and numbers distinct; the behavior comes from Python inheritance.',
+        },
+        {
+          label: 'B',
+          text: 'Dataclasses coerce booleans to integers when frozen=True is set.',
+          explanation: 'Dataclass frozen mode prevents attribute reassignment and does not cast field types.',
+        },
+        {
+          label: 'C',
+          text: 'In Python, bool is a subclass of int, so integer type checks must explicitly exclude bool.',
+          explanation: 'Because bool inherits from int, checking isinstance(val, int) alone accepts True and False as 1 and 0.',
+        },
+        {
+          label: 'D',
+          text: 'Only floats exclude booleans under isinstance.',
+          explanation: 'isinstance(True, float) is False because bool inherits from int, not float.',
+        },
+      ],
+    },
+    {
+      id: 'q3-frozen-slots',
+      prompt: 'What advantage do frozen=True and slots=True provide on high-volume record dataclasses?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'frozen=True prevents accidental mutation after validation, and slots=True cuts per-object memory by omitting __dict__.',
+          explanation: 'Immutability protects pipeline invariants and slots avoid allocating a dictionary for every single row object.',
+        },
+        {
+          label: 'B',
+          text: 'frozen=True automatically serializes objects to Parquet.',
+          explanation: 'Parquet writing requires explicit conversion via pyarrow, polars, or pandas.',
+        },
+        {
+          label: 'C',
+          text: 'slots=True converts all string fields to SQL VARCHAR types.',
+          explanation: 'slots=True is purely a Python object memory layout optimization.',
+        },
+        {
+          label: 'D',
+          text: 'frozen=True disables equality comparisons between two instances.',
+          explanation: 'frozen=True preserves value equality and additionally makes instances hashable when fields are hashable.',
+        },
+      ],
+    },
+    {
+      id: 'q4-mutable-default',
+      prompt: 'How do you safely declare a default empty list attribute on a Python dataclass?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'items: list[str] = []',
+          explanation: 'Dataclasses reject mutable literal defaults like [] with a ValueError at class definition time.',
+        },
+        {
+          label: 'B',
+          text: 'items: list[str] = list',
+          explanation: 'Assigning the type object list sets the attribute default to the class itself rather than calling it.',
+        },
+        {
+          label: 'C',
+          text: 'items: list[str] = ()',
+          explanation: 'An empty tuple mismatches the list[str] type and provides a tuple rather than a list.',
+        },
+        {
+          label: 'D',
+          text: 'items: list[str] = field(default_factory=list)',
+          explanation: 'default_factory invokes list() cleanly for each new instance so records never share mutable list state.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (type hints are not enforced at runtime), 2-C (bool subclasses int), 3-A (frozen prevents mutation and slots cuts
+    memory), 4-D (use field(default_factory=list)).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Python Official Docs: dataclasses',
+      url: 'https://docs.python.org/3/library/dataclasses.html',
+      note: 'Full reference on frozen, slots, field(default_factory=...), and immutability patterns.',
+    },
+    {
+      title: 'Python Official Docs: typing',
+      url: 'https://docs.python.org/3/library/typing.html',
+      note: 'Reference for union types, Protocol, TypedDict, TypeVar, and generic collections.',
+    },
+    {
+      title: 'josephmachado/python_essentials_for_data_engineers',
+      url: 'https://github.com/josephmachado/python_essentials_for_data_engineers',
+      note: 'Applied data engineering examples demonstrating clean Python interfaces and typing.',
+    },
+  ]}
+/>

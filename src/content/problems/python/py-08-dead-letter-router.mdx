@@ -1,0 +1,91 @@
+---
+id: py-08-dead-letter-router
+title: Route Failing Records to a Dead-Letter Queue
+type: python
+difficulty: intermediate
+module: python-for-data
+tags:
+  - error-handling
+  - dlq
+  - ingestion
+  - routing
+prompt: Implement route_records(records, transform) to apply a transform function to each record, collecting transformed results and structured dead-letter error entries for failures.
+starterCode: |
+  from typing import Callable, Iterable, TypeVar
+
+  T = TypeVar("T")
+  U = TypeVar("U")
+
+
+  def route_records(
+      records: Iterable[T],
+      transform: Callable[[T], U],
+  ) -> tuple[list[U], list[dict[str, object]]]:
+      # Apply transform(rec) per record; capture Exception details into dead_letters
+      raise NotImplementedError
+hints:
+  - 'Iterate with enumerate(records) so single-pass generators work and every dead-letter entry carries its 0-based index.'
+  - 'Catch Exception (never BaseException) around transform(rec) so KeyboardInterrupt or SystemExit are not swallowed.'
+  - 'Store {"index": idx, "record": rec, "error_type": type(exc).__name__, "error_message": str(exc)} on failure.'
+solution: |
+  from typing import Callable, Iterable, TypeVar
+
+  T = TypeVar("T")
+  U = TypeVar("U")
+
+
+  def route_records(
+      records: Iterable[T],
+      transform: Callable[[T], U],
+  ) -> tuple[list[U], list[dict[str, object]]]:
+      successes: list[U] = []
+      dead_letters: list[dict[str, object]] = []
+
+      for idx, rec in enumerate(records):
+          try:
+              successes.append(transform(rec))
+          except Exception as exc:
+              dead_letters.append(
+                  {
+                      "index": idx,
+                      "record": rec,
+                      "error_type": type(exc).__name__,
+                      "error_message": str(exc),
+                  }
+              )
+
+      return successes, dead_letters
+tests: |
+  def test_routes_successes_and_captures_dead_letters():
+      def parse_row(row: dict) -> dict:
+          return {"id": row["id"], "amount": float(row["amount"])}
+
+      stream = (r for r in [
+          {"id": 1, "amount": "12.5"},
+          {"id": 2, "amount": "bad"},
+          {"amount": "3.0"},
+          {"id": 4, "amount": "99.0"},
+      ])
+      ok, dlq = route_records(stream, parse_row)
+      assert ok == [{"id": 1, "amount": 12.5}, {"id": 4, "amount": 99.0}]
+      assert len(dlq) == 2
+      assert dlq[0]["index"] == 1
+      assert dlq[0]["error_type"] == "ValueError"
+      assert dlq[1]["index"] == 2
+      assert dlq[1]["error_type"] == "KeyError"
+
+  def test_all_valid_produces_empty_dlq():
+      ok, dlq = route_records([1, 2, 3], lambda x: x * 10)
+      assert ok == [10, 20, 30]
+      assert dlq == []
+explanation: Wrapping per-record transformations with narrowed Exception handling isolates poison-pill rows without halting the healthy batch.
+---
+
+Implement `route_records(records: Iterable[T], transform: Callable[[T], U]) -> tuple[list[U], list[dict[str, object]]]`.
+
+Requirements:
+
+- Consume `records` (which may be a generator) with 0-based `index`.
+- Call `transform(record)` on each item and append successful outputs to `good_records`.
+- When `transform` raises an `Exception`, append a dict with keys `"index"`, `"record"`, `"error_type"` (`type(exc).__name__`), and `"error_message"` (`str(exc)`) to `dead_letters`, then continue processing.
+- Return `(good_records, dead_letters)`.

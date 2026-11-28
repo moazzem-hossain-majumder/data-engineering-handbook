@@ -1,0 +1,56 @@
+---
+id: sql-03-is-distinct-from-payment
+title: Filter Non-Card Payments Safely with IS DISTINCT FROM
+type: sql
+difficulty: beginner
+module: sql-in-depth
+tags:
+  - nulls
+  - filtering
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+prompt: 'Summarize non-card trips in nyc_yellow_taxi where payment_type IS DISTINCT FROM 1. Return payment_type, trip_count, and total_revenue (SUM of total_amount rounded to 2 decimal places), ordered by payment_type ascending.'
+starterCode: |
+  SELECT
+    payment_type,
+    COUNT(*) AS trip_count
+  FROM nyc_yellow_taxi
+  -- Filter payment_type IS DISTINCT FROM 1 and add total_revenue
+  GROUP BY payment_type
+  ORDER BY payment_type ASC;
+hints:
+  - 'Use WHERE payment_type IS DISTINCT FROM 1 instead of != 1 so NULL values would also be retained safely.'
+  - 'Compute ROUND(SUM(total_amount), 2) AS total_revenue.'
+  - 'Group by payment_type and order by payment_type ASC.'
+expectedQuery: |
+  SELECT
+    payment_type,
+    COUNT(*) AS trip_count,
+    ROUND(SUM(total_amount), 2) AS total_revenue
+  FROM nyc_yellow_taxi
+  WHERE payment_type IS DISTINCT FROM 1
+  GROUP BY payment_type
+  ORDER BY payment_type ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    payment_type,
+    COUNT(*) AS trip_count,
+    ROUND(SUM(total_amount), 2) AS total_revenue
+  FROM nyc_yellow_taxi
+  WHERE payment_type IS DISTINCT FROM 1
+  GROUP BY payment_type
+  ORDER BY payment_type ASC;
+explanation: Unlike != 1 which evaluates to UNKNOWN on NULL rows and drops them in WHERE, IS DISTINCT FROM 1 treats NULL as distinct from 1 and evaluates to TRUE.
+---
+
+Filter `nyc_yellow_taxi` to every trip whose `payment_type` is not credit card (`1`), using NULL-safe comparison (`payment_type IS DISTINCT FROM 1`).
+
+Return three columns grouped by `payment_type`:
+
+- `payment_type`
+- `trip_count`
+- `total_revenue` (`ROUND(SUM(total_amount), 2)`)
+
+Order by `payment_type` ascending.

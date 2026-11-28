@@ -100,35 +100,35 @@ export const MODULES: ModuleSpec[] = [
       {
         slug: 'grep-and-ripgrep',
         title: 'Filtering Logs with grep and Exit Statuses',
-        available: false,
+        available: true,
         estimatedMinutes: 15,
         difficulty: 'beginner',
       },
       {
         slug: 'awk-and-sed',
         title: 'Field Extraction and Cleaning with awk and sed',
-        available: false,
+        available: true,
         estimatedMinutes: 20,
         difficulty: 'beginner',
       },
       {
         slug: 'jq-json-pipelines',
         title: 'Reshaping API JSON Payloads with jq',
-        available: false,
+        available: true,
         estimatedMinutes: 20,
         difficulty: 'beginner',
       },
       {
         slug: 'permissions-env-ssh',
         title: 'File Permissions, Environment Variables, and SSH',
-        available: false,
+        available: true,
         estimatedMinutes: 15,
         difficulty: 'beginner',
       },
       {
         slug: 'cron-and-process-hygiene',
         title: 'Scheduling with cron and Safe Lockfiles',
-        available: false,
+        available: true,
         estimatedMinutes: 15,
         difficulty: 'intermediate',
       },
@@ -158,7 +158,7 @@ export const MODULES: ModuleSpec[] = [
     trackSlug: 'foundations',
     prerequisites: ['Module 1', 'Module 2'],
     targetLessons: 8,
-    targetProblems: 25,
+    targetProblems: 26,
     summary:
       'Write typed, testable Python ingestion scripts with streaming generators, backoff retries, and clean packaging.',
     topics: ['typing & uv', 'logging & config', 'generators', 'pagination & retries', 'pytest'],
@@ -173,7 +173,7 @@ export const MODULES: ModuleSpec[] = [
     trackSlug: 'foundations',
     prerequisites: [],
     targetLessons: 9,
-    targetProblems: 60,
+    targetProblems: 62,
     summary:
       'Master analytical SQL in DuckDB: window frames, recursive CTEs, anti-joins, sessionization, deduplication, and EXPLAIN plans.',
     topics: [

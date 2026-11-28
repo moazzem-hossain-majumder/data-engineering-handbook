@@ -12,7 +12,14 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 PROBLEMS_DIR = ROOT / "src" / "content" / "problems"
+LESSONS_DIR = ROOT / "src" / "content" / "lessons"
 DATA_DIR = ROOT / "public" / "data"
+DATASETS = [
+    "nyc_yellow_taxi",
+    "nyc_taxi_zones",
+    "usgs_earthquakes",
+    "open_meteo_weather",
+]
 
 
 def parse_mdx_frontmatter(path: Path) -> dict:
@@ -36,6 +43,23 @@ def register_duckdb_views(con: duckdb.DuckDBPyConnection, datasets: list[str]) -
         )
 
 
+def normalize_cell(val: object) -> tuple:
+    """Normalize DuckDB values into comparable canonical keys matching sqlGrader tolerance."""
+    if val is None:
+        return ("null", "")
+    if isinstance(val, bool):
+        return ("bool", val)
+    if isinstance(val, (int, float)):
+        return ("num", round(float(val), 6))
+    return ("str", str(val).strip())
+
+
+def canonical_rows(cols: list[str], rows: list[tuple], order_matters: bool) -> list[tuple]:
+    col_order = sorted(range(len(cols)), key=lambda i: cols[i])
+    projected = [tuple(normalize_cell(row[i]) for i in col_order) for row in rows]
+    return projected if order_matters else sorted(projected)
+
+
 def verify_sql_problem(path: Path, data: dict) -> None:
     datasets = list(data.get("datasets") or [])
     if data.get("dataset"):
@@ -46,6 +70,7 @@ def verify_sql_problem(path: Path, data: dict) -> None:
     if not expected_query or not solution_query:
         raise ValueError(f"{path}: SQL problem missing expectedQuery or solution")
 
+    order_matters = bool(data.get("orderByMatters", False))
     con = duckdb.connect()
     try:
         register_duckdb_views(con, datasets)
@@ -57,13 +82,17 @@ def verify_sql_problem(path: Path, data: dict) -> None:
         sol_cols = [desc[0].lower() for desc in sol_rel.description]
         sol_rows = sol_rel.fetchall()
 
-        if set(exp_cols) != set(sol_cols):
+        if len(exp_rows) == 0:
+            raise AssertionError(f"{path}: expectedQuery returned 0 rows")
+        if sorted(exp_cols) != sorted(sol_cols):
             raise AssertionError(
                 f"{path}: column mismatch expected={exp_cols}, solution={sol_cols}"
             )
-        if len(exp_rows) != len(sol_rows):
+        if canonical_rows(exp_cols, exp_rows, order_matters) != canonical_rows(
+            sol_cols, sol_rows, order_matters
+        ):
             raise AssertionError(
-                f"{path}: row count mismatch expected={len(exp_rows)}, solution={len(sol_rows)}"
+                f"{path}: row values differ between expectedQuery ({len(exp_rows)} rows) and solution ({len(sol_rows)} rows)"
             )
     finally:
         con.close()
@@ -88,6 +117,41 @@ def verify_python_problem(path: Path, data: dict) -> None:
         fn()
 
 
+def verify_lesson_worked_examples() -> tuple[int, int]:
+    """Execute runnable SQL and Python blocks in lesson Worked example sections."""
+    sql_blocks = 0
+    py_blocks = 0
+    con = duckdb.connect()
+    try:
+        register_duckdb_views(con, DATASETS)
+        for lp in sorted(LESSONS_DIR.rglob("*.mdx")):
+            txt = lp.read_text(encoding="utf-8")
+            m = re.search(
+                r"## Worked example\r?\n([\s\S]*?)\r?\n## Common mistakes", txt
+            )
+            if not m:
+                continue
+            blocks = re.findall(r"```(\w+)\r?\n([\s\S]*?)\r?\n```", m.group(1))
+            if lp.parent.name == "sql-in-depth":
+                for lang, code in blocks:
+                    if lang == "sql":
+                        rows = con.execute(code).fetchall()
+                        if len(rows) == 0:
+                            raise AssertionError(
+                                f"{lp}: worked example SQL block returned 0 rows"
+                            )
+                        sql_blocks += 1
+            elif lp.parent.name == "python-for-data":
+                for lang, code in blocks:
+                    if lang == "python":
+                        ns: dict = {"__name__": "__main__"}
+                        exec(compile(code, lp.name, "exec"), ns, ns)
+                        py_blocks += 1
+    finally:
+        con.close()
+    return sql_blocks, py_blocks
+
+
 def main() -> None:
     if not PROBLEMS_DIR.exists():
         print("No problems directory found.")
@@ -107,8 +171,11 @@ def main() -> None:
             verify_python_problem(mdx, data)
             py_count += 1
 
+    lesson_sql, lesson_py = verify_lesson_worked_examples()
     print(
-        f"Verified code execution cleanly: {sql_count} SQL problem(s) in DuckDB, {py_count} Python problem(s) in Python."
+        f"Verified code execution cleanly: {sql_count} SQL problem(s), "
+        f"{py_count} Python problem(s), {lesson_sql} lesson SQL block(s), "
+        f"{lesson_py} lesson Python block(s)."
     )
 
 

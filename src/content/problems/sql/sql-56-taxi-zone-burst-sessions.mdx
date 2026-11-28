@@ -1,0 +1,119 @@
+---
+id: sql-56-taxi-zone-burst-sessions
+title: JFK Airport Pickup Burst Sessions
+type: sql
+difficulty: advanced
+module: sql-in-depth
+tags:
+  - sessionization
+  - window-functions
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+prompt: 'Sessionize all January 2024 pickups at JFK Airport (pu_location_id = 132) in nyc_yellow_taxi, ordered by pickup_at ASC, dropoff_at ASC, do_location_id ASC, total_amount ASC. Start a new session whenever the gap from the prior pickup_at exceeds 900 seconds (15 minutes), assigning session_id via running SUM. Return burst sessions with trip_count >= 8: session_id, session_start, session_end, trip_count, and total_revenue (ROUND(SUM(total_amount), 2)), ordered by trip_count DESC, session_start ASC.'
+starterCode: |
+  WITH jfk_ordered AS (
+    SELECT
+      pickup_at,
+      dropoff_at,
+      do_location_id,
+      total_amount,
+      DATE_DIFF(
+        'second',
+        LAG(pickup_at) OVER (
+          ORDER BY pickup_at ASC, dropoff_at ASC, do_location_id ASC, total_amount ASC
+        ),
+        pickup_at
+      ) AS gap_seconds
+    FROM nyc_yellow_taxi
+    WHERE pu_location_id = 132
+  )
+  -- Assign session_id using gap_seconds > 900, aggregate, and keep HAVING COUNT(*) >= 8
+  SELECT * FROM jfk_ordered LIMIT 10;
+hints:
+  - 'Compute session_id = SUM(CASE WHEN gap_seconds IS NULL OR gap_seconds > 900 THEN 1 ELSE 0 END) OVER (ORDER BY pickup_at ASC, dropoff_at ASC, do_location_id ASC, total_amount ASC).'
+  - 'Group by session_id and compute MIN(pickup_at) AS session_start, MAX(pickup_at) AS session_end, COUNT(*) AS trip_count, ROUND(SUM(total_amount), 2) AS total_revenue.'
+  - 'Filter HAVING COUNT(*) >= 8 and sort by trip_count DESC, session_start ASC.'
+expectedQuery: |
+  WITH jfk_ordered AS (
+    SELECT
+      pickup_at,
+      dropoff_at,
+      do_location_id,
+      total_amount,
+      DATE_DIFF(
+        'second',
+        LAG(pickup_at) OVER (
+          ORDER BY pickup_at ASC, dropoff_at ASC, do_location_id ASC, total_amount ASC
+        ),
+        pickup_at
+      ) AS gap_seconds
+    FROM nyc_yellow_taxi
+    WHERE pu_location_id = 132
+  ),
+  sessioned AS (
+    SELECT
+      pickup_at,
+      total_amount,
+      SUM(CASE WHEN gap_seconds IS NULL OR gap_seconds > 900 THEN 1 ELSE 0 END) OVER (
+        ORDER BY pickup_at ASC, dropoff_at ASC, do_location_id ASC, total_amount ASC
+      ) AS session_id
+    FROM jfk_ordered
+  )
+  SELECT
+    session_id,
+    MIN(pickup_at) AS session_start,
+    MAX(pickup_at) AS session_end,
+    COUNT(*) AS trip_count,
+    ROUND(SUM(total_amount), 2) AS total_revenue
+  FROM sessioned
+  GROUP BY session_id
+  HAVING COUNT(*) >= 8
+  ORDER BY trip_count DESC, session_start ASC;
+orderByMatters: true
+solution: |
+  WITH jfk_ordered AS (
+    SELECT
+      pickup_at,
+      dropoff_at,
+      do_location_id,
+      total_amount,
+      DATE_DIFF(
+        'second',
+        LAG(pickup_at) OVER (
+          ORDER BY pickup_at ASC, dropoff_at ASC, do_location_id ASC, total_amount ASC
+        ),
+        pickup_at
+      ) AS gap_seconds
+    FROM nyc_yellow_taxi
+    WHERE pu_location_id = 132
+  ),
+  sessioned AS (
+    SELECT
+      pickup_at,
+      total_amount,
+      SUM(CASE WHEN gap_seconds IS NULL OR gap_seconds > 900 THEN 1 ELSE 0 END) OVER (
+        ORDER BY pickup_at ASC, dropoff_at ASC, do_location_id ASC, total_amount ASC
+      ) AS session_id
+    FROM jfk_ordered
+  )
+  SELECT
+    session_id,
+    MIN(pickup_at) AS session_start,
+    MAX(pickup_at) AS session_end,
+    COUNT(*) AS trip_count,
+    ROUND(SUM(total_amount), 2) AS total_revenue
+  FROM sessioned
+  GROUP BY session_id
+  HAVING COUNT(*) >= 8
+  ORDER BY trip_count DESC, session_start ASC;
+explanation: Sessionizing airport pickups with a 15-minute inactivity threshold highlights concentrated arrival waves and their cumulative fare volume.
+---
+
+Sessionize JFK Airport pickups (`pu_location_id = 132`) across January 2024 in `nyc_yellow_taxi`.
+
+1. Order chronologically by `pickup_at ASC, dropoff_at ASC, do_location_id ASC, total_amount ASC` and compute `gap_seconds` via `LAG(pickup_at)`.
+2. Assign `session_id` via cumulative `SUM(CASE WHEN gap_seconds IS NULL OR gap_seconds > 900 THEN 1 ELSE 0 END)` over the same ordering.
+3. Aggregate by `session_id` and keep burst sessions with `trip_count >= 8`.
+
+Return `session_id`, `session_start`, `session_end`, `trip_count`, and `total_revenue` (`ROUND(SUM(total_amount), 2)`), ordered by `trip_count DESC, session_start ASC`.

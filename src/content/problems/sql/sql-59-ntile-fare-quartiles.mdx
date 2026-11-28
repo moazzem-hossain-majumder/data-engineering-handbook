@@ -1,0 +1,81 @@
+---
+id: sql-59-ntile-fare-quartiles
+title: Bucket Taxi Trips into Fare Quartiles with NTILE
+type: sql
+difficulty: intermediate
+module: sql-in-depth
+tags:
+  - window-functions
+  - ntile
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+prompt: 'Assign each trip in nyc_yellow_taxi to one of 4 quartiles using NTILE(4) OVER (ORDER BY fare_amount ASC, pickup_at ASC, dropoff_at ASC, pu_location_id ASC, do_location_id ASC) AS fare_quartile, then summarize each quartile: fare_quartile, trip_count, min_fare (ROUND(MIN(fare_amount), 2)), max_fare (ROUND(MAX(fare_amount), 2)), and avg_fare (ROUND(AVG(fare_amount), 2)). Order by fare_quartile ascending.'
+starterCode: |
+  WITH quartiled AS (
+    SELECT
+      fare_amount
+      -- Add NTILE(4) OVER (ORDER BY fare_amount ASC, pickup_at ASC, dropoff_at ASC, pu_location_id ASC, do_location_id ASC) AS fare_quartile
+    FROM nyc_yellow_taxi
+  )
+  SELECT
+    fare_quartile,
+    COUNT(*) AS trip_count
+  FROM quartiled
+  GROUP BY fare_quartile
+  ORDER BY fare_quartile ASC;
+hints:
+  - 'Compute NTILE(4) OVER (ORDER BY fare_amount ASC, pickup_at ASC, dropoff_at ASC, pu_location_id ASC, do_location_id ASC) AS fare_quartile inside a CTE.'
+  - 'Group the outer query by fare_quartile.'
+  - 'Compute COUNT(*), ROUND(MIN(fare_amount), 2), ROUND(MAX(fare_amount), 2), and ROUND(AVG(fare_amount), 2), ordered by fare_quartile ASC.'
+expectedQuery: |
+  WITH quartiled AS (
+    SELECT
+      fare_amount,
+      NTILE(4) OVER (
+        ORDER BY fare_amount ASC, pickup_at ASC, dropoff_at ASC, pu_location_id ASC, do_location_id ASC
+      ) AS fare_quartile
+    FROM nyc_yellow_taxi
+  )
+  SELECT
+    fare_quartile,
+    COUNT(*) AS trip_count,
+    ROUND(MIN(fare_amount), 2) AS min_fare,
+    ROUND(MAX(fare_amount), 2) AS max_fare,
+    ROUND(AVG(fare_amount), 2) AS avg_fare
+  FROM quartiled
+  GROUP BY fare_quartile
+  ORDER BY fare_quartile ASC;
+orderByMatters: true
+solution: |
+  WITH quartiled AS (
+    SELECT
+      fare_amount,
+      NTILE(4) OVER (
+        ORDER BY fare_amount ASC, pickup_at ASC, dropoff_at ASC, pu_location_id ASC, do_location_id ASC
+      ) AS fare_quartile
+    FROM nyc_yellow_taxi
+  )
+  SELECT
+    fare_quartile,
+    COUNT(*) AS trip_count,
+    ROUND(MIN(fare_amount), 2) AS min_fare,
+    ROUND(MAX(fare_amount), 2) AS max_fare,
+    ROUND(AVG(fare_amount), 2) AS avg_fare
+  FROM quartiled
+  GROUP BY fare_quartile
+  ORDER BY fare_quartile ASC;
+explanation: NTILE(4) splits ordered rows into four nearly equal-sized buckets (9,870 / 9,870 / 9,869 / 9,869 rows), exposing the heavy right skew of fare_amount in quartile 4.
+---
+
+Use `NTILE(4)` over `nyc_yellow_taxi` (`ORDER BY fare_amount ASC, pickup_at ASC, dropoff_at ASC, pu_location_id ASC, do_location_id ASC`) to partition all 39,478 trips into four `fare_quartile` buckets.
+
+Group by `fare_quartile` and return:
+
+- `fare_quartile`
+- `trip_count`
+- `min_fare` (`ROUND(MIN(fare_amount), 2)`)
+- `max_fare` (`ROUND(MAX(fare_amount), 2)`)
+- `avg_fare` (`ROUND(AVG(fare_amount), 2)`)
+
+Order by `fare_quartile` ascending.

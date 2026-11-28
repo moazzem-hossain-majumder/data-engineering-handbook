@@ -1,0 +1,84 @@
+---
+id: sql-52-weather-warm-streak-25c
+title: Consecutive Warm-Day Streaks (25C or Higher)
+type: sql
+difficulty: advanced
+module: sql-in-depth
+tags:
+  - gaps-and-islands
+  - window-functions
+  - weather
+datasets:
+  - open_meteo_weather
+prompt: 'Identify consecutive warm-day islands in open_meteo_weather where temp_max_c >= 25.0 for at least 3 consecutive days. Return city, streak_start, streak_end, streak_days, and peak_temp_c (MAX(temp_max_c)), ordered by streak_days DESC, city ASC, streak_start ASC.'
+starterCode: |
+  WITH warm_days AS (
+    SELECT
+      city,
+      obs_date,
+      temp_max_c,
+      ROW_NUMBER() OVER (PARTITION BY city ORDER BY obs_date ASC) AS rn
+    FROM open_meteo_weather
+    WHERE temp_max_c >= 25.0
+  )
+  -- Group islands and filter HAVING COUNT(*) >= 3
+  SELECT * FROM warm_days LIMIT 10;
+hints:
+  - 'Use obs_date - CAST(rn AS INT) as the island grouping key alongside city.'
+  - 'Compute MIN(obs_date) AS streak_start, MAX(obs_date) AS streak_end, COUNT(*) AS streak_days, and MAX(temp_max_c) AS peak_temp_c.'
+  - 'Filter HAVING COUNT(*) >= 3 and order by streak_days DESC, city ASC, streak_start ASC.'
+expectedQuery: |
+  WITH warm_days AS (
+    SELECT
+      city,
+      obs_date,
+      temp_max_c,
+      ROW_NUMBER() OVER (PARTITION BY city ORDER BY obs_date ASC) AS rn
+    FROM open_meteo_weather
+    WHERE temp_max_c >= 25.0
+  )
+  SELECT
+    city,
+    MIN(obs_date) AS streak_start,
+    MAX(obs_date) AS streak_end,
+    COUNT(*) AS streak_days,
+    MAX(temp_max_c) AS peak_temp_c
+  FROM warm_days
+  GROUP BY city, obs_date - CAST(rn AS INT)
+  HAVING COUNT(*) >= 3
+  ORDER BY streak_days DESC, city ASC, streak_start ASC;
+orderByMatters: true
+solution: |
+  WITH warm_days AS (
+    SELECT
+      city,
+      obs_date,
+      temp_max_c,
+      ROW_NUMBER() OVER (PARTITION BY city ORDER BY obs_date ASC) AS rn
+    FROM open_meteo_weather
+    WHERE temp_max_c >= 25.0
+  )
+  SELECT
+    city,
+    MIN(obs_date) AS streak_start,
+    MAX(obs_date) AS streak_end,
+    COUNT(*) AS streak_days,
+    MAX(temp_max_c) AS peak_temp_c
+  FROM warm_days
+  GROUP BY city, obs_date - CAST(rn AS INT)
+  HAVING COUNT(*) >= 3
+  ORDER BY streak_days DESC, city ASC, streak_start ASC;
+explanation: Isolating threshold-crossing days before assigning ROW_NUMBER() reveals sustained summer heat spells and their peak temperatures across cities.
+---
+
+Filter `open_meteo_weather` to days with `temp_max_c >= 25.0` and identify all consecutive streaks of at least `3` days per `city`.
+
+Return:
+
+- `city`
+- `streak_start`
+- `streak_end`
+- `streak_days`
+- `peak_temp_c` (`MAX(temp_max_c)`)
+
+Order by `streak_days DESC, city ASC, streak_start ASC`.

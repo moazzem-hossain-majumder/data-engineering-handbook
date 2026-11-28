@@ -1,0 +1,72 @@
+---
+id: sql-34-dense-rank-hottest-days
+title: Top 3 Hottest Temperature Tiers per City
+type: sql
+difficulty: intermediate
+module: sql-in-depth
+tags:
+  - window-functions
+  - dense-rank
+  - weather
+datasets:
+  - open_meteo_weather
+prompt: 'For each city in open_meteo_weather, rank days by temp_max_c descending using DENSE_RANK() and return all days within the top 3 temperature ranks (temp_rank <= 3). Output city, obs_date, temp_max_c, and temp_rank, ordered by city ascending, temp_rank ascending, and obs_date ascending.'
+starterCode: |
+  SELECT
+    city,
+    obs_date,
+    temp_max_c
+  FROM open_meteo_weather
+  -- Compute DENSE_RANK() OVER (PARTITION BY city ORDER BY temp_max_c DESC) AS temp_rank and keep <= 3
+  ;
+hints:
+  - 'Compute DENSE_RANK() OVER (PARTITION BY city ORDER BY temp_max_c DESC) AS temp_rank inside a CTE or subquery.'
+  - 'Filter WHERE temp_rank <= 3 (or use QUALIFY).'
+  - 'Sort by city ASC, temp_rank ASC, obs_date ASC.'
+expectedQuery: |
+  WITH ranked_days AS (
+    SELECT
+      city,
+      obs_date,
+      temp_max_c,
+      DENSE_RANK() OVER (
+        PARTITION BY city
+        ORDER BY temp_max_c DESC
+      ) AS temp_rank
+    FROM open_meteo_weather
+  )
+  SELECT
+    city,
+    obs_date,
+    temp_max_c,
+    temp_rank
+  FROM ranked_days
+  WHERE temp_rank <= 3
+  ORDER BY city ASC, temp_rank ASC, obs_date ASC;
+orderByMatters: true
+solution: |
+  WITH ranked_days AS (
+    SELECT
+      city,
+      obs_date,
+      temp_max_c,
+      DENSE_RANK() OVER (
+        PARTITION BY city
+        ORDER BY temp_max_c DESC
+      ) AS temp_rank
+    FROM open_meteo_weather
+  )
+  SELECT
+    city,
+    obs_date,
+    temp_max_c,
+    temp_rank
+  FROM ranked_days
+  WHERE temp_rank <= 3
+  ORDER BY city ASC, temp_rank ASC, obs_date ASC;
+explanation: DENSE_RANK() retains every tied date sharing any of the top 3 peak temperatures per city instead of arbitrarily cutting off ties like ROW_NUMBER() would.
+---
+
+Use `DENSE_RANK() OVER (PARTITION BY city ORDER BY temp_max_c DESC)` on `open_meteo_weather` to find all days belonging to each city's top 3 hottest `temp_max_c` tiers (`temp_rank <= 3`).
+
+Return `city`, `obs_date`, `temp_max_c`, and `temp_rank`, ordered by `city` ascending, `temp_rank` ascending, and `obs_date` ascending.

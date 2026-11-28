@@ -1,0 +1,274 @@
+---
+title: Anti-Joins and Set Operations
+description: Find missing dimension keys safely using NOT EXISTS and LEFT JOIN anti-joins, avoid the NOT IN NULL trap, and compare tables with EXCEPT and INTERSECT.
+track: foundations
+module: sql-in-depth
+moduleNumber: 4
+order: 4
+difficulty: intermediate
+estimatedMinutes: 20
+prerequisites:
+  - filtering-joins-and-nulls
+tags:
+  - sql
+  - anti-join
+  - not-exists
+  - set-operations
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Every pipeline audit eventually asks a negative question: which taxi zones received zero pickups last month, which staging records never landed in production, or which locations appear as pickup points without ever seeing a dropoff? Answering "what is missing" breaks down quickly if you reach for `NOT IN`. A single `NULL` anywhere in a `NOT IN` subquery causes the entire query to return zero rows silently. Choosing `NOT EXISTS`, a `LEFT JOIN ... WHERE right.key IS NULL` anti-join, or relational `EXCEPT` turns silent bug magnets into deterministic set checks.
+
+## Core idea
+
+SQL offers three primary ways to express an anti-join (returning rows from `A` with no matching key in `B`), plus set algebra operators (`UNION`, `INTERSECT`, `EXCEPT`) that compare entire result sets:
+
+1. **`NOT EXISTS` (recommended default):** Evaluates to `TRUE` when the correlated subquery yields zero rows. It short-circuits on the first matching row in `B` and stays immune to `NULL` values inside `B` because `NULL = z.location_id` simply fails to match inside the subquery rather than poisoning the outer filter.
+2. **`LEFT JOIN ... WHERE b.key IS NULL`:** Joins `A` to `B` and keeps only padded rows where `B`'s join key is `NULL`. Watch out if `b.key` itself can legitimately contain `NULL`, though join keys are usually non-null primary keys.
+3. **`NOT IN (subquery)` (avoid on nullable columns):** Internally expands `x NOT IN (1, 2, NULL)` to `x <> 1 AND x <> 2 AND x <> NULL`. Because `x <> NULL` is `UNKNOWN`, the whole `AND` chain can never be `TRUE`, wiping out all results whenever `B` has even one `NULL`.
+
+Set operators work vertically on two queries sharing identical column counts and compatible types:
+
+- `UNION ALL` concatenates both inputs and preserves duplicates; `UNION` deduplicates.
+- `INTERSECT` returns distinct rows present in both inputs (`INTERSECT ALL` keeps multiset counts).
+- `EXCEPT` returns distinct rows present in the top query and absent from the bottom query. Unlike `NOT IN`, `EXCEPT` treats `NULL` values as equal for matching and deduplication (`IS NOT DISTINCT FROM` semantics).
+
+By default, ANSI set operators match columns positionally (first column of query A pairs with first column of query B, regardless of alias). DuckDB also offers `UNION BY NAME` and `EXCEPT BY NAME`, which match columns by column name instead of ordinal position when schemas drift slightly between tables. In cross-dialect pipelines, stick to explicit column lists in identical order so schema mismatches fail loudly at compile time rather than mixing columns silently.
+
+```mermaid
+flowchart LR
+  Zones["nyc_taxi_zones (265 zones)"] --> Anti["Anti-Join: NOT EXISTS / EXCEPT"]
+  Pickups["nyc_yellow_taxi pu_location_id (203 distinct)"] --> Anti
+  Anti -->|"265 - 203"| Missing["62 unvisited pickup zones"]
+```
+
+## Worked example
+
+First, identify NYC taxi zones in `nyc_taxi_zones` that recorded zero pickups in `nyc_yellow_taxi` using `NOT EXISTS`:
+
+```sql
+SELECT
+  z.location_id,
+  z.borough,
+  z.zone
+FROM nyc_taxi_zones z
+WHERE NOT EXISTS (
+  SELECT 1
+  FROM nyc_yellow_taxi t
+  WHERE t.pu_location_id = z.location_id
+)
+ORDER BY z.location_id
+LIMIT 5;
+```
+
+Executing this in DuckDB returns the first 5 of 62 unvisited pickup zones:
+
+```text
+location_id | borough       | zone
+------------+---------------+------------------------
+          2 | Queens        | Jamaica Bay
+          3 | Bronx         | Allerton/Pelham Gardens
+          5 | Staten Island | Arden Heights
+          6 | Staten Island | Arrochar/Fort Wadsworth
+          8 | Queens        | Astoria Park
+```
+
+Next, check directional imbalance between pickups and dropoffs using `EXCEPT`: which zones had at least one pickup in `nyc_yellow_taxi` (`pu_location_id`) yet zero dropoffs (`do_location_id`)?
+
+```sql
+WITH pickup_only_zones AS (
+  SELECT pu_location_id AS location_id FROM nyc_yellow_taxi
+  EXCEPT
+  SELECT do_location_id AS location_id FROM nyc_yellow_taxi
+)
+SELECT
+  z.location_id,
+  z.borough,
+  z.zone
+FROM pickup_only_zones p
+JOIN nyc_taxi_zones z
+  ON p.location_id = z.location_id
+ORDER BY z.location_id;
+```
+
+DuckDB finds exactly two pickup-only zones across all 39,478 sampled rides:
+
+```text
+location_id | borough | zone
+------------+---------+-------------------
+        240 | Bronx   | Van Cortlandt Park
+        253 | Queens  | Willets Point
+```
+
+Key lines explained:
+
+- `SELECT 1` inside `NOT EXISTS`: the column list inside `EXISTS` / `NOT EXISTS` is ignored by the engine because only row existence matters.
+- `EXCEPT`: compares the two distinct location sets directly without requiring a correlated subquery and automatically handles any `NULL` values safely.
+- Wrapping `EXCEPT` in a CTE (`pickup_only_zones`) lets you enrich the surviving IDs with readable `borough` and `zone` columns via an inner join afterward.
+
+## Common mistakes
+
+- **Writing `WHERE location_id NOT IN (SELECT pu_location_id FROM trips)`:** Symptom: returns zero rows silently if even a single trip in `trips` has a `NULL` `pu_location_id`. Fix: replace `NOT IN` with `NOT EXISTS`, or explicitly guard the subquery with `WHERE pu_location_id IS NOT NULL`.
+- **Joining directly before checking `IS NULL` on a nullable column:** Symptom: testing `WHERE b.optional_flag IS NULL` after a `LEFT JOIN` returns rows that actually matched `B` but simply had a missing `optional_flag`. Fix: test `IS NULL` on `B`'s join key or non-null primary key (`b.location_id IS NULL`), or prefer `NOT EXISTS`.
+- **Assuming `EXCEPT` is commutative:** Symptom: swapping the two `SELECT` blocks gives completely different counts (`pu EXCEPT do` has 2 rows, while `do EXCEPT pu` has 41 rows). Fix: remember `A EXCEPT B` means "in `A` and not in `B`", unlike `INTERSECT` or `UNION`.
+- **Forgetting that `UNION`, `INTERSECT`, and `EXCEPT` deduplicate by default:** Symptom: duplicate records disappear unexpectedly when comparing event streams. Fix: append `ALL` (`UNION ALL`, `EXCEPT ALL`, `INTERSECT ALL`) when multiplicity matters.
+
+## Practice
+
+Solve anti-join and set-operation exercises directly against the NYC Taxi datasets:
+
+- <a href={withBase('/problems/sql-24-unvisited-pickup-zones-not-exists/')}>sql-24-unvisited-pickup-zones-not-exists</a>: find taxi zones with zero pickups using `NOT EXISTS`.
+- <a href={withBase('/problems/sql-26-left-join-anti-dropoff-zones/')}>sql-26-left-join-anti-dropoff-zones</a>: isolate zones with zero dropoffs via a `LEFT JOIN ... IS NULL` anti-join.
+- <a href={withBase('/problems/sql-28-zones-pickup-except-dropoff/')}>sql-28-zones-pickup-except-dropoff</a>: compare pickup and dropoff zone coverage with `EXCEPT`.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="sql-anti-joins-and-set-operations"
+  questions={[
+    {
+      id: 'q1-not-in-null-trap',
+      prompt: 'Suppose trips contains 1 row where pu_location_id IS NULL. What does SELECT location_id FROM nyc_taxi_zones WHERE location_id NOT IN (SELECT pu_location_id FROM trips) return?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'All 62 unvisited zones, ignoring the NULL row.',
+          explanation: 'NOT IN does not ignore NULL values; it expands into an AND chain containing <> NULL.',
+        },
+        {
+          label: 'B',
+          text: 'Every zone including visited ones.',
+          explanation: 'Every AND comparison becomes UNKNOWN when one operand is NULL, so no row passes.',
+        },
+        {
+          label: 'C',
+          text: 'Zero rows, because location_id <> NULL yields UNKNOWN and turns the entire AND chain UNKNOWN.',
+          explanation: 'Always prefer NOT EXISTS or filter WHERE pu_location_id IS NOT NULL inside NOT IN.',
+        },
+        {
+          label: 'D',
+          text: 'Only zones whose location_id is NULL.',
+          explanation: 'NULL NOT IN (NULL) also evaluates to UNKNOWN and fails the WHERE filter.',
+        },
+      ],
+    },
+    {
+      id: 'q2-left-join-anti-column',
+      prompt: 'When writing a LEFT JOIN anti-join (FROM zones z LEFT JOIN trips t ON z.location_id = t.pu_location_id), which column should you test with IS NULL?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 't.passenger_count IS NULL',
+          explanation: 'passenger_count is already NULL on 1,847 matched trips, so testing it mixes unmatched zones with flex-fare trips.',
+        },
+        {
+          label: 'B',
+          text: 't.pu_location_id IS NULL (the non-null join key on the right table)',
+          explanation: 'Because the join matched on z.location_id = t.pu_location_id, t.pu_location_id can only be NULL when no match existed.',
+        },
+        {
+          label: 'C',
+          text: 'z.location_id IS NULL',
+          explanation: 'z is the preserved left table, so z.location_id stays populated for unmatched zones.',
+        },
+        {
+          label: 'D',
+          text: 't.tip_amount IS NULL',
+          explanation: 'Any optional measure column risks confusing missing attribute values with unmatched join rows.',
+        },
+      ],
+    },
+    {
+      id: 'q3-except-nulls',
+      prompt: 'How does SQL EXCEPT handle NULL values when comparing two single-column result sets?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'EXCEPT treats two NULLs as equal, so a NULL present in both queries is removed from the top query.',
+          explanation: 'Set operators (UNION, INTERSECT, EXCEPT) match NULL with NULL using IS NOT DISTINCT FROM semantics.',
+        },
+        {
+          label: 'B',
+          text: 'EXCEPT always drops all rows from the first query if the second query contains a NULL.',
+          explanation: 'That trap applies to NOT IN, not EXCEPT.',
+        },
+        {
+          label: 'C',
+          text: 'EXCEPT treats NULL as unequal to NULL, duplicating NULLs.',
+          explanation: 'Duplicate NULLs collapse to one under UNION, INTERSECT, and EXCEPT without ALL.',
+        },
+        {
+          label: 'D',
+          text: 'EXCEPT raises an error when encountering NULLs.',
+          explanation: 'NULLs are fully valid inputs to set operations.',
+        },
+      ],
+    },
+    {
+      id: 'q4-except-order-by',
+      prompt: 'If you run query_a EXCEPT query_b ORDER BY col, which query does ORDER BY sort?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Only query_b before subtracting from query_a.',
+          explanation: 'A trailing ORDER BY after a set operation applies to the combined final result.',
+        },
+        {
+          label: 'B',
+          text: 'Only query_a before subtraction.',
+          explanation: 'Individual branches require parentheses if sorted separately, and ORDER BY at the end sorts the set difference.',
+        },
+        {
+          label: 'C',
+          text: 'It causes a syntax error unless duplicated on both queries.',
+          explanation: 'Putting ORDER BY once at the bottom is the standard syntax.',
+        },
+        {
+          label: 'D',
+          text: 'The final combined result of query_a EXCEPT query_b.',
+          explanation: 'Column aliases come from query_a, and the single trailing ORDER BY sorts the entire set-operation output.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-C (one NULL poisons NOT IN), 2-B (check IS NULL on the right-side join key), 3-A (EXCEPT matches NULL with NULL), 4-D
+    (trailing ORDER BY sorts the combined set output).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'DuckDB Documentation: Set Operations (UNION, INTERSECT, EXCEPT)',
+      url: 'https://duckdb.org/docs/sql/query_syntax/setops.html',
+      note: 'Covers ALL modifiers, BY NAME matching, and NULL equality in DuckDB set algebra.',
+    },
+    {
+      title: 'SQLPerformance.com: Should I Use NOT IN, OUTER APPLY, LEFT OUTER JOIN, or NOT EXISTS?',
+      url: 'https://sqlperformance.com/2012/12/t-sql-queries/left-anti-semi-join',
+      note: 'Deep comparison of anti-semi-join query plans and the NOT IN NULL pitfall.',
+    },
+    {
+      title: 'PostgreSQL Manual: Subquery Expressions (EXISTS and NOT IN)',
+      url: 'https://www.postgresql.org/docs/current/functions-subquery.html',
+      note: 'Exact formal evaluation rules for EXISTS, IN, ANY, and ALL.',
+    },
+  ]}
+/>

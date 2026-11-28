@@ -1,0 +1,115 @@
+---
+id: py-03-dataclass-event-validator
+title: Validate Order Events with a Frozen Dataclass
+type: python
+difficulty: beginner
+module: python-for-data
+tags:
+  - dataclasses
+  - typing
+  - validation
+  - schema
+prompt: Define a frozen OrderEvent dataclass and implement validate_order_events(raw_records) to partition valid typed events from rejected records with error messages.
+starterCode: |
+  from dataclasses import dataclass
+
+
+  @dataclass(frozen=True)
+  class OrderEvent:
+      order_id: str
+      user_id: str
+      amount_cents: int
+      currency: str = "USD"
+
+
+  def validate_order_events(raw_records: list[dict]) -> tuple[list[OrderEvent], list[dict]]:
+      # Validate raw dicts into OrderEvent objects or dead-letter dicts with "error"
+      raise NotImplementedError
+hints:
+  - 'Remember that in Python isinstance(True, int) is True; explicitly reject bool values for amount_cents.'
+  - 'Normalize string fields with .strip(), and uppercase currency before checking len == 3 and .isalpha().'
+  - 'Copy rejected dicts (dict(rec)) before attaching the "error" key so callers input dictionaries are not mutated.'
+solution: |
+  from dataclasses import dataclass
+
+
+  @dataclass(frozen=True)
+  class OrderEvent:
+      order_id: str
+      user_id: str
+      amount_cents: int
+      currency: str = "USD"
+
+
+  def validate_order_events(raw_records: list[dict]) -> tuple[list[OrderEvent], list[dict]]:
+      valid: list[OrderEvent] = []
+      invalid: list[dict] = []
+
+      for rec in raw_records:
+          order_id = rec.get("order_id")
+          user_id = rec.get("user_id")
+          amount = rec.get("amount_cents")
+          currency = rec.get("currency", "USD")
+
+          err: str | None = None
+          if not isinstance(order_id, str) or not order_id.strip():
+              err = "order_id must be a non-empty string"
+          elif not isinstance(user_id, str) or not user_id.strip():
+              err = "user_id must be a non-empty string"
+          elif isinstance(amount, bool) or not isinstance(amount, int) or amount <= 0:
+              err = "amount_cents must be a positive integer"
+          elif not isinstance(currency, str) or len(currency.strip()) != 3 or not currency.strip().isalpha():
+              err = "currency must be a 3-letter alphabetic code"
+
+          if err is not None:
+              bad = dict(rec)
+              bad["error"] = err
+              invalid.append(bad)
+          else:
+              valid.append(
+                  OrderEvent(
+                      order_id=order_id.strip(),
+                      user_id=user_id.strip(),
+                      amount_cents=amount,
+                      currency=currency.strip().upper(),
+                  )
+              )
+
+      return valid, invalid
+tests: |
+  def test_partitions_valid_and_invalid_events():
+      raw = [
+          {"order_id": " ord-1 ", "user_id": "u-9", "amount_cents": 2500, "currency": "eur"},
+          {"order_id": "ord-2", "user_id": "u-10", "amount_cents": 999},
+          {"order_id": "", "user_id": "u-1", "amount_cents": 100, "currency": "USD"},
+          {"order_id": "ord-3", "user_id": "u-2", "amount_cents": True, "currency": "USD"},
+          {"order_id": "ord-4", "user_id": "u-3", "amount_cents": -50, "currency": "USD"},
+          {"order_id": "ord-5", "user_id": "u-4", "amount_cents": 500, "currency": "US"},
+      ]
+      valid, invalid = validate_order_events(raw)
+      assert valid == [
+          OrderEvent(order_id="ord-1", user_id="u-9", amount_cents=2500, currency="EUR"),
+          OrderEvent(order_id="ord-2", user_id="u-10", amount_cents=999, currency="USD"),
+      ]
+      assert len(invalid) == 4
+      assert all("error" in item and isinstance(item["error"], str) for item in invalid)
+
+  def test_dataclass_is_frozen():
+      ev = OrderEvent(order_id="ord-1", user_id="u-1", amount_cents=100)
+      raised = False
+      try:
+          ev.amount_cents = 200  # type: ignore[misc]
+      except Exception:
+          raised = True
+      assert raised
+explanation: Frozen dataclasses turn untyped JSON payloads into immutable, hashable domain records while routing malformed records to an explicit error list.
+---
+
+Keep the frozen `OrderEvent` dataclass and implement `validate_order_events(raw_records: list[dict]) -> tuple[list[OrderEvent], list[dict]]`.
+
+Validation rules:
+
+- `order_id` and `user_id` must be `str` values that are non-empty after `.strip()`.
+- `amount_cents` must be a positive `int` (reject `bool` values even though `bool` subclasses `int`).
+- `currency` defaults to `"USD"` if omitted and must be a 3-letter alphabetic code after stripping, normalized to uppercase.
+- Return `(valid_events, invalid_records)` where each invalid item is a copy of the original dict with an added `"error"` string.

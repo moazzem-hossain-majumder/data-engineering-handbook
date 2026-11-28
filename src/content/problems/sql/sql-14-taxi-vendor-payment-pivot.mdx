@@ -1,0 +1,58 @@
+---
+id: sql-14-taxi-vendor-payment-pivot
+title: Vendor Trip Breakdown by Payment Method
+type: sql
+difficulty: intermediate
+module: sql-in-depth
+tags:
+  - pivoting
+  - filter-clause
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+prompt: 'Group nyc_yellow_taxi by vendor_id and pivot trip counts across payment methods using conditional aggregation: card_trips (payment_type = 1), cash_trips (payment_type = 2), other_trips (payment_type NOT IN (1, 2) or NULL), and total_trips. Order by vendor_id ascending.'
+starterCode: |
+  SELECT
+    vendor_id,
+    COUNT(*) FILTER (WHERE payment_type = 1) AS card_trips,
+    COUNT(*) AS total_trips
+  FROM nyc_yellow_taxi
+  -- Add cash_trips and other_trips
+  GROUP BY vendor_id;
+hints:
+  - 'Use COUNT(*) FILTER (WHERE payment_type = 2) AS cash_trips.'
+  - 'For other_trips, match payment_type NOT IN (1, 2) OR payment_type IS NULL (or SUM(CASE WHEN payment_type IN (1, 2) THEN 0 ELSE 1 END)).'
+  - 'Order by vendor_id ASC.'
+expectedQuery: |
+  SELECT
+    vendor_id,
+    COUNT(*) FILTER (WHERE payment_type = 1) AS card_trips,
+    COUNT(*) FILTER (WHERE payment_type = 2) AS cash_trips,
+    COUNT(*) FILTER (WHERE payment_type NOT IN (1, 2) OR payment_type IS NULL) AS other_trips,
+    COUNT(*) AS total_trips
+  FROM nyc_yellow_taxi
+  GROUP BY vendor_id
+  ORDER BY vendor_id ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    vendor_id,
+    COUNT(*) FILTER (WHERE payment_type = 1) AS card_trips,
+    COUNT(*) FILTER (WHERE payment_type = 2) AS cash_trips,
+    COUNT(*) FILTER (WHERE payment_type NOT IN (1, 2) OR payment_type IS NULL) AS other_trips,
+    COUNT(*) AS total_trips
+  FROM nyc_yellow_taxi
+  GROUP BY vendor_id
+  ORDER BY vendor_id ASC;
+explanation: Standard SQL FILTER (WHERE ...) clauses make conditional counting concise and ensure card_trips + cash_trips + other_trips sums cleanly to total_trips.
+---
+
+Pivot trip counts in `nyc_yellow_taxi` by `vendor_id` into payment-method columns:
+
+- `vendor_id`
+- `card_trips`: trips with `payment_type = 1`
+- `cash_trips`: trips with `payment_type = 2`
+- `other_trips`: all remaining trips (`0`, `3`, `4`, or `NULL`)
+- `total_trips`: total trips per vendor
+
+Order by `vendor_id` ascending.

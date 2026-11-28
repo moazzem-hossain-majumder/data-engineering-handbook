@@ -1,0 +1,294 @@
+---
+title: HTTP Pagination, Timeouts, and Rate-Limit Windows
+description: Extract multi-page REST APIs reliably using cursor and RFC 8288 Link pagination, strict network timeouts, cycle guards, and sliding-window rate limiters.
+track: foundations
+module: python-for-data
+moduleNumber: 3
+order: 6
+difficulty: intermediate
+estimatedMinutes: 20
+prerequisites: ['generators-and-streaming-files']
+tags:
+  - python
+  - http
+  - pagination
+  - rate-limiting
+  - api
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Calling an API once and reading `response.json()["items"]` silently drops everything past page one. Worse, paging by numeric `offset` on an actively updating source skips or duplicates records whenever new rows insert mid-extract, omitting a socket timeout hangs an orchestration worker indefinitely when an upstream firewall drops packets, and hammering endpoints without rate awareness triggers HTTP `429 Too Many Requests` bans. Reliable extractors treat pagination, timeouts, loop guards, and request budgets as first-class code.
+
+## Core idea
+
+Production API ingestion revolves around three pagination mechanisms, each with distinct operational tradeoffs:
+
+1. **Offset / page-number pagination (`?page=3&limit=100`):** Simple to prototype, yet vulnerable to drift when upstream tables insert or delete rows between requests. If row 100 shifts to position 101 before page 2 runs, page 2 reads duplicate rows or misses records permanently.
+2. **Cursor / keyset pagination (`?cursor=eyJpZCI6MTAwfQ`):** The server encodes the exact last key or timestamp into an opaque `next_cursor` token. Concurrent inserts earlier in the table do not shift subsequent pages. Always track seen cursors and enforce a `max_pages` ceiling so a buggy API repeating the same cursor cannot trap your worker in an infinite loop.
+3. **RFC 8288 `Link` headers (`Link: <https://api.example.com/events?page=2>; rel="next"`):** Used by GitHub and many REST platforms; the client follows the exact `rel="next"` URI instead of constructing query strings manually.
+
+```mermaid
+sequenceDiagram
+  participant Worker as Extractor Worker
+  participant Limiter as SlidingWindowLimiter
+  participant API as Upstream REST API
+  Worker->>Limiter: allow() under quota?
+  Limiter-->>Worker: True (record timestamp)
+  Worker->>API: GET /events?cursor=c1 (timeout=10s)
+  API-->>Worker: 200 OK (items + next_cursor=c2)
+  Note over Worker: Guard: c2 not in seen_cursors and pages < max_pages
+  Worker->>API: GET /events?cursor=c2 (timeout=10s)
+  API-->>Worker: 200 OK (items + next_cursor=null)
+```
+
+To stay within API quotas proactively rather than blindly hitting `429` errors, maintain a `SlidingWindowLimiter` backed by a `collections.deque` of request timestamps. Before sending a request at monotonic time `t`, evict timestamps older than or equal to `t - window_seconds` from the left of the deque. If `len(timestamps) < max_requests`, append `t` and proceed; otherwise compute `(oldest_timestamp + window_seconds) - t` to know the exact wait duration. Pair client-side pacing with explicit `(connect_timeout, read_timeout)` parameters on every HTTP call and incremental `updated_at` watermarks with a small lookback window so overlapping extracts capture late arrivals safely.
+
+## Worked example
+
+Here is a clean pattern combining an injectable-clock sliding-window rate limiter with a cursor-paginating generator that guards against cursor cycles and unbounded loops:
+
+```python
+from collections import deque
+import time
+from typing import Callable, Iterator
+
+
+class SlidingWindowLimiter:
+    def __init__(
+        self,
+        max_requests: int,
+        window_seconds: float,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if max_requests < 1:
+            raise ValueError("max_requests must be >= 1")
+        if window_seconds <= 0:
+            raise ValueError("window_seconds must be > 0")
+        self.max_requests = max_requests
+        self.window_seconds = float(window_seconds)
+        self._clock = clock
+        self._timestamps: deque[float] = deque()
+
+    def _evict(self, now: float) -> None:
+        cutoff = now - self.window_seconds
+        while self._timestamps and self._timestamps[0] <= cutoff:
+            self._timestamps.popleft()
+
+    def wait_if_needed(self, sleep_fn: Callable[[float], None] = time.sleep) -> None:
+        while True:
+            now = self._clock()
+            self._evict(now)
+            if len(self._timestamps) < self.max_requests:
+                self._timestamps.append(now)
+                return
+            delay = max(0.0, (self._timestamps[0] + self.window_seconds) - now)
+            sleep_fn(delay)
+
+
+def iter_cursor_items(
+    fetch_page: Callable[[str | None], dict],
+    limiter: SlidingWindowLimiter,
+    max_pages: int = 500,
+) -> Iterator[dict]:
+    cursor: str | None = None
+    seen_cursors: set[str] = set()
+    pages = 0
+
+    while True:
+        limiter.wait_if_needed()
+        page = fetch_page(cursor)
+        pages += 1
+        for item in page.get("items", []):
+            yield item
+
+        next_cursor = page.get("next_cursor")
+        if not next_cursor:
+            break
+        if next_cursor in seen_cursors:
+            raise RuntimeError(f"Repeated cursor loop: {next_cursor!r}")
+        if pages >= max_pages:
+            raise RuntimeError(f"Pagination exceeded max_pages={max_pages}")
+
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+```
+
+Notice two engineering details here: `time.monotonic()` prevents wall-clock NTP adjustments from breaking interval math, and passing `clock` plus `sleep_fn` lets unit tests verify quota math instantaneously without real sleeps. When adapting this to `httpx` or `requests`, always configure `timeout=(5.0, 30.0)` so stalled sockets fail predictably.
+
+Key extractor safeguards explained:
+
+- `SlidingWindowLimiter._evict()`: removes expired timestamps from the left side of the `deque` in `O(1)` amortized time per entry, keeping memory strictly bounded to `max_requests` floats.
+- `seen_cursors` plus `max_pages`: ensures neither repeated server cursors nor unbounded API changes can spin an extraction container indefinitely.
+- Incremental lookback watermark: after collecting pages, persist the maximum event `updated_at` timestamp only once the destination write commits, and apply a brief lookback overlap on the next run paired with idempotent upserts so delayed records arriving near page cutoffs are never dropped.
+
+## Common mistakes
+
+- **Calling HTTP clients without a timeout:** Symptom: `requests.get(url)` defaults to `timeout=None`, causing an ingestion task to hang for days when a remote endpoint drops packets silently. Fix: pass explicit connect and read timeouts on every client or session call.
+- **Paginating live tables by numeric offset:** Symptom: nightly extracts from an active transactional API silently drop or duplicate rows while records insert during pagination. Fix: prefer cursor or keyset tokens, or pair a lookback watermark window with idempotent upserts downstream.
+- **Trusting upstream cursors without loop guards:** Symptom: a broken API endpoint returns the same `next_cursor` forever until storage fills or task timeouts kill the container. Fix: track `seen_cursors` (or visited URLs) and cap iterations with `max_pages`.
+- **Using `time.time()` instead of `time.monotonic()`:** Symptom: system clock synchronization (`ntpd`) steps backward by a few seconds, causing rate-limiter wait durations to jump negatively or lock up. Fix: measure elapsed intervals exclusively with `time.monotonic()`.
+- **Hardcoding `?page=` URL formatting instead of parsing `Link` headers:** Symptom: APIs that encode signed cursors inside `Link: <...>; rel="next"` break or return HTTP 400 when clients overwrite query parameters. Fix: parse the `rel="next"` target URI verbatim from the response `Link` header.
+
+## Practice
+
+Implement cursor pagination, RFC 8288 `Link` header parsing, sliding-window rate limits, and lookback watermarks across these four Python problems:
+
+- <a href={withBase('/problems/py-12-cursor-pagination-collector/')}>Stream Cursor-Paginated API Responses Safely</a>: yield items across cursor pages while catching repeated cursors and `max_pages`
+  overflows.
+- <a href={withBase('/problems/py-13-link-header-paginator/')}>Parse RFC 8288 Link Headers for API Pagination</a>: extract `rel="next"` links across quoted and multi-token header variants and collect
+  pages safely.
+- <a href={withBase('/problems/py-14-rate-limit-window-tracker/')}>Enforce Sliding-Window API Rate Limits with a Deque</a>: track request timestamps in a `deque` with an injectable clock.
+- <a href={withBase('/problems/py-25-watermark-incremental-filter/')}>Extract Incremental Batches with Lookback Watermarks</a>: filter UTC ISO-8601 events across lookback windows and advance
+  watermarks deterministically.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="py-http-pagination-and-rate-limits"
+  questions={[
+    {
+      id: 'q1-cursor-vs-offset',
+      prompt: 'Why is cursor (keyset) pagination safer than numeric offset pagination on an active API table?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Cursor pagination disables JSON parsing overhead.',
+          explanation: 'Both pagination schemes still return JSON payloads; the difference lies in how page boundaries are anchored.',
+        },
+        {
+          label: 'B',
+          text: 'Concurrent inserts or deletions shift numeric offsets, skipping or duplicating rows between pages, while keyset cursors anchor to a stable boundary.',
+          explanation: 'Anchoring the next page to a record key or timestamp prevents shifting positions from causing skipped rows.',
+        },
+        {
+          label: 'C',
+          text: 'Offset pagination cannot return more than 100 items total.',
+          explanation: 'Offset pagination can return many pages, though consistency drifts under concurrent writes.',
+        },
+        {
+          label: 'D',
+          text: 'Cursor tokens automatically bypass HTTP rate limits.',
+          explanation: 'Pagination style does not exempt clients from server rate limits.',
+        },
+      ],
+    },
+    {
+      id: 'q2-monotonic-clock',
+      prompt: 'Why should rate limiters measure elapsed intervals using time.monotonic() rather than time.time()?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'time.time() returns strings rather than floats.',
+          explanation: 'Both return floats, though wall-clock time can jump backward.',
+        },
+        {
+          label: 'B',
+          text: 'time.monotonic() measures UTC calendar timestamps for SQL watermarks.',
+          explanation: 'Monotonic clocks use an arbitrary starting reference and are only for elapsed durations, not calendar timestamps.',
+        },
+        {
+          label: 'C',
+          text: 'time.monotonic() never moves backward if system NTP adjustments change the wall clock.',
+          explanation: 'A non-decreasing monotonic clock ensures sliding-window eviction and wait math remain consistent.',
+        },
+        {
+          label: 'D',
+          text: 'time.monotonic() runs inside the remote API server.',
+          explanation: 'Both functions read the local host clock.',
+        },
+      ],
+    },
+    {
+      id: 'q3-cycle-guard',
+      prompt: 'What protects a pagination loop when a buggy API returns the previous cursor again?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Checking whether next_cursor already exists in a seen_cursors set and enforcing a max_pages cap.',
+          explanation: 'Detecting repeated cursors and capping page counts stops infinite loops loudly with an explicit error.',
+        },
+        {
+          label: 'B',
+          text: 'Increasing the socket read timeout to 300 seconds.',
+          explanation: 'Longer timeouts do not break infinite cursor loops.',
+        },
+        {
+          label: 'C',
+          text: 'Switching from JSON to CSV responses.',
+          explanation: 'Response encoding has no effect on pagination cursor cycles.',
+        },
+        {
+          label: 'D',
+          text: 'Wrapping the loop in except Exception: pass.',
+          explanation: 'Catching exceptions does not terminate an infinite loop that returns valid 200 responses.',
+        },
+      ],
+    },
+    {
+      id: 'q4-link-header',
+      prompt: 'When parsing an RFC 8288 Link header, why should you inspect the rel parameter tokens carefully?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Every Link header entry points exclusively to the next page.',
+          explanation: 'A single Link header frequently lists prev, next, first, and last links separated by commas.',
+        },
+        {
+          label: 'B',
+          text: 'The URL inside angle brackets is always base64-encoded.',
+          explanation: 'Link URLs are plain URIs enclosed in <...> brackets.',
+        },
+        {
+          label: 'C',
+          text: 'rel="last" means fetch that URL next.',
+          explanation: 'rel="last" points to the final page; sequential crawlers follow rel="next".',
+        },
+        {
+          label: 'D',
+          text: 'Headers often contain multiple comma-separated relations (prev, next, last) and quoted or space-separated rel tokens.',
+          explanation: 'Splitting entries by comma and matching the "next" token inside rel parameters avoids jumping to prev or last.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (keyset cursors avoid offset drift), 2-C (monotonic clocks do not jump backward), 3-A (seen_cursors and max_pages
+    stop loops), 4-D (Link headers hold multiple comma-separated rel entries).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'IETF RFC 8288: Web Linking',
+      url: 'https://httpwg.org/specs/rfc8288.html',
+      note: 'Standard syntax and rel parameter semantics for HTTP Link headers.',
+    },
+    {
+      title: 'IETF RFC 9110: HTTP Semantics (Status Codes & Retry-After)',
+      url: 'https://httpwg.org/specs/rfc9110.html',
+      note: 'Authoritative semantics for timeouts, 429 rate limits, and Retry-After headers.',
+    },
+    {
+      title: 'josephmachado/python_essentials_for_data_engineers',
+      url: 'https://github.com/josephmachado/python_essentials_for_data_engineers',
+      note: 'Applied examples of clean API extractors and modular Python pipelines.',
+    },
+  ]}
+/>

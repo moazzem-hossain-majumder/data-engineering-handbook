@@ -1,0 +1,68 @@
+---
+id: py-22-weather-polars-city-swing
+title: Rank City Diurnal Temperature Swings with Polars LazyFrame
+type: python
+difficulty: intermediate
+module: python-for-data
+tags:
+  - polars
+  - lazy
+  - weather
+  - parquet
+datasets:
+  - open_meteo_weather
+prompt: Implement max_daily_temp_swing(parquet_path) using a Polars LazyFrame loaded via pyarrow.parquet to rank cities by their largest daily temperature range.
+starterCode: |
+  import polars as pl
+  import pyarrow.parquet as pq
+
+
+  def max_daily_temp_swing(parquet_path: str) -> list[dict[str, object]]:
+      lf = pl.from_arrow(pq.read_table(parquet_path)).lazy()
+      # Compute daily swing (temp_max_c - temp_min_c), aggregate per city, and sort descending
+      raise NotImplementedError
+hints:
+  - 'Load the Parquet file into Polars LazyFrame via pl.from_arrow(pq.read_table(parquet_path)).lazy().'
+  - 'Add a swing expression (pl.col("temp_max_c") - pl.col("temp_min_c")) and aggregate .max().round(2) as max_swing_c and .mean().round(2) as avg_swing_c.'
+  - 'Sort by ["max_swing_c", "city"] with descending=[True, False], call .collect(), and return .to_dicts().'
+solution: |
+  import polars as pl
+  import pyarrow.parquet as pq
+
+
+  def max_daily_temp_swing(parquet_path: str) -> list[dict[str, object]]:
+      lf = pl.from_arrow(pq.read_table(parquet_path)).lazy()
+      df = (
+          lf.with_columns((pl.col("temp_max_c") - pl.col("temp_min_c")).alias("daily_swing"))
+          .group_by("city")
+          .agg(
+              pl.col("daily_swing").max().round(2).alias("max_swing_c"),
+              pl.col("daily_swing").mean().round(2).alias("avg_swing_c"),
+          )
+          .sort(["max_swing_c", "city"], descending=[True, False])
+          .collect()
+      )
+      return df.to_dicts()
+tests: |
+  import os
+
+
+  def test_city_swing_ranking():
+      path = os.path.join(os.environ.get("DATA_DIR", "/data"), "open_meteo_weather.parquet")
+      rows = max_daily_temp_swing(path)
+      assert [r["city"] for r in rows] == ["San Francisco", "New York", "Tokyo", "London"]
+      assert rows[0]["max_swing_c"] == 24.5
+      assert rows[3]["max_swing_c"] == 15.1
+      for row in rows:
+          assert 0 < row["avg_swing_c"] < row["max_swing_c"]
+explanation: Combining pyarrow.parquet ingestion with Polars LazyFrame column expressions executes vectorized aggregations cleanly both locally and in browser Pyodide.
+---
+
+Implement `max_daily_temp_swing(parquet_path: str) -> list[dict[str, object]]` using a Polars `LazyFrame`.
+
+Requirements:
+
+- Load `/data/open_meteo_weather.parquet` via `pl.from_arrow(pq.read_table(parquet_path)).lazy()`.
+- Compute `daily_swing = temp_max_c - temp_min_c` for each day.
+- Group by `city` and compute `max_swing_c` (max of `daily_swing`, rounded to 2 decimals) and `avg_swing_c` (mean of `daily_swing`, rounded to 2 decimals).
+- Sort by `max_swing_c` descending (tie-breaking on `city` ascending), collect, and return `.to_dicts()`.

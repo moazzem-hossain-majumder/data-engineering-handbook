@@ -1,0 +1,95 @@
+---
+id: sql-20-recursive-january-date-spine
+title: Zero-Filled January Spine for Vendor 6
+type: sql
+difficulty: intermediate
+module: sql-in-depth
+tags:
+  - recursive-cte
+  - date-spine
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+prompt: 'Use WITH RECURSIVE to generate all 31 dates from 2024-01-01 to 2024-01-31. LEFT JOIN daily pickup stats for vendor_id = 6 in nyc_yellow_taxi so inactive days appear with zero. Return cal_date, trip_count, and total_revenue (rounded to 2 decimals), ordered by cal_date ascending.'
+starterCode: |
+  WITH RECURSIVE date_spine AS (
+    SELECT DATE '2024-01-01' AS cal_date
+    -- Add UNION ALL recursive step up to DATE '2024-01-31'
+  ),
+  vendor_daily AS (
+    SELECT
+      CAST(pickup_at AS DATE) AS trip_date,
+      COUNT(*) AS trip_count,
+      SUM(total_amount) AS raw_revenue
+    FROM nyc_yellow_taxi
+    WHERE vendor_id = 6
+    GROUP BY 1
+  )
+  SELECT cal_date FROM date_spine;
+hints:
+  - "In the recursive step, use SELECT CAST(cal_date + INTERVAL 1 DAY AS DATE) FROM date_spine WHERE cal_date < DATE '2024-01-31'."
+  - 'LEFT JOIN vendor_daily ON date_spine.cal_date = vendor_daily.trip_date.'
+  - 'Wrap missing days with COALESCE(v.trip_count, 0) and ROUND(COALESCE(v.raw_revenue, 0), 2).'
+expectedQuery: |
+  WITH RECURSIVE date_spine AS (
+    SELECT DATE '2024-01-01' AS cal_date
+    UNION ALL
+    SELECT CAST(cal_date + INTERVAL 1 DAY AS DATE)
+    FROM date_spine
+    WHERE cal_date < DATE '2024-01-31'
+  ),
+  vendor_daily AS (
+    SELECT
+      CAST(pickup_at AS DATE) AS trip_date,
+      COUNT(*) AS trip_count,
+      SUM(total_amount) AS raw_revenue
+    FROM nyc_yellow_taxi
+    WHERE vendor_id = 6
+    GROUP BY 1
+  )
+  SELECT
+    s.cal_date,
+    COALESCE(v.trip_count, 0) AS trip_count,
+    ROUND(COALESCE(v.raw_revenue, 0), 2) AS total_revenue
+  FROM date_spine s
+  LEFT JOIN vendor_daily v
+    ON s.cal_date = v.trip_date
+  ORDER BY s.cal_date ASC;
+orderByMatters: true
+solution: |
+  WITH RECURSIVE date_spine AS (
+    SELECT DATE '2024-01-01' AS cal_date
+    UNION ALL
+    SELECT CAST(cal_date + INTERVAL 1 DAY AS DATE)
+    FROM date_spine
+    WHERE cal_date < DATE '2024-01-31'
+  ),
+  vendor_daily AS (
+    SELECT
+      CAST(pickup_at AS DATE) AS trip_date,
+      COUNT(*) AS trip_count,
+      SUM(total_amount) AS raw_revenue
+    FROM nyc_yellow_taxi
+    WHERE vendor_id = 6
+    GROUP BY 1
+  )
+  SELECT
+    s.cal_date,
+    COALESCE(v.trip_count, 0) AS trip_count,
+    ROUND(COALESCE(v.raw_revenue, 0), 2) AS total_revenue
+  FROM date_spine s
+  LEFT JOIN vendor_daily v
+    ON s.cal_date = v.trip_date
+  ORDER BY s.cal_date ASC;
+explanation: Sparse entities like vendor_id = 6 drop inactive days under a plain GROUP BY; left-joining a recursive calendar spine preserves all 31 daily rows with explicit zeros.
+---
+
+In `nyc_yellow_taxi`, `vendor_id = 6` operated on only a subset of days in January 2024. A direct `GROUP BY` omits quiet days completely.
+
+Build a `WITH RECURSIVE` date spine covering every `DATE` from `2024-01-01` through `2024-01-31`, then `LEFT JOIN` daily aggregated trips for `vendor_id = 6`.
+
+Return 31 rows ordered by `cal_date` ascending:
+
+- `cal_date`
+- `trip_count` (`0` on inactive days)
+- `total_revenue` (`ROUND(COALESCE(..., 0), 2)`)

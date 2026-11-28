@@ -1,0 +1,273 @@
+---
+title: Sessionization Patterns
+description: Group irregular clickstreams, taxi bursts, and aftershock clusters into sessions using LAG timestamp diffs and cumulative boundary sums.
+track: foundations
+module: sql-in-depth
+moduleNumber: 4
+order: 8
+difficulty: advanced
+estimatedMinutes: 25
+prerequisites:
+  - running-totals-and-moving-averages
+  - gaps-and-islands
+tags:
+  - sql
+  - sessionization
+  - lag
+  - window-functions
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Unlike daily weather observations, real-world event streams arrive at irregular timestamps. Clickstream pageviews, taxi pickups surging at an airport terminal, and seismic aftershock swarms do not follow fixed calendar steps, so the row-number subtraction trick from daily streaks cannot separate sessions. Product analytics, billing pipelines, and anomaly detectors all depend on sessionization: turning a raw stream of timestamps into discrete episodes whenever inactivity exceeds a threshold such as 30 minutes.
+
+## Core idea
+
+Time-gap sessionization combines `LAG()`, a boolean threshold check, and a prefix `SUM()` into a clean three-CTE pipeline:
+
+1. **Peek backward (`LAG`):** Partition by the entity (`user_id`, `vendor_id`, `pu_location_id`, or `mag_type`), order deterministically by timestamp plus a tie-breaker, and capture `prev_ts = LAG(event_ts) OVER (...)`.
+2. **Flag session boundaries (`CASE`):** Mark `is_new_session = 1` when `prev_ts IS NULL` (the very first event for that entity) OR when `event_ts - prev_ts > INTERVAL '30 minutes'`. Mark all within-threshold events as `0`.
+3. **Accumulate session IDs (`SUM`):** Run a cumulative sum over the `0`/`1` flags: `SUM(is_new_session) OVER (PARTITION BY entity ORDER BY event_ts, tie_breaker ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)`. Every time a `1` fires, the running counter increments (`1 -> 2 -> 3 ...`), stamping every event in that burst with the same `session_id`.
+
+```mermaid
+flowchart LR
+  E1["00:42:26 (prev=NULL -> flag 1, sid=1)"] --> E2["01:02:10 (+20m -> flag 0, sid=1)"]
+  E2 --> E3["01:34:11 (+32m wait? No: +32m > 30m -> flag 1, sid=2!)"]
+```
+
+Notice one subtle consequence of `>` vs `>=` and exact ordering: if two events arrive at the exact same second (`0` gap), `event_ts - prev_ts > INTERVAL '30 minutes'` evaluates to `FALSE` (`flag = 0`), keeping simultaneous events inside the same session, provided your `ORDER BY` uses the exact same tie-breaking columns in both `LAG` and the running `SUM`. Separating `LAG`, boundary flagging, and prefix summing into explicit CTEs also gives you a clean place to attach derived session metadata such as `session_duration_minutes = EXTRACT(EPOCH FROM (MAX(event_ts) - MIN(event_ts))) / 60.0` or total session spend.
+
+## Worked example
+
+Analyze JFK Airport (`pu_location_id = 132`) taxi pickup bursts on New Year's Day 2024 (`nyc_yellow_taxi`), starting a new dispatch wave whenever more than 30 minutes elapse between consecutive sampled pickups:
+
+```sql
+WITH jfk_trips AS (
+  SELECT
+    pickup_at,
+    dropoff_at,
+    total_amount,
+    LAG(pickup_at) OVER (ORDER BY pickup_at, dropoff_at) AS prev_pickup
+  FROM nyc_yellow_taxi
+  WHERE pu_location_id = 132
+    AND pickup_at >= TIMESTAMP '2024-01-01 00:00:00'
+    AND TIMESTAMP '2024-01-02 00:00:00' > pickup_at
+),
+flagged AS (
+  SELECT
+    pickup_at,
+    dropoff_at,
+    total_amount,
+    CASE
+      WHEN prev_pickup IS NULL OR pickup_at - prev_pickup > INTERVAL '30 minutes' THEN 1
+      ELSE 0
+    END AS is_new_session
+  FROM jfk_trips
+),
+sessionized AS (
+  SELECT
+    pickup_at,
+    total_amount,
+    CAST(SUM(is_new_session) OVER (
+      ORDER BY pickup_at, dropoff_at
+      ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+    ) AS INTEGER) AS session_id
+  FROM flagged
+)
+SELECT
+  session_id,
+  MIN(pickup_at) AS session_start,
+  MAX(pickup_at) AS session_end,
+  COUNT(*) AS trip_count,
+  ROUND(SUM(total_amount), 2) AS session_revenue
+FROM sessionized
+GROUP BY session_id
+ORDER BY session_id
+LIMIT 6;
+```
+
+Executing this in DuckDB returns the first 6 JFK dispatch bursts of 2024:
+
+```text
+session_id | session_start       | session_end         | trip_count | session_revenue
+-----------+---------------------+---------------------+------------+----------------
+         1 | 2024-01-01 00:42:26 | 2024-01-01 01:34:11 |          4 |          342.75
+         2 | 2024-01-01 02:28:45 | 2024-01-01 02:28:45 |          1 |          113.00
+         3 | 2024-01-01 05:20:21 | 2024-01-01 05:43:53 |          3 |          192.75
+         4 | 2024-01-01 06:28:06 | 2024-01-01 06:33:30 |          2 |           44.89
+         5 | 2024-01-01 07:05:41 | 2024-01-01 08:23:49 |          6 |          431.16
+         6 | 2024-01-01 09:44:12 | 2024-01-01 10:14:31 |          3 |          332.43
+```
+
+Key lines explained:
+
+- `WHERE prev_pickup IS NULL OR ...`: ensures the first trip gets `is_new_session = 1` so `session_id` starts cleanly at `1` rather than `0`.
+- Identical `ORDER BY pickup_at, dropoff_at` inside both `LAG()` and `SUM()`: prevents non-deterministic ordering if two taxis depart JFK during the same second.
+- `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`: forces the running `SUM` to step one row at a time rather than grouping duplicate timestamps under default `RANGE`.
+- Final `GROUP BY session_id` (include the entity key in `GROUP BY` whenever partitioning across multiple zones or vendors!) aggregates `session_start`, `session_end`, `trip_count`, and `session_revenue`.
+
+## Common mistakes
+
+- **Omitting `prev_ts IS NULL` in the boundary `CASE`:** Symptom: the first session is labeled `0` if you use `ELSE 0`, or fails to increment cleanly when starting flags with `NULL`. Fix: always write `WHEN prev_ts IS NULL OR ts - prev_ts > threshold THEN 1 ELSE 0 END`.
+- **Nesting `SUM(CASE WHEN LAG(...) ...)` inside one SELECT:** Symptom: SQL rejects `LAG()` nested inside `SUM()` because window functions cannot wrap other window functions in the same query block. Fix: separate `LAG()` into an upstream CTE (`jfk_trips`), compute the flag, and compute the running `SUM()` in the next CTE.
+- **Mismatched `ORDER BY` between `LAG()` and `SUM()`:** Symptom: on tied timestamps, `LAG` computes a zero gap on row B while `SUM` reads row A first, splitting simultaneous events across two sessions or assigning `is_new_session = 1` mid-session. Fix: use the exact same deterministic `ORDER BY` columns and `ROWS` frame in both windows.
+- **Grouping by `session_id` alone on multi-entity tables:** Symptom: `session_id = 1` from vendor 1 and `session_id = 1` from vendor 2 collapse into one merged row. Fix: always `GROUP BY entity_id, session_id` when `PARTITION BY entity_id` is present.
+
+## Practice
+
+Build end-to-end sessionization queries across taxi vendors, airport pickup bursts, and seismic swarms:
+
+- <a href={withBase('/problems/sql-54-taxi-vendor-session-gaps/')}>sql-54-taxi-vendor-session-gaps</a>: sessionize pickup activity per `vendor_id` with a time-gap threshold.
+- <a href={withBase('/problems/sql-55-quake-aftershock-sessions/')}>sql-55-quake-aftershock-sessions</a>: group `usgs_earthquakes` events into time-bounded aftershock bursts.
+- <a href={withBase('/problems/sql-56-taxi-zone-burst-sessions/')}>sql-56-taxi-zone-burst-sessions</a>: detect and rank high-volume taxi dispatch sessions per pickup zone.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="sql-sessionization-patterns"
+  questions={[
+    {
+      id: 'q1-nested-window-error',
+      prompt: "Why cannot you write SUM(CASE WHEN ts - LAG(ts) OVER (...) > INTERVAL '30 minutes' THEN 1 ELSE 0 END) OVER (...) in a single SELECT?",
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'SQL forbids subtracting two TIMESTAMP values.',
+          explanation: 'Subtracting timestamps yields an INTERVAL cleanly in DuckDB and Postgres.',
+        },
+        {
+          label: 'B',
+          text: 'Window functions cannot be nested directly inside another window function in the same query block.',
+          explanation: 'Compute LAG() in a first CTE, then run the cumulative SUM() over the boundary flag in a subsequent CTE.',
+        },
+        {
+          label: 'C',
+          text: 'CASE expressions cannot return integers 1 and 0.',
+          explanation: 'CASE returns integers cleanly; the restriction is solely on nesting window functions.',
+        },
+        {
+          label: 'D',
+          text: 'LAG() returns VARCHAR instead of TIMESTAMP.',
+          explanation: 'LAG() preserves the exact data type of its input expression.',
+        },
+      ],
+    },
+    {
+      id: 'q2-tied-timestamp-session',
+      prompt: 'Two events for user_id = 42 occur at the exact same timestamp after a 2-hour idle gap. Which window ORDER BY prevents splitting them into different sessions?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Use ORDER BY event_ts in LAG() and ORDER BY event_id in SUM().',
+          explanation: 'Different ORDER BY clauses cause SUM() to accumulate flags out of alignment with LAG().',
+        },
+        {
+          label: 'B',
+          text: 'Omit ROWS BETWEEN so RANGE averages the session IDs.',
+          explanation: 'Default RANGE would sum the 1 flag onto both rows, which works only if both rows got identical flags, yet deterministic tie-breakers are required across all operators.',
+        },
+        {
+          label: 'C',
+          text: 'Use the exact same deterministic ORDER BY event_ts, event_id in both LAG() and SUM() with ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW.',
+          explanation: 'Matching tie-breakers guarantee the first tied event carries flag 1 (incrementing session_id) and the second tied event sees delta 0 (flag 0) right after it.',
+        },
+        {
+          label: 'D',
+          text: 'Replace LAG() with LEAD().',
+          explanation: 'Swapping direction still requires matching deterministic ORDER BY clauses.',
+        },
+      ],
+    },
+    {
+      id: 'q3-multi-entity-group-by',
+      prompt: 'You partitioned both LAG() and SUM() by vendor_id. How must you summarize the resulting sessions?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'GROUP BY vendor_id, session_id',
+          explanation: 'Each vendor starts its own session_id counter at 1, so vendor_id must stay part of the GROUP BY key.',
+        },
+        {
+          label: 'B',
+          text: 'GROUP BY session_id only',
+          explanation: 'Grouping by session_id alone merges vendor 1 session 1 with vendor 2 session 1.',
+        },
+        {
+          label: 'C',
+          text: 'GROUP BY is_new_session',
+          explanation: 'Grouping by the 0/1 flag collapses the entire table into just two buckets.',
+        },
+        {
+          label: 'D',
+          text: 'DISTINCT ON (session_id)',
+          explanation: 'DISTINCT ON returns only one raw row per session rather than session aggregates.',
+        },
+      ],
+    },
+    {
+      id: 'q4-prev-null-flag',
+      prompt: "What happens if your boundary rule writes CASE WHEN ts - prev_ts > INTERVAL '30 minutes' THEN 1 ELSE 0 END without checking prev_ts IS NULL?",
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'The first event gets session_id = 1.',
+          explanation: 'Because ts - NULL is NULL, the condition is UNKNOWN and falls through to ELSE 0.',
+        },
+        {
+          label: 'B',
+          text: 'DuckDB throws a null-pointer exception.',
+          explanation: 'NULL arithmetic returns NULL cleanly in SQL.',
+        },
+        {
+          label: 'C',
+          text: 'The first event is deleted from the output.',
+          explanation: 'CASE expressions inside SELECT never delete rows.',
+        },
+        {
+          label: 'D',
+          text: 'The first session starts at session_id = 0 instead of 1 (still works for grouping, though inconsistent with 1-based numbering).',
+          explanation: 'Including WHEN prev_ts IS NULL THEN 1 keeps session IDs cleanly 1-indexed from the very first event.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (cannot nest LAG inside SUM directly), 2-C (identical deterministic ORDER BY in both windows), 3-A (GROUP BY
+    vendor_id, session_id), 4-D (prev_ts IS NULL starts sessions at 1 rather than 0).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'DuckDB Documentation: Window Functions (LAG and Running SUM)',
+      url: 'https://duckdb.org/docs/sql/functions/window_functions.html',
+      note: 'Reference for value functions (LAG/LEAD) and window frame execution.',
+    },
+    {
+      title: 'Snowflake Documentation: Sessionization Pattern with Window Functions',
+      url: 'https://docs.snowflake.com/en/sql-reference/functions/conditional_true_event',
+      note: 'Shows the standard LAG plus prefix-SUM sessionization pattern used across analytical warehouses.',
+    },
+    {
+      title: 'Postgresql.org: Window Function Mechanics and Ordering',
+      url: 'https://www.postgresql.org/docs/current/functions-window.html',
+      note: 'Details on peer tie handling and deterministic window sorting.',
+    },
+  ]}
+/>

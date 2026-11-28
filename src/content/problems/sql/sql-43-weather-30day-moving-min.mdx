@@ -1,0 +1,56 @@
+---
+id: sql-43-weather-30day-moving-min
+title: 30-Day Rolling Minimum Temperature
+type: sql
+difficulty: intermediate
+module: sql-in-depth
+tags:
+  - window-functions
+  - moving-window
+  - weather
+datasets:
+  - open_meteo_weather
+prompt: 'Compute a trailing 30-day rolling minimum of temp_min_c per city in open_meteo_weather using MIN(temp_min_c) OVER (PARTITION BY city ORDER BY obs_date ASC ROWS BETWEEN 29 PRECEDING AND CURRENT ROW). Return city, obs_date, temp_min_c, and rolling_30d_min_c, ordered by city ascending then obs_date ascending.'
+starterCode: |
+  SELECT
+    city,
+    obs_date,
+    temp_min_c
+  FROM open_meteo_weather
+  -- Add rolling_30d_min_c using ROWS BETWEEN 29 PRECEDING AND CURRENT ROW
+  ORDER BY city ASC, obs_date ASC;
+hints:
+  - 'Include the current row and 29 preceding rows to cover a 30-day window.'
+  - 'Use MIN(temp_min_c) OVER (PARTITION BY city ORDER BY obs_date ASC ROWS BETWEEN 29 PRECEDING AND CURRENT ROW).'
+  - 'Order final output by city ASC, obs_date ASC.'
+expectedQuery: |
+  SELECT
+    city,
+    obs_date,
+    temp_min_c,
+    MIN(temp_min_c) OVER (
+      PARTITION BY city
+      ORDER BY obs_date ASC
+      ROWS BETWEEN 29 PRECEDING AND CURRENT ROW
+    ) AS rolling_30d_min_c
+  FROM open_meteo_weather
+  ORDER BY city ASC, obs_date ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    city,
+    obs_date,
+    temp_min_c,
+    MIN(temp_min_c) OVER (
+      PARTITION BY city
+      ORDER BY obs_date ASC
+      ROWS BETWEEN 29 PRECEDING AND CURRENT ROW
+    ) AS rolling_30d_min_c
+  FROM open_meteo_weather
+  ORDER BY city ASC, obs_date ASC;
+explanation: Sliding MIN() over a 29 PRECEDING AND CURRENT ROW frame tracks the coldest overnight temperature experienced during the trailing 30-day window.
+---
+
+Compute the trailing 30-day rolling minimum of `temp_min_c` (`ROWS BETWEEN 29 PRECEDING AND CURRENT ROW`) for each `city` in `open_meteo_weather`.
+
+Return `city`, `obs_date`, `temp_min_c`, and `rolling_30d_min_c`, ordered by `city` ascending then `obs_date` ascending.

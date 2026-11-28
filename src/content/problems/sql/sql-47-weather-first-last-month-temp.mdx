@@ -1,0 +1,94 @@
+---
+id: sql-47-weather-first-last-month-temp
+title: First vs Last Day Temperature Change per Month
+type: sql
+difficulty: intermediate
+module: sql-in-depth
+tags:
+  - window-functions
+  - first-last-value
+  - weather
+datasets:
+  - open_meteo_weather
+prompt: "For each (city, obs_month) in open_meteo_weather where obs_month = CAST(DATE_TRUNC('month', obs_date) AS DATE), use FIRST_VALUE(temp_max_c) and LAST_VALUE(temp_max_c) over the full month frame (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) to extract first_day_max_c and last_day_max_c. Return one row per (city, obs_month) with city, obs_month, first_day_max_c, last_day_max_c, and monthly_change_c (ROUND(last_day_max_c - first_day_max_c, 2)), ordered by city ASC, obs_month ASC."
+starterCode: |
+  WITH monthly_endpoints AS (
+    SELECT
+      city,
+      CAST(DATE_TRUNC('month', obs_date) AS DATE) AS obs_month,
+      obs_date,
+      FIRST_VALUE(temp_max_c) OVER (
+        PARTITION BY city, CAST(DATE_TRUNC('month', obs_date) AS DATE)
+        ORDER BY obs_date ASC
+      ) AS first_day_max_c
+      -- Add LAST_VALUE(temp_max_c) with ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+    FROM open_meteo_weather
+  )
+  SELECT DISTINCT city, obs_month, first_day_max_c
+  FROM monthly_endpoints
+  ORDER BY city ASC, obs_month ASC;
+hints:
+  - "Without an explicit frame, LAST_VALUE defaults to RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW, returning the current row's own value instead of the month's final day."
+  - 'Use ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING on both FIRST_VALUE and LAST_VALUE.'
+  - 'Deduplicate to 1 row per (city, obs_month) with QUALIFY ROW_NUMBER() ... = 1 or SELECT DISTINCT, and compute ROUND(last_day_max_c - first_day_max_c, 2) AS monthly_change_c.'
+expectedQuery: |
+  WITH monthly_endpoints AS (
+    SELECT
+      city,
+      CAST(DATE_TRUNC('month', obs_date) AS DATE) AS obs_month,
+      obs_date,
+      FIRST_VALUE(temp_max_c) OVER (
+        PARTITION BY city, CAST(DATE_TRUNC('month', obs_date) AS DATE)
+        ORDER BY obs_date ASC
+        ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+      ) AS first_day_max_c,
+      LAST_VALUE(temp_max_c) OVER (
+        PARTITION BY city, CAST(DATE_TRUNC('month', obs_date) AS DATE)
+        ORDER BY obs_date ASC
+        ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+      ) AS last_day_max_c
+    FROM open_meteo_weather
+  )
+  SELECT DISTINCT
+    city,
+    obs_month,
+    first_day_max_c,
+    last_day_max_c,
+    ROUND(last_day_max_c - first_day_max_c, 2) AS monthly_change_c
+  FROM monthly_endpoints
+  ORDER BY city ASC, obs_month ASC;
+orderByMatters: true
+solution: |
+  WITH monthly_endpoints AS (
+    SELECT
+      city,
+      CAST(DATE_TRUNC('month', obs_date) AS DATE) AS obs_month,
+      obs_date,
+      FIRST_VALUE(temp_max_c) OVER (
+        PARTITION BY city, CAST(DATE_TRUNC('month', obs_date) AS DATE)
+        ORDER BY obs_date ASC
+        ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+      ) AS first_day_max_c,
+      LAST_VALUE(temp_max_c) OVER (
+        PARTITION BY city, CAST(DATE_TRUNC('month', obs_date) AS DATE)
+        ORDER BY obs_date ASC
+        ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+      ) AS last_day_max_c
+    FROM open_meteo_weather
+  )
+  SELECT DISTINCT
+    city,
+    obs_month,
+    first_day_max_c,
+    last_day_max_c,
+    ROUND(last_day_max_c - first_day_max_c, 2) AS monthly_change_c
+  FROM monthly_endpoints
+  ORDER BY city ASC, obs_month ASC;
+explanation: LAST_VALUE() requires ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING to look forward to the end of the partition instead of stopping at the current row.
+---
+
+For every `(city, obs_month)` in `open_meteo_weather` (with `obs_month = CAST(DATE_TRUNC('month', obs_date) AS DATE)`), extract the first and last calendar day `temp_max_c` values using `FIRST_VALUE` and `LAST_VALUE`.
+
+Be sure to specify `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` so `LAST_VALUE` reaches the true end of each month.
+
+Return 48 rows (`city`, `obs_month`, `first_day_max_c`, `last_day_max_c`, and `monthly_change_c = ROUND(last_day_max_c - first_day_max_c, 2)`), ordered by `city` ascending then `obs_month` ascending.

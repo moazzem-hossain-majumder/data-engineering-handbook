@@ -1,0 +1,70 @@
+---
+id: sql-29-zones-both-pickup-and-dropoff
+title: Zones Used for Both Pickups and Dropoffs
+type: sql
+difficulty: beginner
+module: sql-in-depth
+tags:
+  - set-operations
+  - intersect
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+  - nyc_taxi_zones
+prompt: 'Use INTERSECT to find taxi zone IDs appearing as both a pickup (pu_location_id) and a dropoff (do_location_id) in nyc_yellow_taxi, then join nyc_taxi_zones to return location_id, borough, and zone ordered by location_id ascending.'
+starterCode: |
+  WITH active_both AS (
+    SELECT pu_location_id AS location_id FROM nyc_yellow_taxi
+    -- Add INTERSECT with do_location_id
+  )
+  SELECT
+    z.location_id,
+    z.borough,
+    z.zone
+  FROM active_both a
+  JOIN nyc_taxi_zones z
+    ON a.location_id = z.location_id
+  ORDER BY z.location_id ASC;
+hints:
+  - 'Place INTERSECT between SELECT pu_location_id AS location_id FROM nyc_yellow_taxi and SELECT do_location_id AS location_id FROM nyc_yellow_taxi.'
+  - 'INTERSECT removes duplicates automatically, yielding distinct shared zone IDs.'
+  - 'Join nyc_taxi_zones and order by z.location_id ASC.'
+expectedQuery: |
+  WITH active_both AS (
+    SELECT pu_location_id AS location_id
+    FROM nyc_yellow_taxi
+    INTERSECT
+    SELECT do_location_id AS location_id
+    FROM nyc_yellow_taxi
+  )
+  SELECT
+    z.location_id,
+    z.borough,
+    z.zone
+  FROM active_both a
+  JOIN nyc_taxi_zones z
+    ON a.location_id = z.location_id
+  ORDER BY z.location_id ASC;
+orderByMatters: true
+solution: |
+  WITH active_both AS (
+    SELECT pu_location_id AS location_id
+    FROM nyc_yellow_taxi
+    INTERSECT
+    SELECT do_location_id AS location_id
+    FROM nyc_yellow_taxi
+  )
+  SELECT
+    z.location_id,
+    z.borough,
+    z.zone
+  FROM active_both a
+  JOIN nyc_taxi_zones z
+    ON a.location_id = z.location_id
+  ORDER BY z.location_id ASC;
+explanation: INTERSECT computes the deduplicated set intersection between pickup and dropoff zone IDs before enriching each matching zone from nyc_taxi_zones.
+---
+
+Use `INTERSECT` to find all `location_id` values present in both `pu_location_id` and `do_location_id` of `nyc_yellow_taxi`.
+
+Join the intersection against `nyc_taxi_zones` and return `location_id`, `borough`, and `zone`, ordered by `location_id` ascending.

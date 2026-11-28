@@ -1,0 +1,84 @@
+---
+id: sql-51-weather-freezing-streaks
+title: Multi-Day Freezing Cold Snap Islands
+type: sql
+difficulty: advanced
+module: sql-in-depth
+tags:
+  - gaps-and-islands
+  - window-functions
+  - weather
+datasets:
+  - open_meteo_weather
+prompt: 'Detect consecutive freezing-day streaks (temp_min_c < 0.0) lasting 2 or more days per city in open_meteo_weather. Return city, streak_start, streak_end, streak_days, and min_temp_c (MIN(temp_min_c)), ordered by streak_days DESC, city ASC, streak_start ASC.'
+starterCode: |
+  WITH cold_days AS (
+    SELECT
+      city,
+      obs_date,
+      temp_min_c,
+      ROW_NUMBER() OVER (PARTITION BY city ORDER BY obs_date ASC) AS rn
+    FROM open_meteo_weather
+    WHERE temp_min_c < 0.0
+  )
+  -- Group islands, compute MIN(temp_min_c) AS min_temp_c, filter HAVING COUNT(*) >= 2
+  SELECT * FROM cold_days LIMIT 10;
+hints:
+  - 'Group by city and obs_date - CAST(rn AS INT).'
+  - 'Compute MIN(obs_date) AS streak_start, MAX(obs_date) AS streak_end, COUNT(*) AS streak_days, and MIN(temp_min_c) AS min_temp_c.'
+  - 'Keep streaks with HAVING COUNT(*) >= 2 and sort by streak_days DESC, city ASC, streak_start ASC.'
+expectedQuery: |
+  WITH cold_days AS (
+    SELECT
+      city,
+      obs_date,
+      temp_min_c,
+      ROW_NUMBER() OVER (PARTITION BY city ORDER BY obs_date ASC) AS rn
+    FROM open_meteo_weather
+    WHERE temp_min_c < 0.0
+  )
+  SELECT
+    city,
+    MIN(obs_date) AS streak_start,
+    MAX(obs_date) AS streak_end,
+    COUNT(*) AS streak_days,
+    MIN(temp_min_c) AS min_temp_c
+  FROM cold_days
+  GROUP BY city, obs_date - CAST(rn AS INT)
+  HAVING COUNT(*) >= 2
+  ORDER BY streak_days DESC, city ASC, streak_start ASC;
+orderByMatters: true
+solution: |
+  WITH cold_days AS (
+    SELECT
+      city,
+      obs_date,
+      temp_min_c,
+      ROW_NUMBER() OVER (PARTITION BY city ORDER BY obs_date ASC) AS rn
+    FROM open_meteo_weather
+    WHERE temp_min_c < 0.0
+  )
+  SELECT
+    city,
+    MIN(obs_date) AS streak_start,
+    MAX(obs_date) AS streak_end,
+    COUNT(*) AS streak_days,
+    MIN(temp_min_c) AS min_temp_c
+  FROM cold_days
+  GROUP BY city, obs_date - CAST(rn AS INT)
+  HAVING COUNT(*) >= 2
+  ORDER BY streak_days DESC, city ASC, streak_start ASC;
+explanation: Filtering to temp_min_c < 0.0 before numbering turns multi-day freezes into discrete islands with aggregate duration and lowest observed temperature.
+---
+
+Filter `open_meteo_weather` to freezing days (`temp_min_c < 0.0`) and group consecutive runs of `2` or more days per `city`.
+
+Return:
+
+- `city`
+- `streak_start`
+- `streak_end`
+- `streak_days`
+- `min_temp_c` (`MIN(temp_min_c)`)
+
+Order by `streak_days DESC, city ASC, streak_start ASC`.

@@ -1,0 +1,262 @@
+---
+title: Auditing Pipeline Regressions with git log and git bisect
+description: Track down subtle SQL or transform bugs across hundreds of commits using git log -S pickaxe, blame, automated git bisect, and safe git revert.
+track: foundations
+module: git-and-github
+moduleNumber: 2
+order: 5
+difficulty: intermediate
+estimatedMinutes: 15
+prerequisites:
+  - rebasing-and-conflict-resolution
+tags:
+  - git
+  - git-log
+  - git-bisect
+  - git-revert
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+An executive dashboard reports a sudden 14% drop in daily net revenue starting sometime across the past 128 commits, yet none of the recent PR titles mention revenue. Manually checking out commit after commit or guessing by file timestamps wastes hours. Surgical history queries (`git log -S`, `git blame -w`) paired with binary search (`git bisect run`) isolate the exact culprit commit in at most 7 steps (`log2(128) = 7`), letting you inspect the breaking diff and ship a clean `git revert`.
+
+## Core idea
+
+Before running binary search, narrow suspects rapidly with targeted `git log` filters:
+
+- `git log --oneline --follow -- models/mart_revenue.sql`: lists commits touching a specific file even across renames (`--follow`).
+- `git log -S "refund_amount" --oneline`: the **pickaxe** search finds commits where the occurrence count of `"refund_amount"` changed (added, removed, or deleted during a refactor).
+- `git log -G "ROUND\(.*, 2\)" --patch`: searches actual diff lines matching a regular expression.
+- `git blame -w -L 12,28 models/mart_revenue.sql`: attributes each SQL line to its commit SHA while ignoring whitespace-only formatting commits (`-w`).
+
+When the bug arises from an interaction across multiple files or subtle test breakage, `git bisect` performs binary search between a known-bad commit (`HEAD`) and an older known-good release tag (`v2.1.0`):
+
+```mermaid
+flowchart LR
+  Good["v2.1.0: C1 (good)"] --> Mid1["C64 (step 1: good)"]
+  Mid1 --> Mid2["C96 (step 2: bad)"]
+  Mid2 --> Mid3["C80 (step 3: good)"]
+  Mid3 --> Culprit["... isolates bad commit in 7 steps for 128 commits"]
+  Culprit --> Revert["git bisect reset + git revert bad_sha"]
+```
+
+You can drive `git bisect` manually with `git bisect good` / `git bisect bad`, or fully automatically via `git bisect run <test-command>`. In automated mode, `git bisect run` executes your command at each midpoint commit and branches purely on its exit code:
+
+- Exit `0`: commit is **good**.
+- Exit `1` through `127` (except `125`): commit is **bad**.
+- Exit `125`: special code telling `git bisect` to **skip** an untestable commit (for example, an intermediate syntax error unrelated to the regression).
+
+Once you isolate the offending SHA (say `4f8a21c`), exit bisect mode with `git bisect reset` so `HEAD` returns to your active branch, inspect `git show 4f8a21c`, and undo the bug on shared `main` with `git revert 4f8a21c` (which creates a new inverse commit safely without rewriting shared history).
+
+## Worked example
+
+Suppose `tests/test_revenue.py` passes on tag `v2.1.0` (64 commits ago) and fails on `HEAD`. Use `git log -S` first to check suspicious token changes, then let `git bisect run` pinpoint the exact commit automatically and revert it cleanly:
+
+```bash
+# 1. Check which recent commits altered occurrences of "discount_amt"
+git log -S "discount_amt" --oneline -n 5
+
+# 2. Run automated binary search across 64 commits (at most 6 steps)
+git bisect start HEAD v2.1.0
+git bisect run python3 -m pytest -q tests/test_revenue.py
+
+# 3. Inspect the isolated culprit, return HEAD to branch, and revert safely
+git show --stat 4f8a21c
+git bisect reset
+git switch -c fix/revert-double-discount
+git revert --no-edit 4f8a21c
+```
+
+Example terminal output from the search and bisect steps:
+
+```text
+4f8a21c refactor(sql): simplify net_revenue projection
+91b0c3e docs: update dbt runbook
+
+Bisecting: 32 revisions left to test after this (roughly 5 steps)
+[8d2e110] feat(ingest): add weather backoff jitter
+1 passed in 0.14s
+Bisecting: 16 revisions left to test after this (roughly 4 steps)
+[c04a719] chore(ci): bump ruff to 0.8.2
+1 passed in 0.13s
+...
+4f8a21c5e1092a3b44019e7c8a21f40219c3e101 is the first bad commit
+commit 4f8a21c5e1092a3b44019e7c8a21f40219c3e101
+Author: Alex Rivera <alex@example.com>
+Date:   Thu Nov 26 14:22:10 2026 +0000
+
+    refactor(sql): simplify net_revenue projection
+
+ models/marts/mart_revenue.sql | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+Previous HEAD position was 4f8a21c refactor(sql): simplify net_revenue projection
+Switched to branch 'main'
+Switched to a new branch 'fix/revert-double-discount'
+[fix/revert-double-discount 77e904a] Revert "refactor(sql): simplify net_revenue projection"
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+```
+
+In under one second, `git bisect run` narrowed 64 commits down to `4f8a21c` (`refactor(sql): simplify net_revenue projection`), `git bisect reset` restored `main`, and `git revert` produced commit `77e904a` ready for PR review without rewriting `main`'s history.
+
+## Common mistakes
+
+- **Forgetting `git bisect reset` after isolating the culprit:** Symptom: after `git bisect` prints `4f8a21c is the first bad commit`, you stay in detached `HEAD` pointing at a historical commit and start coding fixes on top of week-old code. Fix: always run `git bisect reset` as soon as you record the culprit SHA.
+- **Using `git reset --hard` instead of `git revert` on `main`:** Symptom: resetting `main` backward erases pushed commits locally and breaks every teammate's next `git pull`. Fix: reserve `git reset` for unpushed local branches; use `git revert <sha>` for shared history.
+- **Running `git bisect run` with a script modified inside the working tree:** Symptom: keeping `tests/test_revenue.py` as a tracked, uncommitted modification causes `git bisect` checkout jumps to abort or discard your test. Fix: write a temporary untracked verification script (`verify_bug.py`) or run an existing committed test outside tracked diff conflicts.
+- **Blaming lines straight into a formatting commit:** Symptom: `git blame` attributes every SQL line to last month's `sqlfluff` reformat PR instead of the author who wrote the formula. Fix: pass `git blame -w` for whitespace changes or `git blame --ignore-rev <format-sha>` to look past pure formatting commits.
+
+## Practice
+
+In a local repository with at least 8 commits, test `git log -S "<identifier>" --oneline` on a key column or function name, then practice a 3-step `git bisect start HEAD HEAD~7` session and finish cleanly with `git bisect reset`. Complete the Module 2 coding problem <a href={withBase('/problems/py-02-git-ignore-matcher/')}>Git Ignore Matcher</a> or explore more exercises in the <a href={withBase('/problems/')}>Problems catalog</a>.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="git-history-and-bisect"
+  questions={[
+    {
+      id: 'q1-bisect-steps',
+      prompt: 'Roughly how many commit checks does git bisect require to pinpoint one regression across 1,024 commits?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Around 512 checks (linear scan from the midpoint).',
+          explanation: 'Binary search halves the remaining commit range at each step rather than scanning linearly.',
+        },
+        {
+          label: 'B',
+          text: 'Around 10 checks (log2(1024) = 10).',
+          explanation: 'Because each step eliminates half of the remaining range, 1,024 commits take at most 10 bisect steps.',
+        },
+        {
+          label: 'C',
+          text: 'Exactly 1,024 checks.',
+          explanation: 'Checking every commit takes O(N) time; git bisect runs in O(log N) steps.',
+        },
+        {
+          label: 'D',
+          text: 'Always 2 checks regardless of commit history size.',
+          explanation: 'Step count grows logarithmically with the commit span between good and bad.',
+        },
+      ],
+    },
+    {
+      id: 'q2-revert-vs-reset',
+      prompt: 'Once git bisect identifies a buggy commit already pushed to shared main, how should you undo it?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Run git reset --hard <good-sha> and git push --force to main.',
+          explanation: 'Rewriting shared main history breaks collaborators and is blocked by branch protection.',
+        },
+        {
+          label: 'B',
+          text: 'Run git bisect skip on the bad commit.',
+          explanation: 'git bisect skip only moves past untestable commits during debugging and does not alter repository history.',
+        },
+        {
+          label: 'C',
+          text: 'Run git bisect reset, then create a new inverse commit with git revert <bad-sha>.',
+          explanation: 'git revert preserves shared history while cleanly reversing the buggy diff in a reviewable PR.',
+        },
+        {
+          label: 'D',
+          text: 'Run git rm --cached on the modified SQL model.',
+          explanation: 'Untracking the SQL model deletes production model code from main rather than fixing the logic bug.',
+        },
+      ],
+    },
+    {
+      id: 'q3-bisect-reset',
+      prompt: 'What state is your repository left in right after git bisect prints "X is the first bad commit" and before you run git bisect reset?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Detached HEAD checked out at the historical culprit commit X.',
+          explanation: 'Always run git bisect reset immediately to exit bisect mode and return HEAD to your active branch.',
+        },
+        {
+          label: 'B',
+          text: 'Commit X is already reverted and pushed to origin/main.',
+          explanation: 'git bisect is read-only diagnosis; it never reverts or pushes commits.',
+        },
+        {
+          label: 'C',
+          text: 'All commits after X are deleted from .git/objects.',
+          explanation: 'Bisect checks out commits temporarily without deleting any objects.',
+        },
+        {
+          label: 'D',
+          text: 'Your working tree is switched automatically onto a new fix branch.',
+          explanation: 'You remain in detached HEAD until you explicitly run git bisect reset.',
+        },
+      ],
+    },
+    {
+      id: 'q4-log-pickaxe-exit125',
+      prompt: 'When using git bisect run ./verify.sh, what should ./verify.sh exit with if an intermediate commit fails to compile for an unrelated reason?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Exit 0 so bisect treats the broken build as healthy.',
+          explanation: 'Exit 0 marks the commit good and misleads binary search toward the wrong half of history.',
+        },
+        {
+          label: 'B',
+          text: 'Exit 1 so bisect blames the unrelated build error as the regression.',
+          explanation: 'Exit 1 marks the commit bad, pointing bisect to the unrelated build break instead of your bug.',
+        },
+        {
+          label: 'C',
+          text: 'Exit 2 so git bisect aborts immediately.',
+          explanation: 'Any exit code 1..127 except 125 marks the commit bad rather than skipping.',
+        },
+        {
+          label: 'D',
+          text: 'Exit 125 so git bisect skips that untestable commit and picks a nearby revision.',
+          explanation: 'Exit code 125 is reserved by git bisect run to skip unbuildable or untestable intermediate commits.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (10 steps via binary search), 2-C (use git revert on shared branches), 3-A (detached HEAD until git bisect reset),
+    4-D (exit 125 skips untestable commits).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Git Reference: git-bisect',
+      url: 'https://git-scm.com/docs/git-bisect',
+      note: 'Documents manual good/bad checks, automated git bisect run, and special exit code 125.',
+    },
+    {
+      title: 'Git Reference: git-log (-S and -G pickaxe search)',
+      url: 'https://git-scm.com/docs/git-log',
+      note: 'Covers -S string occurrence diff search, -G regex diff search, and --follow rename tracking.',
+    },
+    {
+      title: 'data-engineering-community/data-engineering-wiki',
+      url: 'https://github.com/data-engineering-community/data-engineering-wiki',
+      note: 'Community engineering practices covering version control and debugging workflows.',
+    },
+  ]}
+/>

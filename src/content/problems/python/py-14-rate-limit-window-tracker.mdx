@@ -1,0 +1,121 @@
+---
+id: py-14-rate-limit-window-tracker
+title: Enforce Sliding-Window API Rate Limits with a Deque
+type: python
+difficulty: intermediate
+module: python-for-data
+tags:
+  - rate-limiting
+  - deque
+  - sliding-window
+  - api
+prompt: Implement SlidingWindowLimiter(max_requests, window_seconds, clock=time.monotonic) with allow(now=None) and wait_time(now=None) using a collections.deque of timestamps.
+starterCode: |
+  from collections import deque
+  import time
+  from typing import Callable
+
+
+  class SlidingWindowLimiter:
+      def __init__(
+          self,
+          max_requests: int,
+          window_seconds: float,
+          clock: Callable[[], float] = time.monotonic,
+      ) -> None:
+          # Validate arguments and initialize deque timestamp history
+          raise NotImplementedError
+
+      def allow(self, now: float | None = None) -> bool:
+          # Evict expired timestamps (<= t - window_seconds); record and return True if under quota
+          raise NotImplementedError
+
+      def wait_time(self, now: float | None = None) -> float:
+          # Return 0.0 if a slot is available now, else seconds until oldest timestamp expires
+          raise NotImplementedError
+hints:
+  - 'Validate max_requests >= 1 and window_seconds > 0 in __init__, raising ValueError otherwise.'
+  - 'Evict from the left of self._timestamps while self._timestamps and self._timestamps[0] <= t - self.window_seconds.'
+  - 'When full, the oldest recorded request expires at self._timestamps[0] + self.window_seconds.'
+solution: |
+  from collections import deque
+  import time
+  from typing import Callable
+
+
+  class SlidingWindowLimiter:
+      def __init__(
+          self,
+          max_requests: int,
+          window_seconds: float,
+          clock: Callable[[], float] = time.monotonic,
+      ) -> None:
+          if max_requests < 1:
+              raise ValueError(f"max_requests must be >= 1, got {max_requests}")
+          if window_seconds <= 0:
+              raise ValueError(f"window_seconds must be > 0, got {window_seconds}")
+          self.max_requests = max_requests
+          self.window_seconds = float(window_seconds)
+          self._clock = clock
+          self._timestamps: deque[float] = deque()
+
+      def _evict(self, current: float) -> None:
+          cutoff = current - self.window_seconds
+          while self._timestamps and self._timestamps[0] <= cutoff:
+              self._timestamps.popleft()
+
+      def allow(self, now: float | None = None) -> bool:
+          current = self._clock() if now is None else float(now)
+          self._evict(current)
+          if len(self._timestamps) < self.max_requests:
+              self._timestamps.append(current)
+              return True
+          return False
+
+      def wait_time(self, now: float | None = None) -> float:
+          current = self._clock() if now is None else float(now)
+          self._evict(current)
+          if len(self._timestamps) < self.max_requests:
+              return 0.0
+          return max(0.0, (self._timestamps[0] + self.window_seconds) - current)
+tests: |
+  def test_allows_up_to_quota_and_recovers_after_window():
+      limiter = SlidingWindowLimiter(max_requests=3, window_seconds=10.0)
+      assert limiter.allow(now=100.0) is True
+      assert limiter.allow(now=102.0) is True
+      assert limiter.allow(now=105.0) is True
+      assert limiter.allow(now=108.0) is False
+      assert round(limiter.wait_time(now=108.0), 4) == 2.0
+      assert limiter.allow(now=110.0) is True
+      assert limiter.allow(now=110.5) is False
+      assert round(limiter.wait_time(now=110.5), 4) == 1.5
+
+  def test_uses_injected_clock():
+      t = [50.0]
+      limiter = SlidingWindowLimiter(2, 5.0, clock=lambda: t[0])
+      assert limiter.allow() is True
+      t[0] = 51.0
+      assert limiter.allow() is True
+      assert limiter.allow() is False
+      t[0] = 55.0
+      assert limiter.wait_time() == 0.0
+      assert limiter.allow() is True
+
+  def test_invalid_constructor_args():
+      for max_req, win in [(0, 1.0), (2, 0.0), (2, -5.0)]:
+          raised = False
+          try:
+              SlidingWindowLimiter(max_req, win)
+          except ValueError:
+              raised = True
+          assert raised
+explanation: A sliding-window deque enforces exact rolling request budgets without sleep-free testing hacks when a monotonic clock callable is injected.
+---
+
+Implement `SlidingWindowLimiter` using `collections.deque` to track request timestamps in a sliding window.
+
+Requirements:
+
+- `__init__(self, max_requests: int, window_seconds: float, clock: Callable[[], float] = time.monotonic)`: raise `ValueError` if `max_requests < 1` or `window_seconds <= 0`.
+- `allow(self, now: float | None = None) -> bool`: use `clock()` when `now is None`; evict expired timestamps (`ts <= now - window_seconds`), then if under `max_requests`, record `now` and return `True`; otherwise return `False`.
+- `wait_time(self, now: float | None = None) -> float`: evict expired timestamps, return `0.0` if capacity is open, or `(oldest_ts + window_seconds) - now` otherwise.

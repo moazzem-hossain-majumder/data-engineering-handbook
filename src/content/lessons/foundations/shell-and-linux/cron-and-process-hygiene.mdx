@@ -1,0 +1,268 @@
+---
+title: Scheduling with cron and Safe Lockfiles
+description: Run recurring shell pipelines under cron safely using explicit PATHs, kernel flock locks, bounded timeouts, and signal traps.
+track: foundations
+module: shell-and-linux
+moduleNumber: 1
+order: 6
+difficulty: intermediate
+estimatedMinutes: 15
+prerequisites:
+  - permissions-env-ssh
+tags:
+  - cron
+  - flock
+  - process-hygiene
+  - signals
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Before teams adopt Airflow or Dagster, recurring ingestion scripts and database maintenance jobs routinely run on `cron` or systemd timers. Naive `cron` jobs fail in predictable, costly ways: during a slow API backfill, the 02:00 run has not finished when the 02:15 run starts, piling up duplicate writers that corrupt staging files or exhaust RAM. Worse, scripts written and tested in an interactive terminal often break at midnight because `cron` launches commands in a stripped environment with a minimal `PATH`.
+
+## Core idea
+
+A `crontab` entry specifies five schedule fields followed by the command:
+
+```text
+# m  h  dom mon dow  command
+  */15 * *  *   *    /opt/etl/bin/run_hourly_ingest.sh >> /var/log/etl/ingest.log 2>&1
+```
+
+Three `cron` quirks catch data engineers off guard:
+
+- Minimal environment: `cron` defaults to `SHELL=/bin/sh`, runs from `$HOME` rather than your project directory, and sets a bare `PATH=/usr/bin:/bin`. Virtual environments, `dbt`, `duckdb`, and `jq` in `/usr/local/bin` or `/opt/venv/bin` fail with `command not found` unless the script sets `PATH` explicitly or invokes absolute paths.
+- Unescaped `%` characters: `cron` translates any unescaped `%` in a command line into a newline and passes the remainder as `stdin`. Writing `date +%Y-%m-%d` directly inside `crontab` breaks the command unless escaped (`date +\%Y-\%m-\%d`) or placed inside a dedicated wrapper `.sh` file.
+- Overlapping runs: `cron` fires on wall-clock schedule without checking whether the prior run finished.
+
+```mermaid
+flowchart TD
+  Cron["cron triggers at minute :00, :15, :30, :45"] --> Flock["Acquire non-blocking flock on FD 200"]
+  Flock -->|"Lock held by active run"| Skip["Log overlap skip and exit 0 cleanly"]
+  Flock -->|"Lock acquired"| Run["Run pipeline with timeout 600s and trap cleanup"]
+  Run --> Release["Process exits or crashes -> kernel releases lock FD"]
+```
+
+To prevent overlapping runs cleanly, use Linux `flock` rather than creating marker files with `touch /tmp/job.lock`. A marker file created with `touch` remains on disk if the kernel kills the process (`SIGKILL` / OOM kill), blocking every future scheduled run until an operator deletes it manually. By contrast, `flock -n` acquires an advisory lock on an open file descriptor managed by the kernel; the instant the process terminates for any reason (including `SIGKILL`), the kernel closes the file descriptor and releases the lock automatically.
+
+Pair `flock` with two other process-hygiene controls:
+
+- `timeout 600s`: kills a stalled `curl` or hung SSH transfer after 10 minutes instead of holding locks for days.
+- `trap cleanup EXIT INT TERM`: deletes temporary staging files on normal exit or `SIGTERM` (`15`, graceful stop), while keeping cleanup out of `SIGKILL` (`9`, unblockable force kill).
+
+## Worked example
+
+Write a wrapper script (`run_hourly_ingest.sh`) that locks on file descriptor `200`, bounds execution with `timeout`, traps temporary files on exit, and proves overlap safety by launching two concurrent invocations in parallel:
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PATH="/opt/venv/bin:/usr/local/bin:/usr/bin:/bin"
+LOCK_FILE="/tmp/hourly_ingest.lock"
+WORK_DIR=""
+
+cleanup() {
+  if [[ -n "$WORK_DIR" && -d "$WORK_DIR" ]]; then
+    rm -rf "$WORK_DIR"
+  fi
+}
+trap cleanup EXIT INT TERM
+
+# Open LOCK_FILE on descriptor 200 and attempt non-blocking exclusive lock
+exec 200>"$LOCK_FILE"
+if ! flock -n 200; then
+  printf '%s SKIP previous ingest still holding %s\n' "$(date -u +%FT%TZ)" "$LOCK_FILE" >&2
+  exit 0
+fi
+
+WORK_DIR="$(mktemp -d)"
+printf '%s START pid=%d work=%s\n' "$(date -u +%FT%TZ)" "$$" "$WORK_DIR"
+
+# Simulate bounded 2-second extraction task inside timeout
+timeout 10s bash -c 'sleep 2; echo "rows_extracted=1500"'
+printf '%s DONE pid=%d\n' "$(date -u +%FT%TZ)" "$$"
+```
+
+Now launch two copies simultaneously (`&`) to mimic `cron` triggering while the previous run is active:
+
+```bash
+chmod +x /tmp/run_hourly_ingest.sh
+/tmp/run_hourly_ingest.sh &
+sleep 0.2
+/tmp/run_hourly_ingest.sh
+wait
+```
+
+Resulting output across `stdout` and `stderr`:
+
+```text
+2026-11-28T02:00:00Z START pid=41201 work=/tmp/tmp.8kP9wV1x2a
+2026-11-28T02:00:00Z SKIP previous ingest still holding /tmp/hourly_ingest.lock
+rows_extracted=1500
+2026-11-28T02:00:02Z DONE pid=41201
+```
+
+Notice how the second process immediately detected the active lock via `flock -n 200`, emitted a structured skip line, and exited `0` without corrupting `WORK_DIR` or hanging indefinitely. When `pid=41201` finished at `02:00:02Z`, `trap cleanup EXIT` deleted `/tmp/tmp.8kP9wV1x2a` and the kernel released FD `200` automatically.
+
+## Common mistakes
+
+- **Locking with `touch /tmp/ingest.lock` instead of `flock`:** Symptom: an OOM kill hits the Python job halfway through, leaving `/tmp/ingest.lock` stranded on disk so every subsequent `cron` trigger exits without doing any work for days. Fix: use `flock -n` on a file descriptor (`exec 200>"$LOCK_FILE"`) so kernel process teardown always frees the lock.
+- **Relying on interactive shell `$PATH` inside `crontab`:** Symptom: `./ingest.sh` works over SSH, then fails under `cron` with `jq: command not found` or `python3: No module named polars`. Fix: set `PATH` explicitly at the top of the wrapper script and invoke virtualenv binaries by full path.
+- **Putting unescaped `%` inside a `crontab` command line:** Symptom: adding `0 * * * * python load.py --date $(date +%F)` fails at runtime with syntax errors because `cron` splits the command at `%`. Fix: put date formatting inside a shell script file, or escape literal percent signs as `\%`.
+- **Silencing logs with `> /dev/null 2>&1`:** Symptom: an ingestion job fails silently for a week while operators have zero stderr tracebacks to inspect. Fix: append both streams to a log file (`>> /var/log/etl/ingest.log 2>&1`) paired with `logrotate` so disks do not fill up.
+
+## Practice
+
+Experiment with the wrapper script above by sending `SIGTERM` (`kill -TERM`) to the background run before its 2-second sleep completes, and verify that `cleanup` removes `$WORK_DIR` and the next run acquires FD `200` cleanly. Next, implement environment-variable configuration validation in Python with <a href={withBase('/problems/py-01-env-config-parser/')}>Env Config Parser</a> or view all exercises in the <a href={withBase('/problems/')}>Problems catalog</a>.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="shell-cron-and-process-hygiene"
+  questions={[
+    {
+      id: 'q1-flock-vs-touch',
+      prompt: 'Why is kernel flock safer than creating a lockfile with touch /tmp/job.lock and removing it at the end of a script?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'touch lockfiles cannot be created inside /tmp on Linux.',
+          explanation: 'Any user can create files inside /tmp; the flaw is stale lock persistence across crashes, not permissions.',
+        },
+        {
+          label: 'B',
+          text: 'If the process crashes or receives SIGKILL, the kernel automatically closes the file descriptor and releases the flock lock.',
+          explanation: 'A touch lockfile stays behind after SIGKILL or an OOM kill, blocking future runs until manually deleted.',
+        },
+        {
+          label: 'C',
+          text: 'flock automatically restarts failed jobs with exponential backoff.',
+          explanation: 'flock handles mutual exclusion only; orchestration tools or retry wrappers handle retries.',
+        },
+        {
+          label: 'D',
+          text: 'flock encrypts temporary staging files on disk.',
+          explanation: 'flock places advisory locks on file descriptors and performs no file encryption.',
+        },
+      ],
+    },
+    {
+      id: 'q2-cron-path',
+      prompt: 'A script runs cleanly in your SSH terminal, but fails under cron with "duckdb: command not found". What is the likeliest cause?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'cron executes with a minimal default PATH and does not source interactive shell startup files like ~/.bashrc.',
+          explanation: 'Set PATH explicitly at the top of your wrapper script or call tools like /usr/local/bin/duckdb by full path.',
+        },
+        {
+          label: 'B',
+          text: 'cron forbids running compiled binaries and only executes Python.',
+          explanation: 'cron executes any binary or script available on the resolved PATH with execute permissions.',
+        },
+        {
+          label: 'C',
+          text: 'duckdb detects cron and refuses non-interactive runs.',
+          explanation: 'duckdb runs non-interactively in pipelines once the binary path is resolved.',
+        },
+        {
+          label: 'D',
+          text: 'Because stdout was redirected before stderr.',
+          explanation: 'Redirection order affects where errors are logged, not whether the binary is found on PATH.',
+        },
+      ],
+    },
+    {
+      id: 'q3-cron-percent',
+      prompt: 'What happens if you place an unescaped % character (such as date +%F) directly inside a crontab entry?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'cron treats % as a comment character and ignores the rest of the line.',
+          explanation: 'Hash (#) marks comments in crontab; % has a special newline-and-stdin meaning.',
+        },
+        {
+          label: 'B',
+          text: 'cron runs the command at 100% CPU priority.',
+          explanation: '% has no effect on process scheduling priority (nice values).',
+        },
+        {
+          label: 'C',
+          text: 'cron expands % into the current working directory.',
+          explanation: 'cron leaves working directory at $HOME and does not expand % to a path.',
+        },
+        {
+          label: 'D',
+          text: 'cron converts % into a newline, truncating the command and sending the remainder to stdin.',
+          explanation: 'Escape literal percent signs as \\% in crontab, or move date logic inside a script file.',
+        },
+      ],
+    },
+    {
+      id: 'q4-signals',
+      prompt: 'Which signal allows a Bash trap handler to delete temporary staging files before exiting?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'SIGKILL (kill -9) only.',
+          explanation: 'SIGKILL cannot be caught, blocked, or trapped by any user-space process.',
+        },
+        {
+          label: 'B',
+          text: 'SIGSTOP only.',
+          explanation: 'SIGSTOP pauses execution without terminating or running EXIT traps.',
+        },
+        {
+          label: 'C',
+          text: 'SIGTERM (kill -15) or SIGINT, caught by trap cleanup EXIT INT TERM.',
+          explanation: 'SIGTERM requests graceful termination so trap handlers run cleanup before exiting.',
+        },
+        {
+          label: 'D',
+          text: 'SIGSEGV inside an unbuffered pipe.',
+          explanation: 'Segmentation faults indicate memory corruption rather than graceful orchestration shutdowns.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (kernel frees flock on crash), 2-A (cron uses minimal PATH), 3-D (unescaped % acts as newline in crontab), 4-C
+    (SIGTERM is catchable via trap while SIGKILL is not).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Linux man-pages: flock(1)',
+      url: 'https://man7.org/linux/man-pages/man1/flock.1.html',
+      note: 'Documents -n (--nonblock), exit code customization (-E), and file-descriptor lock semantics.',
+    },
+    {
+      title: 'Linux man-pages: crontab(5)',
+      url: 'https://man7.org/linux/man-pages/man5/crontab.5.html',
+      note: 'Covers crontab schedule fields, environment defaults, and percent-sign handling.',
+    },
+    {
+      title: 'josephmachado/data_engineering_best_practices',
+      url: 'https://github.com/josephmachado/data_engineering_best_practices',
+      note: 'Practical operational checklists for reliable batch pipeline execution and failure isolation.',
+    },
+  ]}
+/>

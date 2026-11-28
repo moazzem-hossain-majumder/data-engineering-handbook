@@ -1,0 +1,45 @@
+---
+id: sql-01-null-passenger-count
+title: Count NULL vs Non-NULL Passenger Counts
+type: sql
+difficulty: beginner
+module: sql-in-depth
+tags:
+  - nulls
+  - aggregation
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+prompt: 'Query nyc_yellow_taxi to return one summary row with three columns: null_passenger_trips (rows where passenger_count IS NULL), non_null_passenger_trips (rows where passenger_count IS NOT NULL), and total_trips.'
+starterCode: |
+  SELECT
+    COUNT(*) AS total_trips
+  FROM nyc_yellow_taxi;
+  -- Add null_passenger_trips and non_null_passenger_trips using IS NULL / COUNT(column)
+hints:
+  - 'COUNT(*) counts every row, whereas COUNT(passenger_count) skips rows where passenger_count is NULL.'
+  - 'Use COUNT(*) FILTER (WHERE passenger_count IS NULL) or SUM(CASE WHEN passenger_count IS NULL THEN 1 ELSE 0 END) for null_passenger_trips.'
+  - 'Return columns in any order: null_passenger_trips, non_null_passenger_trips, total_trips.'
+expectedQuery: |
+  SELECT
+    COUNT(*) FILTER (WHERE passenger_count IS NULL) AS null_passenger_trips,
+    COUNT(passenger_count) AS non_null_passenger_trips,
+    COUNT(*) AS total_trips
+  FROM nyc_yellow_taxi;
+orderByMatters: false
+solution: |
+  SELECT
+    COUNT(*) FILTER (WHERE passenger_count IS NULL) AS null_passenger_trips,
+    COUNT(passenger_count) AS non_null_passenger_trips,
+    COUNT(*) AS total_trips
+  FROM nyc_yellow_taxi;
+explanation: COUNT(*) counts all rows regardless of NULLs, while COUNT(col) ignores NULL values in that column, making COUNT(*) - COUNT(col) or COUNT(*) FILTER (WHERE col IS NULL) reliable for auditing missing fields.
+---
+
+In `nyc_yellow_taxi`, some dispatch records arrive without a driver-entered `passenger_count` (`NULL`).
+
+Write a single-row SQL query returning:
+
+- `null_passenger_trips`: number of rows where `passenger_count IS NULL`
+- `non_null_passenger_trips`: number of rows where `passenger_count IS NOT NULL`
+- `total_trips`: total row count in `nyc_yellow_taxi`

@@ -1,0 +1,81 @@
+---
+id: sql-53-taxi-active-zone-day-islands
+title: Consecutive Active Pickup-Day Islands per Zone
+type: sql
+difficulty: advanced
+module: sql-in-depth
+tags:
+  - gaps-and-islands
+  - deduplication
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+prompt: 'First deduplicate nyc_yellow_taxi to distinct (pu_location_id, CAST(pickup_at AS DATE)) pairs so multiple trips on the same day do not break the date-minus-ROW_NUMBER() calculation. Find consecutive active-day islands per zone lasting between 5 and 30 days (COUNT(*) >= 5 AND COUNT(*) < 31). Return location_id, island_start, island_end, and active_days, ordered by active_days DESC, location_id ASC, island_start ASC.'
+starterCode: |
+  WITH zone_days AS (
+    SELECT DISTINCT
+      pu_location_id AS location_id,
+      CAST(pickup_at AS DATE) AS trip_date
+    FROM nyc_yellow_taxi
+  )
+  -- Assign ROW_NUMBER() OVER (PARTITION BY location_id ORDER BY trip_date ASC) and group islands with 5 <= active_days < 31
+  SELECT * FROM zone_days LIMIT 10;
+hints:
+  - 'Deduplicating to distinct (location_id, trip_date) first is essential; otherwise multiple trips on one date increment ROW_NUMBER() without advancing trip_date.'
+  - 'Number rows in a second CTE with ROW_NUMBER() OVER (PARTITION BY location_id ORDER BY trip_date ASC) AS rn.'
+  - 'Group by location_id and trip_date - CAST(rn AS INT), keeping HAVING COUNT(*) >= 5 AND COUNT(*) < 31.'
+expectedQuery: |
+  WITH zone_days AS (
+    SELECT DISTINCT
+      pu_location_id AS location_id,
+      CAST(pickup_at AS DATE) AS trip_date
+    FROM nyc_yellow_taxi
+  ),
+  numbered AS (
+    SELECT
+      location_id,
+      trip_date,
+      ROW_NUMBER() OVER (PARTITION BY location_id ORDER BY trip_date ASC) AS rn
+    FROM zone_days
+  )
+  SELECT
+    location_id,
+    MIN(trip_date) AS island_start,
+    MAX(trip_date) AS island_end,
+    COUNT(*) AS active_days
+  FROM numbered
+  GROUP BY location_id, trip_date - CAST(rn AS INT)
+  HAVING COUNT(*) >= 5 AND COUNT(*) < 31
+  ORDER BY active_days DESC, location_id ASC, island_start ASC;
+orderByMatters: true
+solution: |
+  WITH zone_days AS (
+    SELECT DISTINCT
+      pu_location_id AS location_id,
+      CAST(pickup_at AS DATE) AS trip_date
+    FROM nyc_yellow_taxi
+  ),
+  numbered AS (
+    SELECT
+      location_id,
+      trip_date,
+      ROW_NUMBER() OVER (PARTITION BY location_id ORDER BY trip_date ASC) AS rn
+    FROM zone_days
+  )
+  SELECT
+    location_id,
+    MIN(trip_date) AS island_start,
+    MAX(trip_date) AS island_end,
+    COUNT(*) AS active_days
+  FROM numbered
+  GROUP BY location_id, trip_date - CAST(rn AS INT)
+  HAVING COUNT(*) >= 5 AND COUNT(*) < 31
+  ORDER BY active_days DESC, location_id ASC, island_start ASC;
+explanation: Event-level tables can contain thousands of rows per day; deduplicating to (location_id, trip_date) first guarantees date - ROW_NUMBER() detects true calendar gaps.
+---
+
+Because `nyc_yellow_taxi` contains multiple trips per zone per day, applying `ROW_NUMBER()` directly to raw trips would shift `trip_date - rn` on every extra trip.
+
+First collapse `nyc_yellow_taxi` to distinct `(pu_location_id, CAST(pickup_at AS DATE))` pairs, then detect consecutive active-day islands per `location_id` where `active_days >= 5 AND active_days < 31`.
+
+Return `location_id`, `island_start`, `island_end`, and `active_days`, ordered by `active_days DESC, location_id ASC, island_start ASC`.

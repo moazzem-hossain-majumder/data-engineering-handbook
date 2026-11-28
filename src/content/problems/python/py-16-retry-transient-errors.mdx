@@ -1,0 +1,121 @@
+---
+id: py-16-retry-transient-errors
+title: Retry Transient Failures with Selective Exceptions
+type: python
+difficulty: intermediate
+module: python-for-data
+tags:
+  - retries
+  - backoff
+  - error-handling
+  - fault-tolerance
+prompt: Implement retry_call(...) to retry a callable only on specified transient exceptions using capped exponential delays and an injectable sleep_fn.
+starterCode: |
+  import time
+  from typing import Callable, TypeVar
+
+  T = TypeVar("T")
+
+
+  def retry_call(
+      fn: Callable[[], T],
+      max_attempts: int = 3,
+      retryable_exceptions: tuple[type[BaseException], ...] = (TimeoutError, ConnectionError),
+      base_delay: float = 0.1,
+      max_delay: float = 5.0,
+      sleep_fn: Callable[[float], None] = time.sleep,
+  ) -> T:
+      # Retry fn() up to max_attempts on retryable_exceptions; fail fast on permanent errors
+      raise NotImplementedError
+hints:
+  - 'Validate max_attempts >= 1, base_delay >= 0, and max_delay >= base_delay upfront.'
+  - 'Catch retryable_exceptions inside the loop; re-raise immediately when attempt == max_attempts - 1.'
+  - 'Do not catch non-retryable exceptions such as ValueError, and never sleep after the final failed attempt.'
+solution: |
+  import time
+  from typing import Callable, TypeVar
+
+  T = TypeVar("T")
+
+
+  def retry_call(
+      fn: Callable[[], T],
+      max_attempts: int = 3,
+      retryable_exceptions: tuple[type[BaseException], ...] = (TimeoutError, ConnectionError),
+      base_delay: float = 0.1,
+      max_delay: float = 5.0,
+      sleep_fn: Callable[[float], None] = time.sleep,
+  ) -> T:
+      if max_attempts < 1:
+          raise ValueError(f"max_attempts must be >= 1, got {max_attempts}")
+      if base_delay < 0:
+          raise ValueError(f"base_delay must be >= 0, got {base_delay}")
+      if max_delay < base_delay:
+          raise ValueError(f"max_delay ({max_delay}) must be >= base_delay ({base_delay})")
+
+      for attempt in range(max_attempts):
+          try:
+              return fn()
+          except retryable_exceptions:
+              if attempt == max_attempts - 1:
+                  raise
+              delay = min(max_delay, base_delay * (2 ** attempt))
+              sleep_fn(delay)
+
+      raise RuntimeError("Unreachable retry state")
+tests: |
+  def test_retries_transient_errors_and_succeeds():
+      attempts = [0]
+      sleeps = []
+
+      def flaky():
+          attempts[0] += 1
+          if attempts[0] < 3:
+              raise TimeoutError("upstream timeout")
+          return "ok"
+
+      res = retry_call(flaky, max_attempts=4, base_delay=0.2, max_delay=0.3, sleep_fn=sleeps.append)
+      assert res == "ok"
+      assert attempts[0] == 3
+      assert sleeps == [0.2, 0.3]
+
+  def test_fails_fast_on_non_retryable_exception():
+      sleeps = []
+
+      def bad_request():
+          raise ValueError("HTTP 400 bad schema")
+
+      raised = False
+      try:
+          retry_call(bad_request, max_attempts=3, sleep_fn=sleeps.append)
+      except ValueError:
+          raised = True
+      assert raised
+      assert sleeps == []
+
+  def test_exhausted_attempts_reraises_last_error():
+      sleeps = []
+
+      def always_down():
+          raise ConnectionError("refused")
+
+      raised = False
+      try:
+          retry_call(always_down, max_attempts=3, base_delay=0.1, sleep_fn=sleeps.append)
+      except ConnectionError:
+          raised = True
+      assert raised
+      assert len(sleeps) == 2
+explanation: Retrying only transient transport errors while failing fast on permanent client errors avoids wasting quota and surfaces real contract bugs immediately.
+---
+
+Implement `retry_call(...) -> T`.
+
+Requirements:
+
+- Validate `max_attempts >= 1`, `base_delay >= 0`, and `max_delay >= base_delay`.
+- Call `fn()` up to `max_attempts` times.
+- If `fn()` raises an instance of `retryable_exceptions`:
+  - If more attempts remain, compute `min(max_delay, base_delay * (2 ** attempt))`, call `sleep_fn(delay)`, and try again.
+  - On the final attempt, re-raise the exception without sleeping.
+- Any exception not listed in `retryable_exceptions` must propagate immediately without retrying or calling `sleep_fn`.

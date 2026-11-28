@@ -1,0 +1,76 @@
+---
+id: sql-17-cte-above-average-fare
+title: Above-Average Fare Share by Vendor
+type: sql
+difficulty: intermediate
+module: sql-in-depth
+tags:
+  - cte
+  - aggregation
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+prompt: 'Use a CTE to compute the overall mean fare_amount across all rows in nyc_yellow_taxi. Join or cross-join it back to calculate per vendor_id: total_trips, above_avg_trips (trips strictly greater than the overall mean), and above_avg_pct (percentage rounded to 2 decimals). Order by vendor_id ascending.'
+starterCode: |
+  WITH overall_stats AS (
+    SELECT AVG(fare_amount) AS overall_avg_fare
+    FROM nyc_yellow_taxi
+  )
+  SELECT
+    t.vendor_id,
+    COUNT(*) AS total_trips
+  FROM nyc_yellow_taxi t
+  -- Cross join overall_stats, count trips with t.fare_amount > o.overall_avg_fare, compute above_avg_pct
+  GROUP BY t.vendor_id;
+hints:
+  - 'CROSS JOIN overall_stats o exposes o.overall_avg_fare to every row in nyc_yellow_taxi.'
+  - 'Use COUNT(*) FILTER (WHERE t.fare_amount > o.overall_avg_fare) AS above_avg_trips.'
+  - 'Compute ROUND(100.0 * COUNT(*) FILTER (WHERE t.fare_amount > o.overall_avg_fare) / COUNT(*), 2) AS above_avg_pct.'
+expectedQuery: |
+  WITH overall_stats AS (
+    SELECT AVG(fare_amount) AS overall_avg_fare
+    FROM nyc_yellow_taxi
+  )
+  SELECT
+    t.vendor_id,
+    COUNT(*) AS total_trips,
+    COUNT(*) FILTER (WHERE t.fare_amount > o.overall_avg_fare) AS above_avg_trips,
+    ROUND(
+      100.0 * COUNT(*) FILTER (WHERE t.fare_amount > o.overall_avg_fare) / COUNT(*),
+      2
+    ) AS above_avg_pct
+  FROM nyc_yellow_taxi t
+  CROSS JOIN overall_stats o
+  GROUP BY t.vendor_id
+  ORDER BY t.vendor_id ASC;
+orderByMatters: true
+solution: |
+  WITH overall_stats AS (
+    SELECT AVG(fare_amount) AS overall_avg_fare
+    FROM nyc_yellow_taxi
+  )
+  SELECT
+    t.vendor_id,
+    COUNT(*) AS total_trips,
+    COUNT(*) FILTER (WHERE t.fare_amount > o.overall_avg_fare) AS above_avg_trips,
+    ROUND(
+      100.0 * COUNT(*) FILTER (WHERE t.fare_amount > o.overall_avg_fare) / COUNT(*),
+      2
+    ) AS above_avg_pct
+  FROM nyc_yellow_taxi t
+  CROSS JOIN overall_stats o
+  GROUP BY t.vendor_id
+  ORDER BY t.vendor_id ASC;
+explanation: Isolating a scalar aggregate inside a single-row CTE and cross-joining it avoids repeating correlated subqueries and keeps the threshold crystal clear.
+---
+
+Use a CTE named `overall_stats` to compute the global average `fare_amount` across `nyc_yellow_taxi`.
+
+Cross-join that single-row CTE with `nyc_yellow_taxi` and return per `vendor_id`:
+
+- `vendor_id`
+- `total_trips`
+- `above_avg_trips`: trips where `fare_amount` is strictly greater than the global average
+- `above_avg_pct`: `ROUND(100.0 * above_avg_trips / total_trips, 2)`
+
+Order by `vendor_id` ascending.

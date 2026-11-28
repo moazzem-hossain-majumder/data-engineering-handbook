@@ -1,0 +1,100 @@
+---
+id: py-07-context-atomic-writer
+title: Write Output Files Atomically with a Context Manager
+type: python
+difficulty: intermediate
+module: python-for-data
+tags:
+  - context-manager
+  - atomic-write
+  - io
+  - pathlib
+prompt: Implement an atomic_write(target_path, encoding="utf-8") context manager that writes to a staging file in the target directory and replaces the target only if no exception occurs.
+starterCode: |
+  import os
+  import tempfile
+  from contextlib import contextmanager
+  from pathlib import Path
+  from typing import Iterator, TextIO
+
+
+  @contextmanager
+  def atomic_write(target_path: str | Path, encoding: str = "utf-8") -> Iterator[TextIO]:
+      # Write to a temp file in target.parent and atomically os.replace on clean exit
+      raise NotImplementedError
+hints:
+  - 'Ensure target.parent exists with mkdir(parents=True, exist_ok=True), then create a temp file in dir=target.parent so os.replace stays on the same filesystem.'
+  - 'Yield the open file handle inside try:, then flush, close, and call os.replace(tmp_path, target) after yield.'
+  - 'In except:, close the temp file if still open, unlink tmp_path if it exists, and re-raise.'
+solution: |
+  import os
+  import tempfile
+  from contextlib import contextmanager
+  from pathlib import Path
+  from typing import Iterator, TextIO
+
+
+  @contextmanager
+  def atomic_write(target_path: str | Path, encoding: str = "utf-8") -> Iterator[TextIO]:
+      target = Path(target_path)
+      target.parent.mkdir(parents=True, exist_ok=True)
+      tmp_file = tempfile.NamedTemporaryFile(
+          mode="w",
+          encoding=encoding,
+          dir=target.parent,
+          prefix=f".{target.name}.",
+          suffix=".tmp",
+          delete=False,
+      )
+      tmp_path = Path(tmp_file.name)
+      try:
+          yield tmp_file
+          tmp_file.flush()
+          os.fsync(tmp_file.fileno())
+          tmp_file.close()
+          os.replace(tmp_path, target)
+      except BaseException:
+          if not tmp_file.closed:
+              tmp_file.close()
+          if tmp_path.exists():
+              tmp_path.unlink()
+          raise
+tests: |
+  import tempfile
+  from pathlib import Path
+
+
+  def test_atomic_write_creates_file_and_parents():
+      with tempfile.TemporaryDirectory() as tmpdir:
+          dest = Path(tmpdir) / "nested" / "out.csv"
+          with atomic_write(dest) as fh:
+              fh.write("id,val\n1,10\n")
+          assert dest.read_text(encoding="utf-8") == "id,val\n1,10\n"
+          leftovers = [p for p in dest.parent.iterdir() if p.name != "out.csv"]
+          assert leftovers == []
+
+  def test_atomic_write_preserves_existing_file_on_error():
+      with tempfile.TemporaryDirectory() as tmpdir:
+          dest = Path(tmpdir) / "state.json"
+          dest.write_text('{"ok": true}', encoding="utf-8")
+          raised = False
+          try:
+              with atomic_write(dest) as fh:
+                  fh.write('{"partial": ')
+                  raise RuntimeError("boom mid-write")
+          except RuntimeError:
+              raised = True
+          assert raised
+          assert dest.read_text(encoding="utf-8") == '{"ok": true}'
+          assert [p.name for p in dest.parent.iterdir()] == ["state.json"]
+explanation: Staging writes inside the destination directory before calling os.replace guarantees downstream readers never observe half-written files.
+---
+
+Implement the `@contextmanager` function `atomic_write(target_path: str | Path, encoding: str = "utf-8") -> Iterator[TextIO]`.
+
+Requirements:
+
+- Create parent directories for `target_path` if they do not exist.
+- Open a temporary file in the same directory as `target_path` (`dir=target.parent`) and yield the writable file object.
+- If the `with` block exits normally, flush, close, and atomically replace `target_path` with `os.replace`.
+- If an exception is raised inside the `with` block, close and delete the temporary file, leave any existing `target_path` untouched, and re-raise the original exception.

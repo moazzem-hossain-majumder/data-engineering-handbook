@@ -1,0 +1,60 @@
+---
+id: sql-24-unvisited-pickup-zones-not-exists
+title: Unvisited Pickup Zones Using NOT EXISTS
+type: sql
+difficulty: intermediate
+module: sql-in-depth
+tags:
+  - anti-join
+  - not-exists
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+  - nyc_taxi_zones
+prompt: 'Use NOT EXISTS to find all zones in nyc_taxi_zones that never appear as a pickup location (pu_location_id) in nyc_yellow_taxi. Return location_id, borough, zone, and service_zone, ordered by location_id ascending.'
+starterCode: |
+  SELECT
+    z.location_id,
+    z.borough,
+    z.zone,
+    z.service_zone
+  FROM nyc_taxi_zones z
+  -- Filter to zones with no matching pu_location_id in nyc_yellow_taxi using NOT EXISTS
+  ORDER BY z.location_id ASC;
+hints:
+  - 'Add WHERE NOT EXISTS (SELECT 1 FROM nyc_yellow_taxi t WHERE t.pu_location_id = z.location_id).'
+  - 'Unlike NOT IN, NOT EXISTS never collapses to an empty result if the inner table contains NULL values.'
+  - 'Sort by z.location_id ASC.'
+expectedQuery: |
+  SELECT
+    z.location_id,
+    z.borough,
+    z.zone,
+    z.service_zone
+  FROM nyc_taxi_zones z
+  WHERE NOT EXISTS (
+    SELECT 1
+    FROM nyc_yellow_taxi t
+    WHERE t.pu_location_id = z.location_id
+  )
+  ORDER BY z.location_id ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    z.location_id,
+    z.borough,
+    z.zone,
+    z.service_zone
+  FROM nyc_taxi_zones z
+  WHERE NOT EXISTS (
+    SELECT 1
+    FROM nyc_yellow_taxi t
+    WHERE t.pu_location_id = z.location_id
+  )
+  ORDER BY z.location_id ASC;
+explanation: Correlated NOT EXISTS performs a hash or mark anti-join in DuckDB, short-circuiting on the first match without multiplying rows or failing on NULLs.
+---
+
+Find every zone in `nyc_taxi_zones` that had zero pickups (`pu_location_id`) in `nyc_yellow_taxi` using `NOT EXISTS`.
+
+Return `location_id`, `borough`, `zone`, and `service_zone`, ordered by `location_id` ascending.

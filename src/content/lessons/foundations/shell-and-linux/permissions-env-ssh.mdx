@@ -1,0 +1,257 @@
+---
+title: File Permissions, Environment Variables, and SSH
+description: Secure secrets with chmod 600, pass environment configuration reliably to child processes, and tunnel to private databases over SSH.
+track: foundations
+module: shell-and-linux
+moduleNumber: 1
+order: 5
+difficulty: beginner
+estimatedMinutes: 15
+prerequisites:
+  - pipes-and-streams
+tags:
+  - permissions
+  - env-vars
+  - ssh
+  - security
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Production ingestion code rarely runs on your laptop against an open local database. It executes under dedicated Linux service accounts, reads warehouse credentials from environment variables, and connects to Postgres or ClickHouse instances tucked inside private subnets with no public IP address. A single wrong permission bit on an SSH private key locks out automated syncs, while misconfigured environment exports or `set -x` traces leak API keys straight into CI logs.
+
+## Core idea
+
+Unix enforces access control on every file and directory through three permission triplets: owner (`u`), group (`g`), and others (`o`). Each triplet sums read (`4`), write (`2`), and execute (`1`):
+
+- `0600` (`rw-------`): owner read/write only. Mandatory for `~/.ssh/id_ed25519` private keys and `.env` credential files.
+- `0700` (`rwx------`): owner read/write/execute. Mandatory for `~/.ssh` directory and private runner scripts.
+- `0750` (`rwxr-x---`): owner edits and executes; members of the same group (such as an `etl` service group) can execute scripts and traverse directories (`x` on a directory grants permission to enter and resolve paths inside it, while `r` grants listing filenames).
+
+For key-based SSH authentication, generate modern Ed25519 keys (`ssh-keygen -t ed25519 -C "etl-ops"`), upload only the public key (`id_ed25519.pub`) to the remote server's `~/.ssh/authorized_keys` (`0600`), and verify host fingerprints stored in `~/.ssh/known_hosts` rather than disabling host key checking. When syncing staged files onto a warehouse bastion, `rsync -avz -e ssh ./exports/ warehouse-bastion:/data/incoming/` preserves timestamps and skips unchanged bytes over the encrypted channel.
+
+Environment variables follow strict parent-to-child inheritance. Assigning `PG_HOST=analytics.internal` inside a shell creates a shell-local variable invisible to Python or `psql` unless it is marked for export (`export PG_HOST` or `set -a; source .env; set +a`). Conversely, a child process can never modify its parent shell's environment. To fail fast before launching an extraction job with empty connection strings, guard variables using parameter expansion `${PG_HOST:?PG_HOST is unset}`. When rendering YAML or SQL configuration templates from environment variables without exposing secrets in script files, pass exported variables through `envsubst < template.yml > config.yml` (listing explicit variable names like `envsubst '$PG_HOST $PG_PORT'` so unrelated `$` variables remain untouched).
+
+```mermaid
+flowchart LR
+  Client["Local psql or DuckDB (:15432)"] -->|"ssh -N -L 15432:db.internal:5432"| Bastion["Bastion host (:22, key auth 0600)"]
+  Bastion -->|"Private VPC subnet"| Db["Private Postgres (db.internal:5432)"]
+```
+
+To inspect or backfill a database located inside a private cloud VPC without exposing port `5432` to the public internet, use SSH local port forwarding: `ssh -N -L 15432:db.internal:5432 bastion`. The `-N` flag opens the encrypted tunnel without starting a remote interactive shell, forwarding local TCP connections on `localhost:15432` through the bastion directly to `db.internal:5432`. Recording hostnames, usernames, and key paths inside `~/.ssh/config` (`chmod 600`) eliminates fragile flag repetition across scripts, while `ServerAliveInterval 60` keeps long-running `COPY` streams from dropping during idle warehouse queries.
+
+## Worked example
+
+Walk through locking down an ingestion config directory, validating required environment variables before running Python, and generating an `~/.ssh/config` entry for a private warehouse bastion:
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+mkdir -p /tmp/etl-demo/.ssh
+cat <<'EOF' > /tmp/etl-demo/.env
+PG_HOST=db.internal
+PG_PORT=5432
+PG_USER=etl_reader
+EOF
+
+cat <<'EOF' > /tmp/etl-demo/.ssh/config
+Host warehouse-bastion
+  HostName 203.0.113.24
+  User etl_ops
+  IdentityFile ~/.ssh/id_ed25519
+  IdentitiesOnly yes
+  ServerAliveInterval 60
+EOF
+
+# 1. Restrict secret files and SSH directory permissions strictly
+chmod 700 /tmp/etl-demo/.ssh
+chmod 600 /tmp/etl-demo/.env /tmp/etl-demo/.ssh/config
+stat -c '%a %n' /tmp/etl-demo/.ssh /tmp/etl-demo/.env /tmp/etl-demo/.ssh/config
+
+# 2. Export .env safely to child processes without echoing values
+set -a
+# shellcheck source=/dev/null
+source /tmp/etl-demo/.env
+set +a
+
+# 3. Fail fast if a required variable is missing or empty
+: "${PG_HOST:?Missing PG_HOST}"
+: "${PG_USER:?Missing PG_USER}"
+
+# 4. Verify child python3 sees exported vars without printing secrets
+python3 -c 'import os; print("host=" + os.environ["PG_HOST"], "port=" + os.environ["PG_PORT"])'
+```
+
+Resulting `stdout` output:
+
+```text
+700 /tmp/etl-demo/.ssh
+600 /tmp/etl-demo/.env
+600 /tmp/etl-demo/.ssh/config
+host=db.internal port=5432
+```
+
+Notice three habits demonstrated above: `stat -c '%a %n'` confirms exact octal modes (`700` and `600`), `set -a ... set +a` exports every assignment in `.env` so `python3` reads `os.environ["PG_HOST"]`, and `: "${PG_HOST:?...}"` aborts cleanly if a variable is unset before any database client launches. Once `~/.ssh/config` is configured, opening a tunnel for local verification takes one short command: `ssh -N -L 15432:db.internal:5432 warehouse-bastion`.
+
+## Common mistakes
+
+- **Leaving private SSH keys readable by group or world (`0644`):** Symptom: `ssh` or `rsync` refuses authentication with `WARNING: UNPROTECTED PRIVATE KEY FILE!` and aborts automated transfers. Fix: set `chmod 700 ~/.ssh` and `chmod 600 ~/.ssh/id_ed25519`.
+- **Enabling `set -x` in scripts with credentials:** Symptom: adding `set -euxo pipefail` during debugging prints `PGPASSWORD=supersecret` in plaintext to CI job logs or Airflow task logs. Fix: keep `set -x` off around secret-loading blocks, or pass secrets through mounted files and IAM roles rather than traced shell lines.
+- **Loading `.env` without `export` or `set -a`:** Symptom: `source .env` succeeds in Bash (`echo "$PG_HOST"` prints the host), yet `python3 ingest.py` raises `KeyError: 'PG_HOST'` because unexported shell variables stay local to the parent shell. Fix: wrap `source .env` between `set -a` and `set +a`.
+- **Reaching for `chmod 777` on permission errors:** Symptom: making a staging folder world-writable (`777`) allows any local user or compromised web process to tamper with raw ingestion files. Fix: assign shared group ownership (`chown :etl_group /data/stage`) and apply `chmod 750` or `chmod 770`.
+
+## Practice
+
+In the `/tmp/etl-demo` directory from the worked example, unset `PG_HOST` (`unset PG_HOST`) and verify that `: "${PG_HOST:?Missing PG_HOST}"` aborts immediately with a clear error message. Next, practice parsing `.env`-style configuration values safely in Python with <a href={withBase('/problems/py-01-env-config-parser/')}>Env Config Parser</a> and check the full <a href={withBase('/problems/')}>Problems catalog</a>.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="shell-permissions-env-ssh"
+  questions={[
+    {
+      id: 'q1-ssh-key-perms',
+      prompt: 'Why does OpenSSH reject ~/.ssh/id_ed25519 when its permissions are 0644?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Private keys must have the execute bit (+x) set so ssh can run them.',
+          explanation: 'Private keys are data files read by ssh, never executables; they should be 0600, not 0700.',
+        },
+        {
+          label: 'B',
+          text: '0644 prevents the owner from reading the key file.',
+          explanation: 'In 0644, the owner has read and write (6); the problem is that group and others also have read (4).',
+        },
+        {
+          label: 'C',
+          text: '0644 allows other local users to read your private key, so OpenSSH refuses it until set to 0600.',
+          explanation: 'Strict 0600 permissions protect private authentication keys from any group or world read access.',
+        },
+        {
+          label: 'D',
+          text: 'ed25519 keys require 0777 permissions inside ~/.ssh.',
+          explanation: '0777 exposes the key for anyone to read and modify; ~/.ssh should be 0700 and private keys 0600.',
+        },
+      ],
+    },
+    {
+      id: 'q2-env-export',
+      prompt: 'A script runs source .env (which contains API_URL=https://...) and then calls python3 fetch.py, which raises KeyError on API_URL. Why?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Variables assigned without export or set -a remain local to the shell and are not passed to child processes.',
+          explanation: 'Wrapping source .env with set -a and set +a marks every variable for export to child environments.',
+        },
+        {
+          label: 'B',
+          text: 'Python ignores uppercase environment variable names by default.',
+          explanation: 'Python os.environ reads all exported environment variables regardless of letter case.',
+        },
+        {
+          label: 'C',
+          text: 'source .env runs inside a subshell that deletes variables after reading.',
+          explanation: 'source executes in the current shell, not a subshell, though unexported variables still stay shell-local.',
+        },
+        {
+          label: 'D',
+          text: 'chmod 600 prevents Python from accessing environment variables.',
+          explanation: 'Once the shell loads the variables, file permissions on .env do not block child processes from reading exported env vars.',
+        },
+      ],
+    },
+    {
+      id: 'q3-ssh-tunnel',
+      prompt: 'What does ssh -N -L 15432:db.internal:5432 bastion accomplish?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Opens Postgres port 5432 on the public internet directly to your laptop IP.',
+          explanation: 'No public database firewall port is opened; traffic travels encrypted inside SSH port 22 via the bastion.',
+        },
+        {
+          label: 'B',
+          text: 'Forwards connections from localhost:15432 through the SSH bastion to db.internal:5432 without opening an interactive shell.',
+          explanation: '-L creates a local port forward and -N tells ssh not to execute a remote interactive command.',
+        },
+        {
+          label: 'C',
+          text: 'Forwards your laptop port 15432 onto the bastion so remote users can query your machine.',
+          explanation: 'Exposing a local port to a remote host uses -R (remote forward), whereas -L forwards local -> remote.',
+        },
+        {
+          label: 'D',
+          text: 'Copies the contents of db.internal over rsync onto port 15432.',
+          explanation: '-L creates a TCP tunnel for live clients like psql or DuckDB rather than copying raw files.',
+        },
+      ],
+    },
+    {
+      id: 'q4-dir-execute-bit',
+      prompt: 'What happens if a service account has read (r) but lacks execute (x) permission on directory /data/staging (0640)?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'The service account can read files inside /data/staging normally.',
+          explanation: 'Without the directory x bit, the kernel blocks path traversal into /data/staging even if file permissions allow reading.',
+        },
+        {
+          label: 'B',
+          text: 'The service account can execute shell scripts inside /data/staging but not list filenames.',
+          explanation: 'Without directory x, the process cannot traverse or access any inode inside the directory at all.',
+        },
+        {
+          label: 'C',
+          text: 'The directory automatically converts to 0750 when accessed.',
+          explanation: 'Linux never silently escalates directory permissions on access.',
+        },
+        {
+          label: 'D',
+          text: 'The service account can list filenames via ls but gets Permission denied when opening or cd-ing into files inside.',
+          explanation: 'On directories, r allows reading directory entries while x allows traversing into inodes; directories need 0750 or 0755.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-C (SSH keys require 0600), 2-A (export or set -a needed for child processes), 3-B (-N -L creates a non-interactive
+    local port tunnel), 4-D (directory x bit is required for traversal).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'OpenSSH ssh_config Manual Page',
+      url: 'https://man.openbsd.org/ssh_config',
+      note: 'Authoritative options for Host aliases, IdentityFile, IdentitiesOnly, LocalForward, and keepalives.',
+    },
+    {
+      title: 'GNU Bash Manual: Shell Parameter Expansion',
+      url: 'https://www.gnu.org/software/bash/manual/html_node/Shell-Parameter-Expansion.html',
+      note: 'Documents fail-fast defaults such as ${VAR:?message} and ${VAR:-default}.',
+    },
+    {
+      title: 'DataTalksClub/data-engineering-zoomcamp',
+      url: 'https://github.com/DataTalksClub/data-engineering-zoomcamp',
+      note: 'Demonstrates environment-variable configuration and remote VM SSH tunneling in practical pipelines.',
+    },
+  ]}
+/>

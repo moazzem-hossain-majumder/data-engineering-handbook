@@ -1,0 +1,92 @@
+---
+id: sql-58-preagg-zone-join-revenue
+title: Pre-Aggregate Trips Before Joining Taxi Zones
+type: sql
+difficulty: intermediate
+module: sql-in-depth
+tags:
+  - query-optimization
+  - pre-aggregation
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+  - nyc_taxi_zones
+prompt: 'Pre-aggregate nyc_yellow_taxi by pu_location_id inside a CTE (computing trip_count, raw SUM(total_amount), and raw AVG(trip_distance) for zones with COUNT(*) >= 100) BEFORE joining to nyc_taxi_zones. Exclude Unknown and N/A boroughs and return location_id, borough, zone, trip_count, total_revenue (ROUND(..., 2)), and avg_distance (ROUND(..., 2)), ordered by total_revenue DESC, location_id ASC.'
+starterCode: |
+  WITH zone_agg AS (
+    SELECT
+      pu_location_id AS location_id,
+      COUNT(*) AS trip_count
+    FROM nyc_yellow_taxi
+    -- Add SUM(total_amount) and AVG(trip_distance), and HAVING COUNT(*) >= 100
+    GROUP BY pu_location_id
+  )
+  SELECT
+    z.location_id,
+    z.borough,
+    z.zone,
+    a.trip_count
+  FROM zone_agg a
+  JOIN nyc_taxi_zones z
+    ON a.location_id = z.location_id
+  ORDER BY a.trip_count DESC;
+hints:
+  - 'Compute SUM(total_amount) AS raw_revenue and AVG(trip_distance) AS raw_avg_distance inside zone_agg with HAVING COUNT(*) >= 100.'
+  - "Join the compact zone_agg CTE (<= 203 rows) to nyc_taxi_zones and filter z.borough NOT IN ('Unknown', 'N/A')."
+  - 'Round total_revenue and avg_distance to 2 decimals and order by total_revenue DESC, z.location_id ASC.'
+expectedQuery: |
+  WITH zone_agg AS (
+    SELECT
+      pu_location_id AS location_id,
+      COUNT(*) AS trip_count,
+      SUM(total_amount) AS raw_revenue,
+      AVG(trip_distance) AS raw_avg_distance
+    FROM nyc_yellow_taxi
+    GROUP BY pu_location_id
+    HAVING COUNT(*) >= 100
+  )
+  SELECT
+    z.location_id,
+    z.borough,
+    z.zone,
+    a.trip_count,
+    ROUND(a.raw_revenue, 2) AS total_revenue,
+    ROUND(a.raw_avg_distance, 2) AS avg_distance
+  FROM zone_agg a
+  JOIN nyc_taxi_zones z
+    ON a.location_id = z.location_id
+  WHERE z.borough NOT IN ('Unknown', 'N/A')
+  ORDER BY total_revenue DESC, z.location_id ASC;
+orderByMatters: true
+solution: |
+  WITH zone_agg AS (
+    SELECT
+      pu_location_id AS location_id,
+      COUNT(*) AS trip_count,
+      SUM(total_amount) AS raw_revenue,
+      AVG(trip_distance) AS raw_avg_distance
+    FROM nyc_yellow_taxi
+    GROUP BY pu_location_id
+    HAVING COUNT(*) >= 100
+  )
+  SELECT
+    z.location_id,
+    z.borough,
+    z.zone,
+    a.trip_count,
+    ROUND(a.raw_revenue, 2) AS total_revenue,
+    ROUND(a.raw_avg_distance, 2) AS avg_distance
+  FROM zone_agg a
+  JOIN nyc_taxi_zones z
+    ON a.location_id = z.location_id
+  WHERE z.borough NOT IN ('Unknown', 'N/A')
+  ORDER BY total_revenue DESC, z.location_id ASC;
+explanation: Aggregating the large fact table by its foreign key before joining dimension attributes shrinks join build/probe inputs from 39,478 rows to ~50 rows.
+---
+
+In analytical engines, aggregating a large fact table on its join key (`pu_location_id`) before joining dimension attributes (`borough`, `zone`) minimizes memory and hash-table overhead.
+
+1. Aggregate `nyc_yellow_taxi` by `pu_location_id` inside a CTE, keeping zones with `COUNT(*) >= 100`.
+2. Join to `nyc_taxi_zones`, excluding `borough IN ('Unknown', 'N/A')`.
+
+Return `location_id`, `borough`, `zone`, `trip_count`, `total_revenue` (`ROUND(SUM(total_amount), 2)`), and `avg_distance` (`ROUND(AVG(trip_distance), 2)`), ordered by `total_revenue DESC, location_id ASC`.

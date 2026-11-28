@@ -1,0 +1,64 @@
+---
+id: sql-04-taxi-distance-fare-filter
+title: Top Long High-Fare Taxi Trips
+type: sql
+difficulty: beginner
+module: sql-in-depth
+tags:
+  - filtering
+  - ordering
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+prompt: 'Find the 15 longest-distance trips in nyc_yellow_taxi with trip_distance >= 10.0, fare_amount >= 50.0, and passenger_count IS NOT NULL. Return vendor_id, pickup_at, trip_distance, fare_amount, and total_amount, ordered by trip_distance descending then pickup_at ascending.'
+starterCode: |
+  SELECT
+    vendor_id,
+    pickup_at,
+    trip_distance,
+    fare_amount,
+    total_amount
+  FROM nyc_yellow_taxi
+  -- Filter trip_distance >= 10.0, fare_amount >= 50.0, passenger_count IS NOT NULL
+  LIMIT 15;
+hints:
+  - 'Combine all three predicates with AND in the WHERE clause.'
+  - 'Order by trip_distance DESC, pickup_at ASC before LIMIT 15.'
+  - 'Double check column names: vendor_id, pickup_at, trip_distance, fare_amount, total_amount.'
+expectedQuery: |
+  SELECT
+    vendor_id,
+    pickup_at,
+    trip_distance,
+    fare_amount,
+    total_amount
+  FROM nyc_yellow_taxi
+  WHERE trip_distance >= 10.0
+    AND fare_amount >= 50.0
+    AND passenger_count IS NOT NULL
+  ORDER BY trip_distance DESC, pickup_at ASC
+  LIMIT 15;
+orderByMatters: true
+solution: |
+  SELECT
+    vendor_id,
+    pickup_at,
+    trip_distance,
+    fare_amount,
+    total_amount
+  FROM nyc_yellow_taxi
+  WHERE trip_distance >= 10.0
+    AND fare_amount >= 50.0
+    AND passenger_count IS NOT NULL
+  ORDER BY trip_distance DESC, pickup_at ASC
+  LIMIT 15;
+explanation: Combining compound numeric filters with IS NOT NULL removes incomplete dispatch records before sorting and slicing the top 15 long-haul trips.
+---
+
+Query `nyc_yellow_taxi` for verified long-distance, high-fare trips matching all of:
+
+- `trip_distance >= 10.0`
+- `fare_amount >= 50.0`
+- `passenger_count IS NOT NULL`
+
+Return `vendor_id`, `pickup_at`, `trip_distance`, `fare_amount`, and `total_amount` for the top 15 trips ordered by `trip_distance` descending and `pickup_at` ascending.

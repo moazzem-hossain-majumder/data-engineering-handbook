@@ -1,0 +1,80 @@
+---
+id: sql-16-weather-rollup-city-month
+title: Hierarchical Weather Totals with ROLLUP
+type: sql
+difficulty: intermediate
+module: sql-in-depth
+tags:
+  - rollup
+  - grouping-sets
+  - weather
+datasets:
+  - open_meteo_weather
+prompt: "Compute monthly precipitation totals and average max temperatures across cities using ROLLUP(city, obs_month), where obs_month = CAST(DATE_TRUNC('month', obs_date) AS DATE). Return city, obs_month, total_precip_mm (ROUND(SUM(precip_mm), 2)), and avg_temp_max_c (ROUND(AVG(temp_max_c), 2)), ordered by city ASC NULLS LAST, obs_month ASC NULLS LAST."
+starterCode: |
+  WITH monthly_input AS (
+    SELECT
+      city,
+      CAST(DATE_TRUNC('month', obs_date) AS DATE) AS obs_month,
+      precip_mm,
+      temp_max_c
+    FROM open_meteo_weather
+  )
+  SELECT
+    city,
+    obs_month,
+    ROUND(SUM(precip_mm), 2) AS total_precip_mm,
+    ROUND(AVG(temp_max_c), 2) AS avg_temp_max_c
+  FROM monthly_input
+  -- Replace GROUP BY with ROLLUP(city, obs_month) and add deterministic NULLS LAST ordering
+  GROUP BY city, obs_month;
+hints:
+  - 'Use GROUP BY ROLLUP (city, obs_month) to generate (city, obs_month), (city), and () summary levels.'
+  - 'Unlike CUBE, ROLLUP respects hierarchy order: city subtotals plus grand total, without cross-city monthly totals.'
+  - 'Order by city ASC NULLS LAST, obs_month ASC NULLS LAST.'
+expectedQuery: |
+  WITH monthly_input AS (
+    SELECT
+      city,
+      CAST(DATE_TRUNC('month', obs_date) AS DATE) AS obs_month,
+      precip_mm,
+      temp_max_c
+    FROM open_meteo_weather
+  )
+  SELECT
+    city,
+    obs_month,
+    ROUND(SUM(precip_mm), 2) AS total_precip_mm,
+    ROUND(AVG(temp_max_c), 2) AS avg_temp_max_c
+  FROM monthly_input
+  GROUP BY ROLLUP (city, obs_month)
+  ORDER BY city ASC NULLS LAST, obs_month ASC NULLS LAST;
+orderByMatters: true
+solution: |
+  WITH monthly_input AS (
+    SELECT
+      city,
+      CAST(DATE_TRUNC('month', obs_date) AS DATE) AS obs_month,
+      precip_mm,
+      temp_max_c
+    FROM open_meteo_weather
+  )
+  SELECT
+    city,
+    obs_month,
+    ROUND(SUM(precip_mm), 2) AS total_precip_mm,
+    ROUND(AVG(temp_max_c), 2) AS avg_temp_max_c
+  FROM monthly_input
+  GROUP BY ROLLUP (city, obs_month)
+  ORDER BY city ASC NULLS LAST, obs_month ASC NULLS LAST;
+explanation: ROLLUP(city, obs_month) is shorthand for GROUPING SETS ((city, obs_month), (city), ()), producing 48 city-month rows, 4 city totals, and 1 grand total.
+---
+
+Use `ROLLUP(city, obs_month)` on `open_meteo_weather` (with `obs_month = CAST(DATE_TRUNC('month', obs_date) AS DATE)`) to compute:
+
+- `city`
+- `obs_month`
+- `total_precip_mm`: `ROUND(SUM(precip_mm), 2)`
+- `avg_temp_max_c`: `ROUND(AVG(temp_max_c), 2)`
+
+Order by `city ASC NULLS LAST, obs_month ASC NULLS LAST`.

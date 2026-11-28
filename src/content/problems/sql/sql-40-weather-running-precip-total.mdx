@@ -1,0 +1,62 @@
+---
+id: sql-40-weather-running-precip-total
+title: Running Cumulative Precipitation by City
+type: sql
+difficulty: intermediate
+module: sql-in-depth
+tags:
+  - window-functions
+  - running-total
+  - weather
+datasets:
+  - open_meteo_weather
+prompt: "Compute each city's cumulative precipitation throughout 2024 in open_meteo_weather using SUM(precip_mm) OVER (PARTITION BY city ORDER BY obs_date ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), rounded to 2 decimals. Return city, obs_date, precip_mm, and cumulative_precip_mm, ordered by city ascending then obs_date ascending."
+starterCode: |
+  SELECT
+    city,
+    obs_date,
+    precip_mm
+  FROM open_meteo_weather
+  -- Add cumulative_precip_mm using an explicit ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW frame
+  ORDER BY city ASC, obs_date ASC;
+hints:
+  - 'Partition by city and order by obs_date ASC inside the OVER (...) clause.'
+  - 'Use ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW and wrap the running sum in ROUND(..., 2).'
+  - 'Order final results by city ASC, obs_date ASC.'
+expectedQuery: |
+  SELECT
+    city,
+    obs_date,
+    precip_mm,
+    ROUND(
+      SUM(precip_mm) OVER (
+        PARTITION BY city
+        ORDER BY obs_date ASC
+        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+      ),
+      2
+    ) AS cumulative_precip_mm
+  FROM open_meteo_weather
+  ORDER BY city ASC, obs_date ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    city,
+    obs_date,
+    precip_mm,
+    ROUND(
+      SUM(precip_mm) OVER (
+        PARTITION BY city
+        ORDER BY obs_date ASC
+        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+      ),
+      2
+    ) AS cumulative_precip_mm
+  FROM open_meteo_weather
+  ORDER BY city ASC, obs_date ASC;
+explanation: Specifying ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW guarantees a strict day-by-day running total within each city partition.
+---
+
+For each city in `open_meteo_weather`, calculate the year-to-date running sum of `precip_mm` across all 2024 dates.
+
+Return `city`, `obs_date`, `precip_mm`, and `cumulative_precip_mm` (rounded to 2 decimal places), ordered by `city` ascending then `obs_date` ascending.

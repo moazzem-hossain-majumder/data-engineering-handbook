@@ -1,0 +1,128 @@
+---
+id: sql-54-taxi-vendor-session-gaps
+title: Sessionize Vendor 1 Dispatch Bursts on Jan 15
+type: sql
+difficulty: advanced
+module: sql-in-depth
+tags:
+  - sessionization
+  - window-functions
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+prompt: "Filter nyc_yellow_taxi to vendor_id = 1 pickups on 2024-01-15 (pickup_at >= TIMESTAMP '2024-01-15 00:00:00' AND pickup_at < TIMESTAMP '2024-01-16 00:00:00'). Order chronologically by pickup_at ASC, dropoff_at ASC, pu_location_id ASC, do_location_id ASC, total_amount ASC, start a new session whenever the gap from the prior pickup_at exceeds 600 seconds (or is NULL), and assign session_id via running SUM of session-start flags. Summarize sessions with trip_count >= 3: session_id, session_start, session_end, trip_count, and total_revenue (ROUND(SUM(total_amount), 2)), ordered by session_id ASC."
+starterCode: |
+  WITH ordered AS (
+    SELECT
+      pickup_at,
+      dropoff_at,
+      pu_location_id,
+      do_location_id,
+      total_amount,
+      DATE_DIFF(
+        'second',
+        LAG(pickup_at) OVER (
+          ORDER BY pickup_at ASC, dropoff_at ASC, pu_location_id ASC, do_location_id ASC, total_amount ASC
+        ),
+        pickup_at
+      ) AS gap_seconds
+    FROM nyc_yellow_taxi
+    WHERE vendor_id = 1
+      AND pickup_at >= TIMESTAMP '2024-01-15 00:00:00'
+      AND pickup_at < TIMESTAMP '2024-01-16 00:00:00'
+  )
+  -- Flag new sessions when gap_seconds IS NULL OR gap_seconds > 600, compute cumulative session_id, aggregate and filter HAVING COUNT(*) >= 3
+  SELECT * FROM ordered LIMIT 10;
+hints:
+  - 'Create is_new_session = CASE WHEN gap_seconds IS NULL OR gap_seconds > 600 THEN 1 ELSE 0 END.'
+  - 'Assign session_id = SUM(is_new_session) OVER (ORDER BY pickup_at ASC, dropoff_at ASC, pu_location_id ASC, do_location_id ASC, total_amount ASC).'
+  - 'Group by session_id, compute MIN(pickup_at) AS session_start, MAX(pickup_at) AS session_end, COUNT(*) AS trip_count, ROUND(SUM(total_amount), 2) AS total_revenue, and keep HAVING COUNT(*) >= 3.'
+expectedQuery: |
+  WITH ordered AS (
+    SELECT
+      pickup_at,
+      dropoff_at,
+      pu_location_id,
+      do_location_id,
+      total_amount,
+      DATE_DIFF(
+        'second',
+        LAG(pickup_at) OVER (
+          ORDER BY pickup_at ASC, dropoff_at ASC, pu_location_id ASC, do_location_id ASC, total_amount ASC
+        ),
+        pickup_at
+      ) AS gap_seconds
+    FROM nyc_yellow_taxi
+    WHERE vendor_id = 1
+      AND pickup_at >= TIMESTAMP '2024-01-15 00:00:00'
+      AND pickup_at < TIMESTAMP '2024-01-16 00:00:00'
+  ),
+  sessioned AS (
+    SELECT
+      pickup_at,
+      total_amount,
+      SUM(CASE WHEN gap_seconds IS NULL OR gap_seconds > 600 THEN 1 ELSE 0 END) OVER (
+        ORDER BY pickup_at ASC, dropoff_at ASC, pu_location_id ASC, do_location_id ASC, total_amount ASC
+      ) AS session_id
+    FROM ordered
+  )
+  SELECT
+    session_id,
+    MIN(pickup_at) AS session_start,
+    MAX(pickup_at) AS session_end,
+    COUNT(*) AS trip_count,
+    ROUND(SUM(total_amount), 2) AS total_revenue
+  FROM sessioned
+  GROUP BY session_id
+  HAVING COUNT(*) >= 3
+  ORDER BY session_id ASC;
+orderByMatters: true
+solution: |
+  WITH ordered AS (
+    SELECT
+      pickup_at,
+      dropoff_at,
+      pu_location_id,
+      do_location_id,
+      total_amount,
+      DATE_DIFF(
+        'second',
+        LAG(pickup_at) OVER (
+          ORDER BY pickup_at ASC, dropoff_at ASC, pu_location_id ASC, do_location_id ASC, total_amount ASC
+        ),
+        pickup_at
+      ) AS gap_seconds
+    FROM nyc_yellow_taxi
+    WHERE vendor_id = 1
+      AND pickup_at >= TIMESTAMP '2024-01-15 00:00:00'
+      AND pickup_at < TIMESTAMP '2024-01-16 00:00:00'
+  ),
+  sessioned AS (
+    SELECT
+      pickup_at,
+      total_amount,
+      SUM(CASE WHEN gap_seconds IS NULL OR gap_seconds > 600 THEN 1 ELSE 0 END) OVER (
+        ORDER BY pickup_at ASC, dropoff_at ASC, pu_location_id ASC, do_location_id ASC, total_amount ASC
+      ) AS session_id
+    FROM ordered
+  )
+  SELECT
+    session_id,
+    MIN(pickup_at) AS session_start,
+    MAX(pickup_at) AS session_end,
+    COUNT(*) AS trip_count,
+    ROUND(SUM(total_amount), 2) AS total_revenue
+  FROM sessioned
+  GROUP BY session_id
+  HAVING COUNT(*) >= 3
+  ORDER BY session_id ASC;
+explanation: The two-step LAG plus cumulative SUM(session_boundary_flag) pattern partitions irregular timestamp streams into inactivity-bounded sessions.
+---
+
+Sessionize `nyc_yellow_taxi` pickups for `vendor_id = 1` on `2024-01-15` (`pickup_at >= TIMESTAMP '2024-01-15 00:00:00' AND pickup_at < TIMESTAMP '2024-01-16 00:00:00'`).
+
+1. Order chronologically by `pickup_at ASC, dropoff_at ASC, pu_location_id ASC, do_location_id ASC, total_amount ASC` and compute `gap_seconds = DATE_DIFF('second', LAG(pickup_at) OVER (...), pickup_at)`.
+2. Flag a new session (`1` vs `0`) whenever `gap_seconds IS NULL OR gap_seconds > 600` (10 minutes) and assign `session_id` via running `SUM(...) OVER (...)`.
+3. Aggregate per `session_id` and keep sessions with `COUNT(*) >= 3`.
+
+Return `session_id`, `session_start`, `session_end`, `trip_count`, and `total_revenue` (`ROUND(SUM(total_amount), 2)`), ordered by `session_id` ascending.

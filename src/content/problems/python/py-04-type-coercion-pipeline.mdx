@@ -1,0 +1,113 @@
+---
+id: py-04-type-coercion-pipeline
+title: Coerce String Payloads to Typed Schema Columns
+type: python
+difficulty: beginner
+module: python-for-data
+tags:
+  - typing
+  - coercion
+  - cleaning
+  - parsing
+prompt: Implement coerce_record(raw, schema) to convert raw string dictionaries into typed Python values, turning null sentinels into None and raising ValueError on invalid values.
+starterCode: |
+  import math
+
+
+  def coerce_record(raw: dict[str, str], schema: dict[str, type]) -> dict[str, object]:
+      # Coerce fields defined in schema from raw string values
+      raise NotImplementedError
+hints:
+  - 'Treat missing keys or stripped lowercase values in {"", "null", "none", "na"} as None.'
+  - 'Map boolean strings {"true", "1", "yes"} -> True and {"false", "0", "no"} -> False.'
+  - 'For float values, verify math.isfinite(parsed) so "nan" or "inf" raises ValueError.'
+solution: |
+  import math
+
+  _NULL_SENTINELS = {"", "null", "none", "na"}
+  _TRUE_VALUES = {"true", "1", "yes"}
+  _FALSE_VALUES = {"false", "0", "no"}
+
+
+  def coerce_record(raw: dict[str, str], schema: dict[str, type]) -> dict[str, object]:
+      out: dict[str, object] = {}
+      for field, target_type in schema.items():
+          if field not in raw or raw[field] is None:
+              out[field] = None
+              continue
+
+          text = str(raw[field]).strip()
+          if text.lower() in _NULL_SENTINELS:
+              out[field] = None
+              continue
+
+          if target_type is str:
+              out[field] = text
+          elif target_type is int:
+              out[field] = int(text)
+          elif target_type is float:
+              val = float(text)
+              if not math.isfinite(val):
+                  raise ValueError(f"Non-finite float for field {field!r}: {text!r}")
+              out[field] = val
+          elif target_type is bool:
+              low = text.lower()
+              if low in _TRUE_VALUES:
+                  out[field] = True
+              elif low in _FALSE_VALUES:
+                  out[field] = False
+              else:
+                  raise ValueError(f"Invalid boolean for field {field!r}: {text!r}")
+          else:
+              raise ValueError(f"Unsupported schema type {target_type!r} for field {field!r}")
+
+      return out
+tests: |
+  def test_coerces_valid_types_and_null_sentinels():
+      schema = {"trip_id": int, "fare": float, "is_airport": bool, "city": str, "note": str}
+      raw = {
+          "trip_id": " 42 ",
+          "fare": "19.75",
+          "is_airport": "YES",
+          "city": " Queens ",
+          "note": "NA",
+          "extra_ignored": "foo",
+      }
+      assert coerce_record(raw, schema) == {
+          "trip_id": 42,
+          "fare": 19.75,
+          "is_airport": True,
+          "city": "Queens",
+          "note": None,
+      }
+
+  def test_missing_field_becomes_none():
+      assert coerce_record({}, {"count": int}) == {"count": None}
+
+  def test_rejects_bad_bool_int_and_nan():
+      for raw, schema in [
+          ({"ok": "maybe"}, {"ok": bool}),
+          ({"n": "12.5"}, {"n": int}),
+          ({"x": "nan"}, {"x": float}),
+      ]:
+          raised = False
+          try:
+              coerce_record(raw, schema)
+          except ValueError:
+              raised = True
+          assert raised
+explanation: Explicit schema-driven coercion handles CSV/API null sentinels and non-finite float traps before records hit typed warehouse tables.
+---
+
+Implement `coerce_record(raw: dict[str, str], schema: dict[str, type]) -> dict[str, object]`.
+
+Requirements:
+
+- Process every `(field, target_type)` in `schema` (ignoring extra keys in `raw`).
+- Missing keys, `None`, or stripped values matching `""`, `"null"`, `"none"`, or `"na"` (case-insensitive) map to `None`.
+- Supported types:
+  - `str`: stripped string
+  - `int`: parsed integer (`ValueError` on decimals or non-digits)
+  - `float`: parsed finite float (`ValueError` on `nan`, `inf`, or invalid numbers)
+  - `bool`: `"true"`, `"1"`, `"yes"` to `True`; `"false"`, `"0"`, `"no"` to `False` (case-insensitive), else `ValueError`
+- Raise `ValueError` for any unsupported target type.

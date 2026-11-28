@@ -1,0 +1,100 @@
+---
+id: py-01-env-config-parser
+title: Parse and Validate Pipeline Env Configuration
+type: python
+difficulty: beginner
+module: python-for-data
+tags:
+  - config
+  - env
+  - parsing
+  - validation
+prompt: Implement parse_env_config(lines, required_keys) to parse dotenv-style config lines, strip quotes and comments, and raise ValueError when lines are malformed or required keys are missing.
+starterCode: |
+  def parse_env_config(lines: list[str], required_keys: list[str]) -> dict[str, str]:
+      # Parse KEY=VALUE lines, handle comments/quotes/export prefix, validate required_keys
+      raise NotImplementedError
+hints:
+  - 'Skip blank lines and lines whose stripped text starts with "#".'
+  - 'Strip an optional "export " prefix, split once on "=", and remove matching single or double quotes around values.'
+  - 'After parsing all lines, check that every key in required_keys exists and has a non-empty value.'
+solution: |
+  def parse_env_config(lines: list[str], required_keys: list[str]) -> dict[str, str]:
+      config: dict[str, str] = {}
+      for raw_line in lines:
+          line = raw_line.strip()
+          if not line or line.startswith("#"):
+              continue
+          if line.startswith("export "):
+              line = line[len("export "):].strip()
+          if "=" not in line:
+              raise ValueError(f"Malformed config line without '=': {raw_line!r}")
+
+          key, val = line.split("=", 1)
+          key = key.strip()
+          val = val.strip()
+          if not key:
+              raise ValueError(f"Empty key in config line: {raw_line!r}")
+
+          if len(val) >= 2 and ((val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")):
+              val = val[1:-1]
+
+          config[key] = val
+
+      missing = [k for k in required_keys if not config.get(k)]
+      if missing:
+          raise ValueError(f"Missing or empty required config keys: {missing}")
+
+      return config
+tests: |
+  def test_parses_valid_env_lines():
+      lines = [
+          "# Database settings",
+          "",
+          "  export WAREHOUSE_HOST = localhost  ",
+          'WAREHOUSE_PORT="5432"',
+          "API_KEY='secret-token-123'",
+          "OPTIONAL_FLAG=",
+      ]
+      cfg = parse_env_config(lines, ["WAREHOUSE_HOST", "WAREHOUSE_PORT", "API_KEY"])
+      assert cfg == {
+          "WAREHOUSE_HOST": "localhost",
+          "WAREHOUSE_PORT": "5432",
+          "API_KEY": "secret-token-123",
+          "OPTIONAL_FLAG": "",
+      }
+
+  def test_preserves_equals_inside_value():
+      lines = ['CONNECTION_URL="postgres://user:p@ss=1@db:5432/prod"']
+      cfg = parse_env_config(lines, ["CONNECTION_URL"])
+      assert cfg["CONNECTION_URL"] == "postgres://user:p@ss=1@db:5432/prod"
+
+  def test_raises_on_missing_required_or_empty_value():
+      lines = ["WAREHOUSE_HOST=localhost", "API_KEY="]
+      for bad_req in (["WAREHOUSE_HOST", "MISSING_KEY"], ["API_KEY"]):
+          raised = False
+          try:
+              parse_env_config(lines, bad_req)
+          except ValueError:
+              raised = True
+          assert raised
+
+  def test_raises_on_malformed_line():
+      raised = False
+      try:
+          parse_env_config(["NO_EQUALS_HERE"], [])
+      except ValueError:
+          raised = True
+      assert raised
+explanation: Splitting on the first "=" preserves base64 tokens and connection strings that contain "=" while failing loudly on missing required secrets.
+---
+
+Implement `parse_env_config(lines: list[str], required_keys: list[str]) -> dict[str, str]` for pipeline configuration loading.
+
+Rules:
+
+- Ignore blank lines and lines starting with `#` after stripping whitespace.
+- Strip an optional `export ` prefix before the key name.
+- Split each entry on the first `=` only; raise `ValueError` if `=` is missing or the key name is empty.
+- Strip surrounding whitespace around keys and values, then strip matching outer single (`'...'`) or double (`"..."`) quotes from the value.
+- After parsing all lines, raise `ValueError` if any key in `required_keys` is absent or maps to an empty string.

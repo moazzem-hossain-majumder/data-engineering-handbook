@@ -1,0 +1,77 @@
+---
+id: sql-25-zones-with-no-card-trips
+title: Active Pickup Zones Without Credit Card Trips
+type: sql
+difficulty: intermediate
+module: sql-in-depth
+tags:
+  - anti-join
+  - semi-join
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+  - nyc_taxi_zones
+prompt: 'Find all zones in nyc_taxi_zones that had at least one pickup in nyc_yellow_taxi (EXISTS) but zero credit card pickup trips (payment_type = 1, checked with NOT EXISTS). Return location_id, borough, and zone, ordered by location_id ascending.'
+starterCode: |
+  SELECT
+    z.location_id,
+    z.borough,
+    z.zone
+  FROM nyc_taxi_zones z
+  WHERE EXISTS (
+    SELECT 1
+    FROM nyc_yellow_taxi t
+    WHERE t.pu_location_id = z.location_id
+  )
+  -- Add NOT EXISTS clause excluding zones that have any payment_type = 1 pickup
+  ORDER BY z.location_id ASC;
+hints:
+  - 'Combine EXISTS (any pickup) with AND NOT EXISTS (pickup with t.payment_type = 1).'
+  - 'Check both conditions against t.pu_location_id = z.location_id.'
+  - 'Order by z.location_id ASC.'
+expectedQuery: |
+  SELECT
+    z.location_id,
+    z.borough,
+    z.zone
+  FROM nyc_taxi_zones z
+  WHERE EXISTS (
+    SELECT 1
+    FROM nyc_yellow_taxi t
+    WHERE t.pu_location_id = z.location_id
+  )
+    AND NOT EXISTS (
+    SELECT 1
+    FROM nyc_yellow_taxi t
+    WHERE t.pu_location_id = z.location_id
+      AND t.payment_type = 1
+  )
+  ORDER BY z.location_id ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    z.location_id,
+    z.borough,
+    z.zone
+  FROM nyc_taxi_zones z
+  WHERE EXISTS (
+    SELECT 1
+    FROM nyc_yellow_taxi t
+    WHERE t.pu_location_id = z.location_id
+  )
+    AND NOT EXISTS (
+    SELECT 1
+    FROM nyc_yellow_taxi t
+    WHERE t.pu_location_id = z.location_id
+      AND t.payment_type = 1
+  )
+  ORDER BY z.location_id ASC;
+explanation: Pairing EXISTS and NOT EXISTS isolates zones with observed pickup traffic that never processed a single credit card payment.
+---
+
+Query `nyc_taxi_zones` for zones that:
+
+1. Had at least one pickup trip (`pu_location_id = location_id`) in `nyc_yellow_taxi`.
+2. Had zero credit card pickup trips (`payment_type = 1`).
+
+Return `location_id`, `borough`, and `zone`, ordered by `location_id` ascending.

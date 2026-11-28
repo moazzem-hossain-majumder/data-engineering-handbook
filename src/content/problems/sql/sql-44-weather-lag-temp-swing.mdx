@@ -1,0 +1,93 @@
+---
+id: sql-44-weather-lag-temp-swing
+title: Largest Single-Day Temperature Swings via LAG
+type: sql
+difficulty: intermediate
+module: sql-in-depth
+tags:
+  - window-functions
+  - lag
+  - weather
+datasets:
+  - open_meteo_weather
+prompt: 'Use LAG(temp_max_c) OVER (PARTITION BY city ORDER BY obs_date ASC) on open_meteo_weather to compute day-over-day temperature change (temp_change_c = ROUND(temp_max_c - prev_temp_max_c, 2)). Exclude the first day of each city where prev_temp_max_c is NULL, and return the top 15 largest swings by ABS(temp_change_c): city, obs_date, prev_temp_max_c, temp_max_c, and temp_change_c, ordered by ABS(temp_change_c) DESC, city ASC, obs_date ASC.'
+starterCode: |
+  WITH lagged AS (
+    SELECT
+      city,
+      obs_date,
+      temp_max_c,
+      LAG(temp_max_c) OVER (PARTITION BY city ORDER BY obs_date ASC) AS prev_temp_max_c
+    FROM open_meteo_weather
+  )
+  SELECT
+    city,
+    obs_date,
+    prev_temp_max_c,
+    temp_max_c
+  FROM lagged
+  -- Exclude NULL prev_temp_max_c, compute temp_change_c, sort top 15 by ABS(temp_change_c) DESC
+  LIMIT 15;
+hints:
+  - 'Filter WHERE prev_temp_max_c IS NOT NULL so January 1 rows are excluded.'
+  - 'Compute ROUND(temp_max_c - prev_temp_max_c, 2) AS temp_change_c.'
+  - 'Order by ABS(temp_change_c) DESC, city ASC, obs_date ASC before LIMIT 15.'
+expectedQuery: |
+  WITH lagged AS (
+    SELECT
+      city,
+      obs_date,
+      temp_max_c,
+      LAG(temp_max_c) OVER (
+        PARTITION BY city
+        ORDER BY obs_date ASC
+      ) AS prev_temp_max_c
+    FROM open_meteo_weather
+  )
+  SELECT
+    city,
+    obs_date,
+    prev_temp_max_c,
+    temp_max_c,
+    ROUND(temp_max_c - prev_temp_max_c, 2) AS temp_change_c
+  FROM lagged
+  WHERE prev_temp_max_c IS NOT NULL
+  ORDER BY ABS(temp_change_c) DESC, city ASC, obs_date ASC
+  LIMIT 15;
+orderByMatters: true
+solution: |
+  WITH lagged AS (
+    SELECT
+      city,
+      obs_date,
+      temp_max_c,
+      LAG(temp_max_c) OVER (
+        PARTITION BY city
+        ORDER BY obs_date ASC
+      ) AS prev_temp_max_c
+    FROM open_meteo_weather
+  )
+  SELECT
+    city,
+    obs_date,
+    prev_temp_max_c,
+    temp_max_c,
+    ROUND(temp_max_c - prev_temp_max_c, 2) AS temp_change_c
+  FROM lagged
+  WHERE prev_temp_max_c IS NOT NULL
+  ORDER BY ABS(temp_change_c) DESC, city ASC, obs_date ASC
+  LIMIT 15;
+explanation: LAG() fetches the prior day within each city series without a self-join, allowing signed temp_change_c to be ranked by absolute magnitude.
+---
+
+Use `LAG(temp_max_c)` partitioned by `city` and ordered by `obs_date` ascending to retrieve each day's previous `temp_max_c` (`prev_temp_max_c`).
+
+Filter out the first day of each city (`WHERE prev_temp_max_c IS NOT NULL`), compute `temp_change_c = ROUND(temp_max_c - prev_temp_max_c, 2)`, and return the top 15 largest absolute swings:
+
+- `city`
+- `obs_date`
+- `prev_temp_max_c`
+- `temp_max_c`
+- `temp_change_c`
+
+Order by `ABS(temp_change_c) DESC, city ASC, obs_date ASC`.

@@ -1,0 +1,60 @@
+---
+id: sql-37-dedup-latest-pickup-per-zone
+title: Deduplicate to Latest Pickup Trip per Zone
+type: sql
+difficulty: intermediate
+module: sql-in-depth
+tags:
+  - deduplication
+  - window-functions
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+prompt: 'Deduplicate nyc_yellow_taxi to keep only the single latest trip per pu_location_id using ROW_NUMBER() ordered by pickup_at DESC, dropoff_at DESC, fare_amount DESC, do_location_id ASC. Return pu_location_id, pickup_at, dropoff_at, trip_distance, and total_amount, ordered by pu_location_id ascending.'
+starterCode: |
+  SELECT
+    pu_location_id,
+    pickup_at,
+    dropoff_at,
+    trip_distance,
+    total_amount
+  FROM nyc_yellow_taxi
+  -- Keep only the latest row per pu_location_id using ROW_NUMBER() or QUALIFY
+  ;
+hints:
+  - 'Partition by pu_location_id and order by pickup_at DESC, dropoff_at DESC, fare_amount DESC, do_location_id ASC.'
+  - 'Filter to rn = 1 (via CTE WHERE rn = 1 or QUALIFY ROW_NUMBER() OVER (...) = 1).'
+  - 'Do not include the rn helper column in the final SELECT; sort by pu_location_id ASC.'
+expectedQuery: |
+  SELECT
+    pu_location_id,
+    pickup_at,
+    dropoff_at,
+    trip_distance,
+    total_amount
+  FROM nyc_yellow_taxi
+  QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY pu_location_id
+    ORDER BY pickup_at DESC, dropoff_at DESC, fare_amount DESC, do_location_id ASC
+  ) = 1
+  ORDER BY pu_location_id ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    pu_location_id,
+    pickup_at,
+    dropoff_at,
+    trip_distance,
+    total_amount
+  FROM nyc_yellow_taxi
+  QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY pu_location_id
+    ORDER BY pickup_at DESC, dropoff_at DESC, fare_amount DESC, do_location_id ASC
+  ) = 1
+  ORDER BY pu_location_id ASC;
+explanation: Deterministic multi-column tie-breaking in ROW_NUMBER() ensures repeatable latest-record deduplication even when multiple trips share an identical pickup timestamp.
+---
+
+Deduplicate `nyc_yellow_taxi` down to one row per `pu_location_id`, keeping the latest trip ordered by `pickup_at DESC, dropoff_at DESC, fare_amount DESC, do_location_id ASC`.
+
+Return `pu_location_id`, `pickup_at`, `dropoff_at`, `trip_distance`, and `total_amount`, ordered by `pu_location_id` ascending.

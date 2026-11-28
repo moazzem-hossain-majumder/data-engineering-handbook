@@ -1,0 +1,59 @@
+---
+id: sql-27-semi-join-high-tip-zones
+title: High-Tip Pickup Zones via Semi-Join
+type: sql
+difficulty: intermediate
+module: sql-in-depth
+tags:
+  - semi-join
+  - exists
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+  - nyc_taxi_zones
+prompt: 'Use an EXISTS semi-join to return distinct zones from nyc_taxi_zones (location_id, borough, zone) that originated at least one trip with tip_amount >= 30.0 in nyc_yellow_taxi. Order by location_id ascending.'
+starterCode: |
+  SELECT
+    z.location_id,
+    z.borough,
+    z.zone
+  FROM nyc_taxi_zones z
+  -- Add EXISTS semi-join checking pu_location_id = z.location_id and tip_amount >= 30.0
+  ORDER BY z.location_id ASC;
+hints:
+  - 'Use WHERE EXISTS (SELECT 1 FROM nyc_yellow_taxi t WHERE t.pu_location_id = z.location_id AND t.tip_amount >= 30.0).'
+  - 'Unlike an INNER JOIN, EXISTS guarantees at most one output row per zone without needing DISTINCT.'
+  - 'Order by z.location_id ASC.'
+expectedQuery: |
+  SELECT
+    z.location_id,
+    z.borough,
+    z.zone
+  FROM nyc_taxi_zones z
+  WHERE EXISTS (
+    SELECT 1
+    FROM nyc_yellow_taxi t
+    WHERE t.pu_location_id = z.location_id
+      AND t.tip_amount >= 30.0
+  )
+  ORDER BY z.location_id ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    z.location_id,
+    z.borough,
+    z.zone
+  FROM nyc_taxi_zones z
+  WHERE EXISTS (
+    SELECT 1
+    FROM nyc_yellow_taxi t
+    WHERE t.pu_location_id = z.location_id
+      AND t.tip_amount >= 30.0
+  )
+  ORDER BY z.location_id ASC;
+explanation: An EXISTS semi-join tests existence without duplicating left-hand rows when a pickup zone has many matching high-tip trips.
+---
+
+Return all pickup zones from `nyc_taxi_zones` that produced at least one trip in `nyc_yellow_taxi` with `tip_amount >= 30.0`.
+
+Use an `EXISTS` semi-join so each qualifying zone appears once, returning `location_id`, `borough`, and `zone` ordered by `location_id` ascending.

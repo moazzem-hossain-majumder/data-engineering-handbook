@@ -1,0 +1,51 @@
+---
+id: sql-02-coalesce-passenger-default
+title: Normalize Missing Passenger Counts with COALESCE
+type: sql
+difficulty: beginner
+module: sql-in-depth
+tags:
+  - nulls
+  - coalesce
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+prompt: 'Use COALESCE to replace NULL values in passenger_count with 1, then group nyc_yellow_taxi by effective_passengers and return effective_passengers and trip_count ordered by effective_passengers ascending.'
+starterCode: |
+  SELECT
+    passenger_count AS effective_passengers,
+    COUNT(*) AS trip_count
+  FROM nyc_yellow_taxi
+  -- Replace NULL passenger_count with 1 before grouping
+  GROUP BY 1
+  ORDER BY effective_passengers ASC;
+hints:
+  - 'Wrap passenger_count in COALESCE(passenger_count, 1) AS effective_passengers.'
+  - 'Group by the coalesced expression (GROUP BY 1 or GROUP BY COALESCE(passenger_count, 1)).'
+  - 'Sort by effective_passengers ASC.'
+expectedQuery: |
+  SELECT
+    COALESCE(passenger_count, 1) AS effective_passengers,
+    COUNT(*) AS trip_count
+  FROM nyc_yellow_taxi
+  GROUP BY COALESCE(passenger_count, 1)
+  ORDER BY effective_passengers ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    COALESCE(passenger_count, 1) AS effective_passengers,
+    COUNT(*) AS trip_count
+  FROM nyc_yellow_taxi
+  GROUP BY COALESCE(passenger_count, 1)
+  ORDER BY effective_passengers ASC;
+explanation: COALESCE returns its first non-NULL argument, folding missing passenger_count records into the 1-passenger bucket before aggregation rather than leaving a separate NULL group.
+---
+
+Replace missing `passenger_count` values in `nyc_yellow_taxi` with a default of `1` using `COALESCE`.
+
+Return two columns:
+
+- `effective_passengers` (`COALESCE(passenger_count, 1)`)
+- `trip_count`
+
+Group by `effective_passengers` and order by `effective_passengers` ascending.

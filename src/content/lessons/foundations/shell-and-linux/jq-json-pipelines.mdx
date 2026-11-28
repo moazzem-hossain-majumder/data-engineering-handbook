@@ -1,0 +1,291 @@
+---
+title: Reshaping API JSON Payloads with jq
+description: Flatten nested REST responses into NDJSON and CSV streams with jq while handling missing keys, raw tokens, and memory bounds safely.
+track: foundations
+module: shell-and-linux
+moduleNumber: 1
+order: 4
+difficulty: beginner
+estimatedMinutes: 20
+prerequisites:
+  - pipes-and-streams
+tags:
+  - jq
+  - json
+  - ndjson
+  - apis
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+REST APIs and webhook collectors rarely match the flat table layout a warehouse expects. A single HTTP response often wraps records inside `{ "meta": { "next_cursor": "..." }, "events": [ ... ] }`, mixes nested sub-objects with optional keys, and arrives paginated across thousands of calls. Writing a dedicated Python parser just to inspect pagination cursors or convert 50,000 events into newline-delimited JSON (NDJSON) slows down exploration, whereas `jq` slices, validates, and reshapes JSON streams straight from `curl` or disk in milliseconds.
+
+## Core idea
+
+`jq` applies a chain of composable filters separated by internal pipes (`|`) to each top-level JSON document read from `stdin` or a file:
+
+- `.` is the identity filter returning the current JSON value unchanged.
+- `.events[]` iterates over every element of the `events` array, turning one nested API envelope into a stream of individual record objects.
+- `select(condition)` keeps only objects matching a boolean expression (for example, `select(.status != "cancelled")`).
+- `{id, user_id: .actor.id}` builds a clean flat object, dropping unneeded fields.
+- `.metrics?.latency_ms // 0` combines optional indexing (`.?` avoids crashing if `metrics` is missing or `null`) with the alternative operator (`//`), falling back to `0` whenever the left side evaluates to `null` or `false`.
+
+```mermaid
+flowchart LR
+  Payload["Nested API JSON envelope"] --> Unwrap["jq: .events[]"]
+  Unwrap --> Filter["select(.kind != debug)"]
+  Filter --> Shape["Flatten + fallback (.metrics?.latency_ms // 0)"]
+  Shape -->|"jq -c"| Ndjson["1 JSON object per line (NDJSON)"]
+  Shape -->|"jq -r @csv"| Csv["Quoted CSV rows on stdout"]
+```
+
+Choosing the right output and memory flags matters when moving from small API pages to multi-gigabyte dumps:
+
+- `-c` (`--compact-output`): prints each emitted JSON object on a single line instead of pretty-printed multi-line blocks. Combining `.events[]` with `-c` converts an API envelope directly into warehouse-ready NDJSON.
+- `-r` (`--raw-output`): strips surrounding JSON double quotes from string results. Always use `-r` when capturing a pagination cursor or URL in a shell variable, or when piping `@csv` / `@tsv` rows to disk.
+- `-e` (`--exit-status`): makes `jq` exit `1` if the last output value is `false` or `null`, enabling strict schema checks in CI scripts.
+- `--arg` / `--argjson`: passes shell variables safely as typed parameters without risking broken quotes or injection inside the `jq` filter string.
+
+Memory behavior depends on file layout. When reading NDJSON (one JSON object per line), `jq` parses and emits one record at a time using minimal RAM. Avoid `-s` (`--slurp`) on huge NDJSON files because `-s` buffers every line into one giant JSON array in memory. Conversely, if you must process a single 3 GB JSON file containing one huge top-level array, use `jq --stream` to parse token-by-token instead of materializing the full DOM.
+
+## Worked example
+
+Suppose an observability endpoint returns a paginated payload (`events_page.json`) containing nested actor metadata, an optional `metrics` block (absent on event `e-102`), and an internal `debug` heartbeat record you want to exclude before loading into DuckDB or Postgres.
+
+Run both an NDJSON projection and a CSV conversion from the same payload:
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+cat <<'EOF' > /tmp/events_page.json
+{
+  "meta": { "next_cursor": "cur_2026_11_28_09" },
+  "events": [
+    {
+      "id": "e-101",
+      "kind": "checkout",
+      "actor": { "id": 4821, "tier": "pro" },
+      "metrics": { "latency_ms": 142 }
+    },
+    {
+      "id": "e-102",
+      "kind": "refund",
+      "actor": { "id": 1904, "tier": "free" }
+    },
+    {
+      "id": "e-103",
+      "kind": "debug",
+      "actor": { "id": 0, "tier": "internal" },
+      "metrics": { "latency_ms": 4 }
+    }
+  ]
+}
+EOF
+
+# 1. Extract raw pagination cursor without surrounding JSON quotes
+next_cursor=$(jq -r '.meta.next_cursor // empty' /tmp/events_page.json)
+echo "next_cursor=$next_cursor"
+
+# 2. Emit flat NDJSON records excluding debug rows, passing target tier safely via --arg
+echo "--- NDJSON ---"
+jq -c --arg skip_kind "debug" '
+  .events[]
+  | select(.kind != $skip_kind)
+  | {
+      event_id: .id,
+      kind: .kind,
+      user_id: .actor.id,
+      latency_ms: (.metrics?.latency_ms // 0)
+    }
+' /tmp/events_page.json
+
+# 3. Emit RFC-4180 CSV with header row using -r and @csv
+echo "--- CSV ---"
+jq -r '
+  ["event_id", "kind", "user_id", "latency_ms"],
+  (
+    .events[]
+    | select(.kind != "debug")
+    | [.id, .kind, .actor.id, (.metrics?.latency_ms // 0)]
+  )
+  | @csv
+' /tmp/events_page.json
+```
+
+Resulting `stdout` output:
+
+```text
+next_cursor=cur_2026_11_28_09
+--- NDJSON ---
+{"event_id":"e-101","kind":"checkout","user_id":4821,"latency_ms":142}
+{"event_id":"e-102","kind":"refund","user_id":1904,"latency_ms":0}
+--- CSV ---
+"event_id","kind","user_id","latency_ms"
+"e-101","checkout",4821,142
+"e-102","refund",1904,0
+```
+
+Notice how `e-102` cleanly defaulted `latency_ms` to `0` instead of failing on a missing `metrics` object, `next_cursor` contained no literal quotation marks thanks to `-r`, and `@csv` properly quoted strings while preserving unquoted numbers.
+
+## Common mistakes
+
+- **Forgetting `-r` on pagination cursors or `@csv`:** Symptom: `cursor=$(jq '.meta.next_cursor' page.json)` stores `"cur_2026_11_28_09"` including literal quotes, causing the next `curl` request to return HTTP 400. Fix: always pass `-r` whenever shell variables or `@csv` consume `jq` strings.
+- **Slurping multi-gigabyte NDJSON files with `-s`:** Symptom: running `jq -s 'length' events_4gb.ndjson` consumes 12+ GB of RAM and triggers an OOM kill because `-s` loads every JSON line into one memory-resident array. Fix: count lines with `wc -l` or stream record-by-record with `jq -c` without `-s`.
+- **Interpolating Bash variables inside double-quoted jq programs:** Symptom: writing `jq ".events[] | select(.kind == \"$KIND\")"` fails when `$KIND` contains spaces or quotes and breaks Bash escaping of `.`. Fix: keep the `jq` filter single-quoted and pass variables via `--arg kind "$KIND"`.
+- **Crashing on null vs false with `//`:** Symptom: a boolean field `is_active: false` triggers `(.is_active // true)` and silently flips `false` to `true`, because `jq`'s `//` treats both `null` and `false` as fallback triggers. Fix: check `if .is_active == null then true else .is_active end` for nullable booleans.
+
+## Practice
+
+Modify the worked example to filter only `pro` tier users (`select(.actor.tier == "pro")`) and verify that `jq -e` exits `1` when querying a nonexistent cursor key `.meta.missing_cursor`. To implement streaming row filtering with clean schema handling in Python, try <a href={withBase('/problems/py-09-streaming-csv-filter/')}>Streaming CSV Filter</a> or explore the <a href={withBase('/problems/')}>Problems catalog</a>.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="shell-jq-json-pipelines"
+  questions={[
+    {
+      id: 'q1-raw-output',
+      prompt: 'What happens if you omit -r when extracting a string field with cursor=$(jq ".meta.next" resp.json)?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'jq prints the integer byte offset of the string instead of its value.',
+          explanation: 'jq always emits JSON values; without -r, strings remain JSON-encoded with quotes.',
+        },
+        {
+          label: 'B',
+          text: 'The shell variable retains literal double quotes around the token, corrupting subsequent URL queries.',
+          explanation: '-r (--raw-output) strips the surrounding JSON quotes when emitting string results.',
+        },
+        {
+          label: 'C',
+          text: 'jq automatically collapses nested arrays into a single line.',
+          explanation: 'Single-line compact JSON formatting is controlled by -c, not -r.',
+        },
+        {
+          label: 'D',
+          text: 'jq exits with code 2 whenever a top-level string is emitted.',
+          explanation: 'Emitting a JSON string succeeds with exit code 0 regardless of whether -r is passed.',
+        },
+      ],
+    },
+    {
+      id: 'q2-slurp-memory',
+      prompt: 'Why should you avoid jq -s (slurp) on a 5 GB NDJSON file?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: '-s converts all numbers into strings before filtering.',
+          explanation: '-s preserves JSON data types accurately; its cost is memory allocation, not type coercion.',
+        },
+        {
+          label: 'B',
+          text: '-s disables select() inside filter pipelines.',
+          explanation: 'select() still runs normally after -s builds the array.',
+        },
+        {
+          label: 'C',
+          text: '-s reads every JSON line into one giant array in RAM before running filters.',
+          explanation: 'Standard jq processes NDJSON one line at a time; -s forces whole-file buffering in memory.',
+        },
+        {
+          label: 'D',
+          text: '-s writes temporary decompressed copies into /var/tmp.',
+          explanation: 'jq buffers slurped elements in process heap memory rather than spilling to /var/tmp.',
+        },
+      ],
+    },
+    {
+      id: 'q3-boolean-fallback',
+      prompt: 'What subtle bug occurs if you write (.is_refunded // true) when is_refunded is false?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'The // operator falls back on both null and false, turning false into true.',
+          explanation: 'For boolean fields where false is valid, check == null explicitly instead of using //.',
+        },
+        {
+          label: 'B',
+          text: 'jq throws a syntax error because booleans cannot appear before //.',
+          explanation: '// accepts any expression on the left-hand side without syntax errors.',
+        },
+        {
+          label: 'C',
+          text: 'jq outputs the string "false" instead of a JSON boolean.',
+          explanation: '// returns a raw JSON value from whichever branch is selected.',
+        },
+        {
+          label: 'D',
+          text: 'The record is dropped from the stream as if select(false) ran.',
+          explanation: '// substitutes the right-hand fallback expression rather than filtering out the record.',
+        },
+      ],
+    },
+    {
+      id: 'q4-arg-injection',
+      prompt: 'What is the safest way to pass a Bash variable $ENV_NAME into a jq filter?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Wrap the entire filter in double quotes and interpolate "$ENV_NAME".',
+          explanation: 'Double-quoted filters invite broken escaping and filter injection if $ENV_NAME contains quotes.',
+        },
+        {
+          label: 'B',
+          text: 'Export $ENV_NAME and read it using $ENV_NAME inside single quotes.',
+          explanation: 'Single quotes prevent Bash expansion, and jq does not bind arbitrary shell variables unless passed via --arg or env.',
+        },
+        {
+          label: 'C',
+          text: 'Write the variable to /tmp/var.txt and concatenate with cat.',
+          explanation: 'Spawning extra temp files adds unnecessary disk I/O and cleanup risk.',
+        },
+        {
+          label: 'D',
+          text: 'Keep the filter single-quoted and bind --arg target "$ENV_NAME", referencing $target in jq.',
+          explanation: '--arg safely JSON-encodes any string value into a typed jq variable without touching shell quoting.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (-r strips quotes), 2-C (-s buffers entire NDJSON into RAM), 3-A (// triggers on false as well as null), 4-D (--arg
+    safely binds external strings).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Official jq Manual',
+      url: 'https://jqlang.org/manual/',
+      note: 'Complete documentation for filters, @csv/@tsv formatters, --arg/--argjson, and --stream mode.',
+    },
+    {
+      title: 'danielbeach/data-engineering-practice',
+      url: 'https://github.com/danielbeach/data-engineering-practice',
+      note: 'Practical JSON-to-CSV flattening and REST ingestion exercises.',
+    },
+    {
+      title: 'data-engineering-community/data-engineering-wiki',
+      url: 'https://github.com/data-engineering-community/data-engineering-wiki',
+      note: 'Practitioner notes on JSON envelopes, NDJSON staging formats, and ingestion workflows.',
+    },
+  ]}
+/>

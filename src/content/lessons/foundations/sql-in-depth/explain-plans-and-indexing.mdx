@@ -1,0 +1,285 @@
+---
+title: EXPLAIN Plans, Indexing, and Columnar Pruning
+description: Read DuckDB EXPLAIN plans, write sargable predicates for Parquet zone-map pushdown, and pre-aggregate large fact tables before dimension joins.
+track: foundations
+module: sql-in-depth
+moduleNumber: 4
+order: 9
+difficulty: intermediate
+estimatedMinutes: 25
+prerequisites:
+  - anti-joins-and-set-operations
+  - window-functions-and-ranking
+tags:
+  - sql
+  - explain
+  - indexing
+  - query-optimization
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+A query that returns cleanly on a 40,000-row sample can stall for ten minutes or blow past worker memory limits on a 400-million-row production table. Usually the culprit is not the database hardware; it is either a non-sargable filter (`WHERE STRFTIME(pickup_at, '%Y-%m-%d') = '2024-01-15'`) that blocks index seeks and Parquet row-group pruning, or joining a huge fact table to dimensions before aggregating. Learning to read `EXPLAIN` and `EXPLAIN ANALYZE` turns slow SQL guesswork into measurable physical-plan fixes.
+
+## Core idea
+
+Databases compile declarative SQL into a physical operator tree executed from bottom leaves (scans) up to the root (`ORDER BY` / `PROJECTION`). How scans prune data differs sharply between row-oriented OLTP databases and columnar OLAP engines:
+
+- **OLTP row stores (PostgreSQL, MySQL):** maintain B-tree indexes over sorted key values. An index seek locates matching rows in $O(\log N)$ time only when the column sits bare on one side of a comparison operator (`pickup_at >= '2024-01-15'`). Wrapping the column in a function (`YEAR(pickup_at) = 2024`) forces a full sequential scan because the B-tree indexes `pickup_at`, not `YEAR(pickup_at)`. This property is called **sargability** (Search ARGument ABLE).
+- **Columnar engines and Parquet files (DuckDB, Snowflake, BigQuery):** do not rely on row-level B-trees. Instead, they achieve speed through **column pruning** (reading only referenced columns off disk) and **zone-map / min-max pushdown** (storing `min` and `max` statistics per Parquet row group so whole blocks are skipped without decompressing a single byte).
+
+```mermaid
+flowchart BT
+  Scan["PARQUET_SCAN (Projections: pu_location_id, total_amount + pushed Filters)"] --> PreAgg["PERFECT_HASH_GROUP_BY (~265 rows)"]
+  Zones["PARQUET_SCAN nyc_taxi_zones (265 rows)"] --> Join["HASH_JOIN (265 x 265)"]
+  PreAgg --> Join
+  Join --> FinalAgg["HASH_GROUP_BY borough -> ORDER BY"]
+```
+
+A second structural win is **pre-aggregating before joining**: reducing 39,478 (or 100 million) trips down to one row per `pu_location_id` (at most 265 rows) _before_ joining `nyc_taxi_zones` keeps the hash join tiny and avoids copying string `borough` labels millions of times.
+
+## Worked example
+
+Compare how DuckDB compiles a non-sargable `STRFTIME` filter vs. a sargable `TIMESTAMP` range predicate on `nyc_yellow_taxi`.
+
+Non-sargable query:
+
+```sql
+EXPLAIN
+SELECT COUNT(*) AS trips, ROUND(SUM(total_amount), 2) AS revenue
+FROM nyc_yellow_taxi
+WHERE STRFTIME(pickup_at, '%Y-%m-%d') >= '2024-01-25';
+```
+
+In DuckDB's `EXPLAIN` plan, `PARQUET_SCAN` reads both `pickup_at` and `total_amount` across all `~39,478 rows`, then evaluates `STRFTIME` in a separate `FILTER` operator above the scan:
+
+```text
+╭─ Filter ────────────────────────────────────────╮
+│ strftime(pickup_at, '%Y-%m-%d') >= '2024-01-25' │
+│ ~7,895 rows                                     │
+╰────────────────────────┬────────────────────────╯
+╭─ Parquet Scan ─────────┴────────────────────────╮
+│ Function: PARQUET_SCAN                          │
+│ Projections: pickup_at, total_amount            │
+│ ~39,478 rows                                    │
+╰─────────────────────────────────────────────────╯
+```
+
+Now rewrite the predicate so `pickup_at` stays bare and combine it with pre-aggregation before joining `nyc_taxi_zones`:
+
+```sql
+EXPLAIN
+WITH zone_agg AS (
+  SELECT
+    pu_location_id,
+    COUNT(*) AS trips,
+    SUM(total_amount) AS revenue
+  FROM nyc_yellow_taxi
+  WHERE pickup_at >= TIMESTAMP '2024-01-25'
+  GROUP BY pu_location_id
+)
+SELECT
+  z.borough,
+  SUM(a.trips) AS total_trips,
+  ROUND(SUM(a.revenue), 2) AS total_revenue
+FROM zone_agg a
+JOIN nyc_taxi_zones z ON a.pu_location_id = z.location_id
+GROUP BY z.borough
+ORDER BY total_revenue DESC;
+```
+
+Inspecting the bottom of DuckDB's `EXPLAIN` output confirms two optimizations fired together:
+
+```text
+╭─ Hash Join ──────────────────────────────╮
+│ Join Type: INNER                         │
+│ Conditions: location_id = pu_location_id │
+╰─────────────────────┬────────────────────╯
+                      ├───────────────────────────────────────────────╮
+╭─ Parquet Scan ──────┴────────────────────╮  ╭─ Perfect Hash Group By ───────────────────────╮
+│ Projections: location_id, borough        │  │ Groups: #0 (pu_location_id)                 │
+│ ~265 rows                                │  │ Aggregates: count_star(), sum(#1)             │
+╰──────────────────────────────────────────╯  │ ~265 rows                                     │
+                                              ╰───────────────────────┬───────────────────────╯
+                                              ╭─ Parquet Scan ────────┴───────────────────────╮
+                                              │ Function: PARQUET_SCAN                        │
+                                              │ Projections: pu_location_id, total_amount     │
+                                              │ Filters:                                      │
+                                              │ pickup_at >= '2024-01-25 00:00:00'::TIMESTAMP │
+                                              │ ~7,895 rows                                   │
+                                              ╰───────────────────────────────────────────────╯
+```
+
+Running the actual `SELECT` (without `EXPLAIN`) yields `9,410` matching trips (`$252,608.44` across all boroughs), led by Manhattan (`8,544` trips, `$196,099.61`) and Queens (`736` trips, `$51,852.55`).
+
+Key lines explained:
+
+- `Filters:` pushed right inside `PARQUET_SCAN`: DuckDB skips row groups outside January 25 onward via Parquet min-max statistics and never materializes `pickup_at` upward (`Projections: pu_location_id, total_amount`).
+- `Perfect Hash Group By`: collapses ~7,895 estimated trips down to `~265 rows` _before_ touching `nyc_taxi_zones`.
+- `EXPLAIN` vs `EXPLAIN ANALYZE`: `EXPLAIN` shows estimated row counts (`~7,895`) without running the query; `EXPLAIN ANALYZE` actually executes the plan and prints exact row counts (`9,410`) and per-operator wall-clock timings.
+
+## Common mistakes
+
+- **Wrapping filter columns in functions or `CAST` (`YEAR(ts) = 2024` or `STRFTIME(...)`):** Symptom: B-tree indexes in Postgres and Parquet min-max filters in DuckDB are bypassed, forcing full scans of unused partitions or columns. Fix: transform the constant side instead (`WHERE ts >= TIMESTAMP '2024-01-01' AND TIMESTAMP '2025-01-01' > ts`).
+- **Using `BETWEEN` on timestamps (`BETWEEN '2024-01-15' AND '2024-01-21'`):** Symptom: `'2024-01-21'` casts to `'2024-01-21 00:00:00'`, silently dropping all trips during the remaining 23 hours and 59 minutes of January 21! Fix: always use half-open intervals (`>= start_date` combined with strictly before `next_day`).
+- **Running `SELECT *` in production queries over Parquet:** Symptom: reading all 13 (or 200) columns saturates network/disk I/O and defeats columnar projection pruning. Fix: list only required columns in `SELECT` and upstream CTEs.
+- **Joining dimension tables before aggregating high-cardinality facts:** Symptom: joining billion-row fact logs to wide customer or zone string columns before `GROUP BY` inflates hash-table memory and triggers disk spills. Fix: aggregate by foreign key (`pu_location_id`) first, then join small lookup attributes (`borough`).
+
+## Practice
+
+Apply pre-aggregation joins, quantile aggregations, and percentile bucketing in DuckDB:
+
+- <a href={withBase('/problems/sql-58-preagg-zone-join-revenue/')}>sql-58-preagg-zone-join-revenue</a>: pre-aggregate trip revenue by `pu_location_id` before joining `nyc_taxi_zones`.
+- <a href={withBase('/problems/sql-59-ntile-fare-quartiles/')}>sql-59-ntile-fare-quartiles</a>: bucket taxi fares into quartiles using `NTILE(4)` and compare plan memory.
+- <a href={withBase('/problems/sql-60-quantile-trip-distance-by-borough/')}>sql-60-quantile-trip-distance-by-borough</a>: compute exact borough median and 95th-percentile trip distances cleanly.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="sql-explain-plans-and-indexing"
+  questions={[
+    {
+      id: 'q1-sargable-predicate',
+      prompt: 'Which filter allows both a PostgreSQL B-tree index on pickup_at and DuckDB Parquet row-group pushdown to skip irrelevant data?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'WHERE EXTRACT(MONTH FROM pickup_at) = 1',
+          explanation: 'Applying EXTRACT() to pickup_at hides raw column bounds from indexes and Parquet min-max zone maps.',
+        },
+        {
+          label: 'B',
+          text: "WHERE pickup_at >= TIMESTAMP '2024-01-15' AND pickup_at < TIMESTAMP '2024-01-22'",
+          explanation: 'Leaving pickup_at bare on the left-hand side makes the predicate sargable and pushdown-friendly.',
+        },
+        {
+          label: 'C',
+          text: "WHERE CAST(pickup_at AS VARCHAR) LIKE '2024-01-%'",
+          explanation: 'Casting timestamps to strings blocks numeric/timestamp range pushdown.',
+        },
+        {
+          label: 'D',
+          text: "WHERE pickup_at + INTERVAL '1 day' >= TIMESTAMP '2024-01-16'",
+          explanation: 'Adding an interval to the column side forces row-by-row arithmetic before comparison.',
+        },
+      ],
+    },
+    {
+      id: 'q2-between-timestamp-bug',
+      prompt: "Why is WHERE pickup_at BETWEEN '2024-01-15' AND '2024-01-21' dangerous on a TIMESTAMP column?",
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'BETWEEN is exclusive on both endpoints.',
+          explanation: 'BETWEEN is inclusive on both endpoints.',
+        },
+        {
+          label: 'B',
+          text: 'BETWEEN cannot operate on TIMESTAMP columns.',
+          explanation: 'BETWEEN works on timestamps, which is why the cast trap executes silently.',
+        },
+        {
+          label: 'C',
+          text: 'Date strings cast to 00:00:00 midnight, silently omitting 2024-01-21 00:00:01 through 23:59:59.',
+          explanation: 'Half-open bounds (>= 2024-01-15 AND < 2024-01-22) capture every sub-second timestamp cleanly.',
+        },
+        {
+          label: 'D',
+          text: 'BETWEEN disables column pruning.',
+          explanation: 'The bug is data completeness, not column pruning.',
+        },
+      ],
+    },
+    {
+      id: 'q3-explain-vs-analyze',
+      prompt: 'What is the key difference between EXPLAIN and EXPLAIN ANALYZE?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'EXPLAIN returns planner cost/row estimates without running the query; EXPLAIN ANALYZE executes the query and reports actual row counts and timings.',
+          explanation: 'Be careful running EXPLAIN ANALYZE on DML statements (INSERT/DELETE) in transactional engines because it actually executes them.',
+        },
+        {
+          label: 'B',
+          text: 'EXPLAIN ANALYZE builds missing B-tree indexes automatically.',
+          explanation: 'EXPLAIN ANALYZE only profiles query execution; it never creates schema indexes.',
+        },
+        {
+          label: 'C',
+          text: 'EXPLAIN only works on views, while EXPLAIN ANALYZE only works on Parquet.',
+          explanation: 'Both commands accept any valid SQL query.',
+        },
+        {
+          label: 'D',
+          text: 'EXPLAIN ANALYZE skips Parquet predicate pushdown.',
+          explanation: 'EXPLAIN ANALYZE executes the exact same physical plan chosen by the optimizer.',
+        },
+      ],
+    },
+    {
+      id: 'q4-preagg-benefit',
+      prompt: 'Why does aggregating nyc_yellow_taxi by pu_location_id before joining nyc_taxi_zones improve performance at scale?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'It eliminates the need for a GROUP BY clause.',
+          explanation: 'You still aggregate by borough after joining the smaller pre-aggregated result.',
+        },
+        {
+          label: 'B',
+          text: 'It converts INNER JOIN into CROSS JOIN.',
+          explanation: 'The join remains an equi-join on pu_location_id = location_id.',
+        },
+        {
+          label: 'C',
+          text: 'It skips reading total_amount from Parquet.',
+          explanation: 'total_amount is still needed to sum revenue; only the join fanout and string-copy overhead shrink.',
+        },
+        {
+          label: 'D',
+          text: 'It shrinks millions of fact rows down to at most 265 zone rows before probing the hash join and carrying string columns.',
+          explanation: 'Reducing cardinality prior to dimension joins minimizes hash-table size, CPU comparisons, and memory pressure.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (bare column comparison enables pushdown/index use), 2-C (BETWEEN cuts off Jan 21 after midnight), 3-A (EXPLAIN
+    estimates vs EXPLAIN ANALYZE executes), 4-D (pre-aggregation shrinks join cardinality).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'DuckDB Documentation: Profiling and EXPLAIN Output',
+      url: 'https://duckdb.org/docs/guides/performance/how_to_tune_workloads.html',
+      note: 'Guide to reading DuckDB EXPLAIN, EXPLAIN ANALYZE, and Parquet pushdown behavior.',
+    },
+    {
+      title: 'Use The Index, Luke: Sargable Predicates and B-Tree Indexes',
+      url: 'https://use-the-index-luke.com/sql/where-clause/functions',
+      note: 'Classic reference explaining why wrapping indexed columns in functions defeats index seeks.',
+    },
+    {
+      title: 'PostgreSQL Manual: Using EXPLAIN',
+      url: 'https://www.postgresql.org/docs/current/using-explain.html',
+      note: 'Detailed breakdown of cost estimates, actual row loops, and buffer statistics.',
+    },
+  ]}
+/>

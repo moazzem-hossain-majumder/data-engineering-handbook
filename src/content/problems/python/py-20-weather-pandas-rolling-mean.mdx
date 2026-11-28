@@ -1,0 +1,74 @@
+---
+id: py-20-weather-pandas-rolling-mean
+title: Compute Peak Rolling Temperature Window by City in Pandas
+type: python
+difficulty: intermediate
+module: python-for-data
+tags:
+  - pandas
+  - rolling-window
+  - timeseries
+  - weather
+datasets:
+  - open_meteo_weather
+prompt: Implement city_peak_rolling_temp(parquet_path, window_days=7) using pandas to find each city's highest full-window rolling mean of temp_max_c after sorting by obs_date.
+starterCode: |
+  import pandas as pd
+
+
+  def city_peak_rolling_temp(parquet_path: str, window_days: int = 7) -> dict[str, float]:
+      # Validate window_days >= 1, sort by city and obs_date, and compute max rolling mean per city
+      raise NotImplementedError
+hints:
+  - 'Always sort by ["city", "obs_date"] ascending before calling .rolling(...) so time windows align chronologically.'
+  - 'Use s.rolling(window_days, min_periods=window_days).mean().max() inside a per-city groupby loop.'
+  - 'Round each city peak float to 2 decimal places with round(float(...), 2).'
+solution: |
+  import pandas as pd
+
+
+  def city_peak_rolling_temp(parquet_path: str, window_days: int = 7) -> dict[str, float]:
+      if window_days < 1:
+          raise ValueError(f"window_days must be >= 1, got {window_days}")
+
+      df = pd.read_parquet(parquet_path).sort_values(["city", "obs_date"], ascending=True)
+      result: dict[str, float] = {}
+      for city, group in df.groupby("city"):
+          rolling_means = group["temp_max_c"].rolling(
+              window=window_days,
+              min_periods=window_days,
+          ).mean()
+          result[str(city)] = round(float(rolling_means.max()), 2)
+      return result
+tests: |
+  import os
+
+
+  def test_seven_day_peak_rolling_temps():
+      path = os.path.join(os.environ.get("DATA_DIR", "/data"), "open_meteo_weather.parquet")
+      peaks_7d = city_peak_rolling_temp(path, window_days=7)
+      peaks_1d = city_peak_rolling_temp(path, window_days=1)
+      assert set(peaks_7d.keys()) == {"London", "New York", "San Francisco", "Tokyo"}
+      for city in peaks_7d:
+          assert 15.0 < peaks_7d[city] <= peaks_1d[city]
+      assert peaks_7d["Tokyo"] > peaks_7d["London"]
+
+  def test_invalid_window_raises_value_error():
+      path = os.path.join(os.environ.get("DATA_DIR", "/data"), "open_meteo_weather.parquet")
+      raised = False
+      try:
+          city_peak_rolling_temp(path, window_days=0)
+      except ValueError:
+          raised = True
+      assert raised
+explanation: Sorting chronologically per partition before applying a full min_periods rolling window avoids silent lookahead leakage and partial-window bias at series edges.
+---
+
+Implement `city_peak_rolling_temp(parquet_path: str, window_days: int = 7) -> dict[str, float]` using `pandas`.
+
+Requirements:
+
+- Read `/data/open_meteo_weather.parquet` and raise `ValueError` if `window_days < 1`.
+- Sort rows by `["city", "obs_date"]` ascending before computing rolling windows.
+- For each `city`, compute the `window_days`-day rolling mean of `temp_max_c` requiring a full window (`min_periods=window_days`), then extract the maximum rolling mean.
+- Return `{city: round(peak, 2)}`.

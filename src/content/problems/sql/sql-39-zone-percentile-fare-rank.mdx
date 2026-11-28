@@ -1,0 +1,92 @@
+---
+id: sql-39-zone-percentile-fare-rank
+title: Pickup Zone Fare Percentile Ranking
+type: sql
+difficulty: advanced
+module: sql-in-depth
+tags:
+  - window-functions
+  - percent-rank
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+  - nyc_taxi_zones
+prompt: 'Join nyc_yellow_taxi to nyc_taxi_zones on pu_location_id = location_id (excluding Unknown and N/A boroughs) and aggregate zones with at least 50 pickups. Compute avg_fare (ROUND(AVG(fare_amount), 2)) and fare_percentile using PERCENT_RANK() OVER (ORDER BY AVG(fare_amount) ASC) multiplied by 100 and rounded to 2 decimals. Return location_id, borough, zone, trip_count, avg_fare, and fare_percentile, ordered by fare_percentile descending then location_id ascending.'
+starterCode: |
+  WITH zone_fares AS (
+    SELECT
+      z.location_id,
+      z.borough,
+      z.zone,
+      COUNT(*) AS trip_count,
+      AVG(t.fare_amount) AS raw_avg_fare
+    FROM nyc_yellow_taxi t
+    JOIN nyc_taxi_zones z
+      ON t.pu_location_id = z.location_id
+    WHERE z.borough NOT IN ('Unknown', 'N/A')
+    GROUP BY z.location_id, z.borough, z.zone
+    HAVING COUNT(*) >= 50
+  )
+  -- Compute avg_fare and fare_percentile with PERCENT_RANK() OVER (ORDER BY raw_avg_fare ASC)
+  SELECT * FROM zone_fares LIMIT 10;
+hints:
+  - 'Apply PERCENT_RANK() OVER (ORDER BY raw_avg_fare ASC) * 100 across the aggregated zone_fares rows.'
+  - 'Round both avg_fare and fare_percentile to 2 decimal places using ROUND(..., 2).'
+  - 'Order by fare_percentile DESC, location_id ASC.'
+expectedQuery: |
+  WITH zone_fares AS (
+    SELECT
+      z.location_id,
+      z.borough,
+      z.zone,
+      COUNT(*) AS trip_count,
+      AVG(t.fare_amount) AS raw_avg_fare
+    FROM nyc_yellow_taxi t
+    JOIN nyc_taxi_zones z
+      ON t.pu_location_id = z.location_id
+    WHERE z.borough NOT IN ('Unknown', 'N/A')
+    GROUP BY z.location_id, z.borough, z.zone
+    HAVING COUNT(*) >= 50
+  )
+  SELECT
+    location_id,
+    borough,
+    zone,
+    trip_count,
+    ROUND(raw_avg_fare, 2) AS avg_fare,
+    ROUND(PERCENT_RANK() OVER (ORDER BY raw_avg_fare ASC) * 100, 2) AS fare_percentile
+  FROM zone_fares
+  ORDER BY fare_percentile DESC, location_id ASC;
+orderByMatters: true
+solution: |
+  WITH zone_fares AS (
+    SELECT
+      z.location_id,
+      z.borough,
+      z.zone,
+      COUNT(*) AS trip_count,
+      AVG(t.fare_amount) AS raw_avg_fare
+    FROM nyc_yellow_taxi t
+    JOIN nyc_taxi_zones z
+      ON t.pu_location_id = z.location_id
+    WHERE z.borough NOT IN ('Unknown', 'N/A')
+    GROUP BY z.location_id, z.borough, z.zone
+    HAVING COUNT(*) >= 50
+  )
+  SELECT
+    location_id,
+    borough,
+    zone,
+    trip_count,
+    ROUND(raw_avg_fare, 2) AS avg_fare,
+    ROUND(PERCENT_RANK() OVER (ORDER BY raw_avg_fare ASC) * 100, 2) AS fare_percentile
+  FROM zone_fares
+  ORDER BY fare_percentile DESC, location_id ASC;
+explanation: PERCENT_RANK() computes (rank - 1) / (N - 1) across aggregated zone rows, positioning each busy zone on a 0 to 100 percentile scale.
+---
+
+Aggregate `nyc_yellow_taxi` joined to `nyc_taxi_zones` (`pu_location_id = location_id`) for named boroughs (`borough NOT IN ('Unknown', 'N/A')`) having `COUNT(*) >= 50` trips.
+
+Compute raw `AVG(fare_amount)`, then score each qualifying zone with `PERCENT_RANK() OVER (ORDER BY raw_avg_fare ASC) * 100`.
+
+Return `location_id`, `borough`, `zone`, `trip_count`, `avg_fare` (`ROUND(..., 2)`), and `fare_percentile` (`ROUND(..., 2)`), ordered by `fare_percentile` descending then `location_id` ascending.

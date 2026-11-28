@@ -58,7 +58,9 @@ function stripMdxImportsAndJsx(body) {
     .split(/\r?\n/)
     .filter((line) => !line.trimStart().startsWith('import '))
     .join('\n')
-    .replace(/<FurtherReading[\s\S]*?\/>/g, '')
+    .replace(/<FurtherReading[\s\S]*?\n\/>/g, '')
+    .replace(/<Quiz[\s\S]*?\n\/>/g, '')
+    .replace(/<noscript>[\s\S]*?<\/noscript>/g, '')
     .replace(/<[^>]+>/g, ' ');
 }
 

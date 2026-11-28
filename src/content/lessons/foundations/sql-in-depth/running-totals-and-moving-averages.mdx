@@ -1,0 +1,258 @@
+---
+title: Running Totals, Moving Averages, and Window Frames
+description: Control ROWS vs RANGE window frames accurately for cumulative sums, 7-day rolling averages, and LAG/LEAD period-over-period comparisons.
+track: foundations
+module: sql-in-depth
+moduleNumber: 4
+order: 6
+difficulty: intermediate
+estimatedMinutes: 20
+prerequisites:
+  - window-functions-and-ranking
+tags:
+  - sql
+  - window-frames
+  - moving-average
+  - lag-lead
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Every time-series dashboard eventually demands three metrics on the same daily table: year-to-date cumulative rainfall, a 7-day rolling temperature average, and the day-over-day temperature swing. Leaving off explicit frame bounds or relying on default window behavior leads to two notorious bugs: tied timestamps get summed together all at once under the default `RANGE` frame, and `LAST_VALUE()` returns the current row instead of the end of the partition because the default frame stops at `CURRENT ROW`. Specifying explicit `ROWS BETWEEN` bounds alongside `LAG()` and `LEAD()` makes sliding metrics predictable and bug-free.
+
+## Core idea
+
+When a window function includes `ORDER BY` inside `OVER (...)`, SQL implicitly applies a default window frame unless you write one explicitly:
+
+`RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`
+
+Notice the keyword `RANGE`, not `ROWS`. They behave differently whenever `ORDER BY` has duplicate values (peers) or missing calendar days:
+
+- `ROWS BETWEEN a AND b` counts exact physical row offsets relative to the current row (`6 PRECEDING`, `CURRENT ROW`, `1 FOLLOWING`, `UNBOUNDED FOLLOWING`). Every row gets its own step even if two rows share the same timestamp.
+- `RANGE BETWEEN a AND b` groups all rows sharing identical `ORDER BY` values together as peers, or accepts an `INTERVAL` offset (`RANGE BETWEEN INTERVAL '6 days' PRECEDING AND CURRENT ROW`). On a complete daily spine, `ROWS BETWEEN 6 PRECEDING AND CURRENT ROW` averages 7 days; on a table with missing calendar dates, `RANGE BETWEEN INTERVAL '6 days' PRECEDING AND CURRENT ROW` tracks a true 7-day calendar window.
+
+```mermaid
+flowchart LR
+  P0["Jan 01 (row -6)"] --- P1["Jan 02..06"]
+  P1 --- Curr["Jan 07 (CURRENT ROW)"]
+  Curr --- Next["Jan 08 (1 FOLLOWING - excluded)"]
+  subgraph Frame["ROWS BETWEEN 6 PRECEDING AND CURRENT ROW (7 rows)"]
+    P0
+    P1
+    Curr
+  end
+```
+
+For cross-row comparisons without scanning the table twice, `LAG(expr, offset, default)` reads `offset` rows backward in the partition and `LEAD(expr, offset, default)` reads forward. By default `offset` is `1` and `default` is `NULL`, which signals the first (or last) observation in a partition cleanly. Note that `LAG` and `LEAD` ignore `ROWS`/`RANGE` frame clauses and always operate across the whole ordered partition.
+
+## Worked example
+
+Using `open_meteo_weather`, compute Tokyo's year-to-date running precipitation total, 7-day moving average max temperature, and day-over-day temperature change during the first eight days of 2024:
+
+```sql
+SELECT
+  obs_date,
+  temp_max_c,
+  precip_mm,
+  ROUND(SUM(precip_mm) OVER (
+    ORDER BY obs_date
+    ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+  ), 1) AS running_precip_mm,
+  ROUND(AVG(temp_max_c) OVER (
+    ORDER BY obs_date
+    ROWS BETWEEN 6 PRECEDING AND CURRENT ROW
+  ), 2) AS ma_7d_temp_max,
+  ROUND(temp_max_c - LAG(temp_max_c) OVER (ORDER BY obs_date), 1) AS temp_delta_c
+FROM open_meteo_weather
+WHERE city = 'Tokyo'
+  AND obs_date BETWEEN DATE '2024-01-01' AND DATE '2024-01-08'
+ORDER BY obs_date;
+```
+
+Executing this in DuckDB returns:
+
+```text
+obs_date   | temp_max_c | precip_mm | running_precip_mm | ma_7d_temp_max | temp_delta_c
+-----------+------------+-----------+-------------------+----------------+-------------
+2024-01-01 |       10.7 |       0.0 |               0.0 |          10.70 |         NULL
+2024-01-02 |        7.8 |       0.5 |               0.5 |           9.25 |         -2.9
+2024-01-03 |       11.8 |       0.9 |               1.4 |          10.10 |          4.0
+2024-01-04 |       13.1 |       0.1 |               1.5 |          10.85 |          1.3
+2024-01-05 |       11.8 |       0.0 |               1.5 |          11.04 |         -1.3
+2024-01-06 |       14.1 |       0.0 |               1.5 |          11.55 |          2.3
+2024-01-07 |       10.8 |       0.3 |               1.8 |          11.44 |         -3.3
+2024-01-08 |        9.4 |       0.0 |               1.8 |          11.26 |         -1.4
+```
+
+Key lines explained:
+
+- `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`: accumulates `precip_mm` strictly one row at a time from January 1 onward (`0.0 -> 0.5 -> 1.4 -> 1.5 -> 1.8`).
+- `ROWS BETWEEN 6 PRECEDING AND CURRENT ROW`: computes a partial average on days 1 through 6 (for example, `(10.7 + 7.8) / 2 = 9.25` on Jan 2), hits a full 7-day average on Jan 7 (`11.44`), and drops Jan 1 (`10.7`) on Jan 8 (`11.26`).
+- `LAG(temp_max_c) OVER (ORDER BY obs_date)`: returns `NULL` on Jan 1 because no prior 2024 observation exists in the filtered partition, producing `NULL` for `temp_delta_c`.
+- Notice that if you wanted a rolling average for July 1-8 that still used June 25-30 history, you would compute the window in a CTE _before_ slicing `obs_date BETWEEN '2024-07-01' AND '2024-07-08'` in the outer query.
+
+## Common mistakes
+
+- **Filtering the date range before computing a moving average:** Symptom: putting `WHERE obs_date >= '2024-07-01'` directly in the windowed query leaves July 1 averaging only 1 day instead of June 25 through July 1. Fix: compute `AVG() OVER (...)` in a CTE over the full history first, then slice the report window in the outer query.
+- **Calling `LAST_VALUE()` with the default window frame:** Symptom: `LAST_VALUE(temp_max_c) OVER (PARTITION BY city ORDER BY obs_date)` simply echoes `temp_max_c` of the current row. Fix: add `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` whenever using `LAST_VALUE()`, or invert the sort order and use `FIRST_VALUE()`.
+- **Using `ROWS BETWEEN 6 PRECEDING` on data with missing days:** Symptom: when quiet days are absent from an event table, `6 PRECEDING` reaches back across weeks instead of 7 calendar days. Fix: left-join onto a continuous date spine first, or use `RANGE BETWEEN INTERVAL '6 days' PRECEDING AND CURRENT ROW`.
+- **Using `SUM() OVER (ORDER BY x)` with duplicate `x` values:** Symptom: two events sharing the exact same timestamp jump to the identical cumulative sum instead of incrementing row by row. Fix: specify `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` and include a unique tie-breaker in `ORDER BY`.
+
+## Practice
+
+Build cumulative sums, rolling averages, and lag deltas on `open_meteo_weather`:
+
+- <a href={withBase('/problems/sql-40-weather-running-precip-total/')}>sql-40-weather-running-precip-total</a>: compute cumulative per-city precipitation across 2024.
+- <a href={withBase('/problems/sql-42-weather-7day-moving-avg/')}>sql-42-weather-7day-moving-avg</a>: calculate a 7-day moving average max temperature per city.
+- <a href={withBase('/problems/sql-44-weather-lag-temp-swing/')}>sql-44-weather-lag-temp-swing</a>: measure day-over-day temperature swings using `LAG()`.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="sql-running-totals-and-moving-averages"
+  questions={[
+    {
+      id: 'q1-last-value-trap',
+      prompt: 'Why does LAST_VALUE(temp_max_c) OVER (PARTITION BY city ORDER BY obs_date) return the current row temperature on every line?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'LAST_VALUE() always ignores ORDER BY.',
+          explanation: 'LAST_VALUE() respects ORDER BY and returns the last row inside the active window frame.',
+        },
+        {
+          label: 'B',
+          text: 'An ORDER BY without an explicit frame defaults to RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW, which ends at the current row.',
+          explanation: 'Add ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING to see the true partition maximum date.',
+        },
+        {
+          label: 'C',
+          text: 'LAST_VALUE() skips NULL values by default.',
+          explanation: 'By default LAST_VALUE respects NULLs unless IGNORE NULLS is requested, and weather rows are non-null anyway.',
+        },
+        {
+          label: 'D',
+          text: 'LAST_VALUE() requires a GROUP BY clause.',
+          explanation: 'LAST_VALUE() is a window function, not a group aggregate.',
+        },
+      ],
+    },
+    {
+      id: 'q2-rows-vs-range-ties',
+      prompt: 'Two rows share the exact same order timestamp t1 with amounts 10 and 20. What does SUM(amount) OVER (ORDER BY ts) output on the first row?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: '10 on the first row and 30 on the second row.',
+          explanation: 'That happens only when you explicitly specify ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW.',
+        },
+        {
+          label: 'B',
+          text: 'NULL on both rows.',
+          explanation: 'SUM() sums the non-null amounts inside the active peer frame.',
+        },
+        {
+          label: 'C',
+          text: '30 on both rows, because the default frame uses RANGE and groups equal ORDER BY peers together.',
+          explanation: 'Default RANGE includes all peers equal to CURRENT ROW; add ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW for strict step-by-step accumulation.',
+        },
+        {
+          label: 'D',
+          text: 'It raises a duplicate key error.',
+          explanation: 'Window ORDER BY clauses allow duplicate values cleanly.',
+        },
+      ],
+    },
+    {
+      id: 'q3-cte-before-window-slice',
+      prompt: 'You want a 7-day moving average for Tokyo from July 1 to July 8 using June 25-30 as warm-up context. Where must the date filter go?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Compute the moving average over all dates inside a CTE, then apply WHERE obs_date BETWEEN July 1 AND July 8 in the outer query.',
+          explanation: 'Because WHERE runs before WINDOW, filtering inside the inner query cuts off June 25-30 before AVG() can read them.',
+        },
+        {
+          label: 'B',
+          text: 'Put WHERE obs_date >= July 1 directly on the base query.',
+          explanation: 'Filtering before the window runs starves July 1 of its prior 6 days of history.',
+        },
+        {
+          label: 'C',
+          text: 'Move the date range into HAVING.',
+          explanation: 'HAVING runs before WINDOW as well and requires grouping.',
+        },
+        {
+          label: 'D',
+          text: 'Pass the July date range inside LAG().',
+          explanation: 'LAG() takes a value expression, offset, and default, not a WHERE predicate.',
+        },
+      ],
+    },
+    {
+      id: 'q4-lag-first-row',
+      prompt: 'What does LAG(temp_max_c, 1, temp_max_c) OVER (PARTITION BY city ORDER BY obs_date) return on the very first date of each city?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'NULL',
+          explanation: 'NULL is returned only when the third default argument is omitted.',
+        },
+        {
+          label: 'B',
+          text: '0',
+          explanation: 'Nothing returns 0 unless 0 is passed as the explicit fallback argument.',
+        },
+        {
+          label: 'C',
+          text: 'The last row of the previous city alphabetically.',
+          explanation: 'PARTITION BY city isolates each city so LAG never crosses partition boundaries.',
+        },
+        {
+          label: 'D',
+          text: 'The current row temp_max_c itself, because the third argument supplies the fallback when no prior row exists.',
+          explanation: 'Passing temp_max_c as the third argument makes the first-day delta equal 0 instead of NULL.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (default ORDER BY frame stops at CURRENT ROW), 2-C (default RANGE groups peer timestamps together), 3-A (window in
+    CTE then slice in outer WHERE), 4-D (third argument to LAG provides first-row fallback).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'DuckDB Documentation: Window Frame Clauses (ROWS, RANGE, GROUPS)',
+      url: 'https://duckdb.org/docs/sql/functions/window_functions.html#framing',
+      note: 'Detailed diagrams and rules for ROWS, RANGE with intervals, and peer handling.',
+    },
+    {
+      title: 'PostgreSQL Manual: Window Function Calls',
+      url: 'https://www.postgresql.org/docs/current/sql-expressions.html#SYNTAX-WINDOW-FUNCTIONS',
+      note: 'Formal specification of default frame bounds and EXCLUDE options.',
+    },
+    {
+      title: 'Mode SQL School: Window Functions and Rolling Averages',
+      url: 'https://mode.com/sql-tutorial/sql-window-functions/',
+      note: 'Practical walkthroughs of LAG, LEAD, and cumulative analytics.',
+    },
+  ]}
+/>

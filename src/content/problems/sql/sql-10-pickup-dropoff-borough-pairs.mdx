@@ -1,0 +1,74 @@
+---
+id: sql-10-pickup-dropoff-borough-pairs
+title: Inter-Borough Pickup and Dropoff Matrix
+type: sql
+difficulty: intermediate
+module: sql-in-depth
+tags:
+  - joins
+  - self-join
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+  - nyc_taxi_zones
+prompt: 'Join nyc_yellow_taxi twice to nyc_taxi_zones to resolve both pickup_borough and dropoff_borough, excluding Unknown and N/A on both ends. Keep borough pairs with at least 10 trips and return pickup_borough, dropoff_borough, trip_count, and avg_distance (rounded to 2 decimals), ordered by trip_count descending, pickup_borough ascending, dropoff_borough ascending.'
+starterCode: |
+  SELECT
+    pu.borough AS pickup_borough,
+    dz.borough AS dropoff_borough,
+    COUNT(*) AS trip_count
+  FROM nyc_yellow_taxi t
+  JOIN nyc_taxi_zones pu
+    ON t.pu_location_id = pu.location_id
+  -- Add second join for dropoff zone (avoid using reserved word 'do' as an alias), filter boroughs, add avg_distance and HAVING
+  GROUP BY pu.borough, dz.borough;
+hints:
+  - 'Join nyc_taxi_zones a second time with a non-reserved alias like dz ON t.do_location_id = dz.location_id.'
+  - "Filter both pu.borough NOT IN ('Unknown', 'N/A') and dz.borough NOT IN ('Unknown', 'N/A')."
+  - 'Use HAVING COUNT(*) >= 10 and ORDER BY trip_count DESC, pickup_borough ASC, dropoff_borough ASC.'
+expectedQuery: |
+  SELECT
+    pu.borough AS pickup_borough,
+    dz.borough AS dropoff_borough,
+    COUNT(*) AS trip_count,
+    ROUND(AVG(t.trip_distance), 2) AS avg_distance
+  FROM nyc_yellow_taxi t
+  JOIN nyc_taxi_zones pu
+    ON t.pu_location_id = pu.location_id
+  JOIN nyc_taxi_zones dz
+    ON t.do_location_id = dz.location_id
+  WHERE pu.borough NOT IN ('Unknown', 'N/A')
+    AND dz.borough NOT IN ('Unknown', 'N/A')
+  GROUP BY pu.borough, dz.borough
+  HAVING COUNT(*) >= 10
+  ORDER BY trip_count DESC, pickup_borough ASC, dropoff_borough ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    pu.borough AS pickup_borough,
+    dz.borough AS dropoff_borough,
+    COUNT(*) AS trip_count,
+    ROUND(AVG(t.trip_distance), 2) AS avg_distance
+  FROM nyc_yellow_taxi t
+  JOIN nyc_taxi_zones pu
+    ON t.pu_location_id = pu.location_id
+  JOIN nyc_taxi_zones dz
+    ON t.do_location_id = dz.location_id
+  WHERE pu.borough NOT IN ('Unknown', 'N/A')
+    AND dz.borough NOT IN ('Unknown', 'N/A')
+  GROUP BY pu.borough, dz.borough
+  HAVING COUNT(*) >= 10
+  ORDER BY trip_count DESC, pickup_borough ASC, dropoff_borough ASC;
+explanation: Joining a dimension lookup twice with distinct aliases (avoiding the SQL keyword do) resolves both ends of an origin-destination pair in one scan.
+---
+
+Join `nyc_yellow_taxi` twice against `nyc_taxi_zones`: once on `pu_location_id = location_id` (`pickup_borough`) and once on `do_location_id = location_id` (`dropoff_borough`). Note that `DO` is a reserved keyword in DuckDB, so choose a safe alias such as `dz`.
+
+Exclude `'Unknown'` and `'N/A'` on both pickup and dropoff boroughs, keep pairs with `COUNT(*) >= 10`, and return:
+
+- `pickup_borough`
+- `dropoff_borough`
+- `trip_count`
+- `avg_distance`: `ROUND(AVG(trip_distance), 2)`
+
+Order by `trip_count` descending, `pickup_borough` ascending, and `dropoff_borough` ascending.

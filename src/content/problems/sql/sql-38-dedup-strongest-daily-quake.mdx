@@ -1,0 +1,80 @@
+---
+id: sql-38-dedup-strongest-daily-quake
+title: Deduplicate to Strongest Daily Earthquake
+type: sql
+difficulty: intermediate
+module: sql-in-depth
+tags:
+  - deduplication
+  - window-functions
+  - earthquakes
+datasets:
+  - usgs_earthquakes
+prompt: 'Deduplicate usgs_earthquakes to one row per UTC calendar date (eq_date = CAST(occurred_at AS DATE)), keeping the strongest event per day (ORDER BY magnitude DESC, occurred_at ASC, id ASC). Return eq_date, id, place, magnitude, and depth_km, ordered by eq_date ascending.'
+starterCode: |
+  SELECT
+    CAST(occurred_at AS DATE) AS eq_date,
+    id,
+    place,
+    magnitude,
+    depth_km
+  FROM usgs_earthquakes
+  -- Deduplicate to strongest quake per eq_date using ROW_NUMBER()
+  ;
+hints:
+  - 'Partition by CAST(occurred_at AS DATE) and order by magnitude DESC, occurred_at ASC, id ASC.'
+  - 'Filter to row number = 1 via CTE or QUALIFY.'
+  - 'Order final rows by eq_date ASC.'
+expectedQuery: |
+  WITH daily_ranked AS (
+    SELECT
+      CAST(occurred_at AS DATE) AS eq_date,
+      id,
+      place,
+      magnitude,
+      depth_km,
+      ROW_NUMBER() OVER (
+        PARTITION BY CAST(occurred_at AS DATE)
+        ORDER BY magnitude DESC, occurred_at ASC, id ASC
+      ) AS rn
+    FROM usgs_earthquakes
+  )
+  SELECT
+    eq_date,
+    id,
+    place,
+    magnitude,
+    depth_km
+  FROM daily_ranked
+  WHERE rn = 1
+  ORDER BY eq_date ASC;
+orderByMatters: true
+solution: |
+  WITH daily_ranked AS (
+    SELECT
+      CAST(occurred_at AS DATE) AS eq_date,
+      id,
+      place,
+      magnitude,
+      depth_km,
+      ROW_NUMBER() OVER (
+        PARTITION BY CAST(occurred_at AS DATE)
+        ORDER BY magnitude DESC, occurred_at ASC, id ASC
+      ) AS rn
+    FROM usgs_earthquakes
+  )
+  SELECT
+    eq_date,
+    id,
+    place,
+    magnitude,
+    depth_km
+  FROM daily_ranked
+  WHERE rn = 1
+  ORDER BY eq_date ASC;
+explanation: Partitioning by CAST(occurred_at AS DATE) collapses each UTC day to its peak seismic event while preserving the exact winning event ID and location.
+---
+
+Collapse `usgs_earthquakes` to one row per UTC day (`eq_date = CAST(occurred_at AS DATE)`), selecting the highest-magnitude event on each date (breaking ties by `occurred_at ASC, id ASC`).
+
+Return `eq_date`, `id`, `place`, `magnitude`, and `depth_km`, ordered by `eq_date` ascending.

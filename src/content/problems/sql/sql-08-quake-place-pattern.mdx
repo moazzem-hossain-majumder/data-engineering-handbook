@@ -1,0 +1,56 @@
+---
+id: sql-08-quake-place-pattern
+title: Filter Alaska Earthquakes by Place Pattern
+type: sql
+difficulty: beginner
+module: sql-in-depth
+tags:
+  - pattern-matching
+  - filtering
+  - earthquakes
+datasets:
+  - usgs_earthquakes
+prompt: 'Find all events in usgs_earthquakes whose place contains Alaska (case-insensitive) and whose magnitude is at least 4.0. Return id, occurred_at, place, magnitude, and depth_km, ordered by magnitude descending, occurred_at ascending, and id ascending.'
+starterCode: |
+  SELECT
+    id,
+    occurred_at,
+    place,
+    magnitude,
+    depth_km
+  FROM usgs_earthquakes
+  -- Match place containing 'Alaska' and magnitude >= 4.0
+  ;
+hints:
+  - "Use place ILIKE '%Alaska%' (or LIKE '%Alaska%') to match the substring anywhere in place."
+  - 'Combine with AND magnitude >= 4.0.'
+  - 'Order deterministically by magnitude DESC, occurred_at ASC, id ASC.'
+expectedQuery: |
+  SELECT
+    id,
+    occurred_at,
+    place,
+    magnitude,
+    depth_km
+  FROM usgs_earthquakes
+  WHERE place ILIKE '%Alaska%'
+    AND magnitude >= 4.0
+  ORDER BY magnitude DESC, occurred_at ASC, id ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    id,
+    occurred_at,
+    place,
+    magnitude,
+    depth_km
+  FROM usgs_earthquakes
+  WHERE place ILIKE '%Alaska%'
+    AND magnitude >= 4.0
+  ORDER BY magnitude DESC, occurred_at ASC, id ASC;
+explanation: ILIKE performs case-insensitive wildcard matching in DuckDB, isolating Alaska regional events before sorting with occurred_at and id as tie-breakers.
+---
+
+Query `usgs_earthquakes` for events where `place` contains `Alaska` (case-insensitive) and `magnitude >= 4.0`.
+
+Return `id`, `occurred_at`, `place`, `magnitude`, and `depth_km`, ordered by `magnitude` descending, `occurred_at` ascending, and `id` ascending.

@@ -1,0 +1,282 @@
+---
+title: Error Handling, Dead-Letter Queues, and Context Managers
+description: Isolate poison-pill records with narrowed exception handling and guarantee clean resource release and atomic file writes using context managers.
+track: foundations
+module: python-for-data
+moduleNumber: 3
+order: 4
+difficulty: intermediate
+estimatedMinutes: 20
+prerequisites: ['logging-and-configuration']
+tags:
+  - python
+  - error-handling
+  - context-managers
+  - atomic-write
+  - dlq
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+In batch ingestion, two failure modes destroy reliability: either one malformed JSON record on line 900,000 aborts an entire multi-hour backfill, or an unhandled exception mid-write leaves a truncated output file that downstream SQL models ingest as complete data. Swallowing every error with `except:` hides broken schemas and marks failed jobs green. Production pipelines isolate bad records explicitly into dead-letter queues and guarantee atomic writes and clean resource teardown through context managers.
+
+## Core idea
+
+Disciplined error handling in Python rests on catching the narrowest expected exception type at the smallest scope where recovery is meaningful:
+
+- **Never catch bare `except:` or `BaseException`:** Broad catches swallow `KeyboardInterrupt`, `SystemExit`, and `MemoryError`, preventing clean process shutdown. Catch specific exceptions like `ValueError` or `json.JSONDecodeError`, or `Exception` strictly inside a per-record Dead-Letter Queue (DLQ) router that records full error metadata.
+- **Route poison pills instead of failing silently:** When transforming independent records in a batch, capture `(index, record, error_type, error_message)` into a sidecar DLQ list or file, emit a metric or warning count, and fail the batch only if the error rate crosses an explicit threshold.
+
+```mermaid
+flowchart LR
+  In["NDJSON Batch"] -->|"try transform(rec)"| Check{"Raises Exception?"}
+  Check -->|"No"| Stage["Temp staging file (.tmp)"]
+  Check -->|"Yes"| DLQ["Dead-letter records (index + error)"]
+  Stage -->|"Clean exit: os.replace"| Target["Atomic target file"]
+  Stage -.->|"Exception raised"| Cleanup["Delete .tmp, keep old target"]
+```
+
+To protect files, sockets, and database transactions regardless of whether code succeeds or raises an exception, wrap setup and teardown in a context manager (`with ... as ...`). Any class implementing `__enter__` and `__exit__` or any generator decorated with `@contextmanager` executes its cleanup block even after an exception. For file outputs, combine a context manager with atomic replacement: write into a hidden temporary file inside the **same directory** as the destination, flush and `os.fsync()`, and call `os.replace(tmp_path, target_path)` only when the `with` block exits cleanly. Because `os.replace` is an atomic POSIX rename on the same filesystem, readers always see either the intact old file or the complete new file, never half-written bytes.
+
+## Worked example
+
+Here is a complete pattern combining a `@contextmanager` atomic file writer with a line-level NDJSON parser and dead-letter router:
+
+```python
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import tempfile
+from typing import Iterator, TextIO
+
+
+@contextmanager
+def atomic_write(target_path: str | Path, encoding: str = "utf-8") -> Iterator[TextIO]:
+    target = Path(target_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding=encoding,
+        dir=target.parent,
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+        delete=False,
+    )
+    tmp_path = Path(tmp.name)
+    try:
+        yield tmp
+        tmp.flush()
+        os.fsync(tmp.fileno())
+        tmp.close()
+        os.replace(tmp_path, target)
+    except BaseException:
+        if not tmp.closed:
+            tmp.close()
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
+
+
+def split_ndjson_with_dlq(
+    raw_lines: Iterator[str],
+    out_path: Path,
+    dlq_path: Path,
+) -> tuple[int, int]:
+    good_count = 0
+    bad_count = 0
+    with atomic_write(out_path) as out_fh, atomic_write(dlq_path) as dlq_fh:
+        for line_no, raw in enumerate(raw_lines, start=1):
+            stripped = raw.strip()
+            if not stripped:
+                continue
+            try:
+                obj = json.loads(stripped)
+                if not isinstance(obj, dict):
+                    raise TypeError(f"Expected JSON object, got {type(obj).__name__}")
+                out_fh.write(json.dumps(obj) + "\n")
+                good_count += 1
+            except (json.JSONDecodeError, TypeError) as exc:
+                dlq_entry = {
+                    "line": line_no,
+                    "raw": stripped,
+                    "error_type": type(exc).__name__,
+                    "error_message": str(exc),
+                }
+                dlq_fh.write(json.dumps(dlq_entry) + "\n")
+                bad_count += 1
+    return good_count, bad_count
+```
+
+Notice why `dir=target.parent` matters: placing the temporary file inside `/tmp` while `target_path` lives on `/var/data` can fail with `OSError: Invalid cross-device link` during `os.replace`. Keeping both paths in `target.parent` ensures they share the same mount point. Notice also that `except BaseException` inside `atomic_write` cleans up `.tmp` even on `KeyboardInterrupt` and immediately re-raises via bare `raise` so the original traceback stays intact.
+
+When wiring `split_ndjson_with_dlq` into a production orchestrator task, pair the DLQ count with an explicit quality gate, such as aborting the job if `bad_count / (good_count + bad_count)` exceeds 1 percent. That way isolated corrupt records never halt overnight runs, while systemic upstream schema breaks still trigger an immediate alert before stale data ages downstream.
+
+## Common mistakes
+
+- **Swallowing exceptions silently (`except Exception: pass`):** Symptom: a broken API endpoint or disk-full error gets ignored, leaving empty staging files while the orchestrator marks the task successful. Fix: log context and re-raise fatal errors, or route per-record errors explicitly to a tracked DLQ with threshold checks.
+- **Overwriting live files directly with `open(target, "w")`:** Symptom: `open(..., "w")` truncates the target file immediately; if a crash occurs halfway through writing, the previous dataset is lost and a corrupt partial file remains. Fix: stage writes into a same-directory temp file and commit via `os.replace`.
+- **Creating temporary files in `/tmp` before `os.replace`:** Symptom: local tests pass when everything sits on one disk, then production containers throw `EXDEV` across mounted volumes. Fix: pass `dir=target.parent` to `NamedTemporaryFile`.
+- **Wrapping huge multi-step functions in one `try` block:** Symptom: catching `KeyError` around 80 lines masks an internal bug in configuration lookup alongside expected record parsing errors. Fix: keep `try` blocks tight around the exact operation that can fail.
+- **Re-raising with `raise exc` instead of `raise`:** Symptom: original stack frames inside helper functions disappear or get overwritten. Fix: use bare `raise` inside cleanup handlers to preserve the original traceback.
+
+## Practice
+
+Apply resilient line-by-line JSON loading, atomic context managers, and dead-letter routing in these exercises:
+
+- <a href={withBase('/problems/py-06-safe-json-loader/')}>Load NDJSON Streams Without Failing on Corrupt Lines</a>: separate valid JSON objects from malformed lines while tracking exact line numbers.
+- <a href={withBase('/problems/py-07-context-atomic-writer/')}>Write Output Files Atomically with a Context Manager</a>: build an atomic temporary file writer that cleans up on exceptions and
+  preserves prior state.
+- <a href={withBase('/problems/py-08-dead-letter-router/')}>Route Failing Records to a Dead-Letter Queue</a>: transform iterables while capturing failed rows and exception metadata without halting
+  healthy records.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="py-error-handling-and-context-managers"
+  questions={[
+    {
+      id: 'q1-same-dir-tmp',
+      prompt: 'Why must atomic_write create its temporary file inside target.parent rather than /tmp?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Python forbids opening files inside /tmp when using encoding="utf-8".',
+          explanation: 'NamedTemporaryFile supports UTF-8 in any writable directory; the constraint comes from OS filesystem boundaries.',
+        },
+        {
+          label: 'B',
+          text: 'Temporary files in /tmp are automatically read-only.',
+          explanation: 'Files created in /tmp are writable by their owner.',
+        },
+        {
+          label: 'C',
+          text: 'os.replace is only atomic (and avoids cross-device link errors) when source and destination reside on the same filesystem.',
+          explanation: 'Different mounts in containers or cloud volumes cause os.replace across filesystems to fail with EXDEV.',
+        },
+        {
+          label: 'D',
+          text: 'target.parent automatically compresses the file with gzip.',
+          explanation: 'Filesystem paths do not apply compression automatically.',
+        },
+      ],
+    },
+    {
+      id: 'q2-narrow-except',
+      prompt: 'Why is bare except: dangerous inside a data ingestion loop?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Python raises a SyntaxError on bare except blocks in Python 3.12.',
+          explanation: 'Bare except remains valid syntax, which makes it easy to introduce accidentally.',
+        },
+        {
+          label: 'B',
+          text: 'It catches BaseException subclasses including KeyboardInterrupt and SystemExit, blocking clean shutdowns and hiding bugs.',
+          explanation: 'Catch specific error types (or Exception at most inside DLQ isolation) so process signals still terminate cleanly.',
+        },
+        {
+          label: 'C',
+          text: 'It forces every loop iteration to run in a separate thread.',
+          explanation: 'Exception handling has no effect on thread spawning.',
+        },
+        {
+          label: 'D',
+          text: 'It disables context managers inside the same function.',
+          explanation: 'Context managers still run cleanup, though catching KeyboardInterrupt masks cancellation signals.',
+        },
+      ],
+    },
+    {
+      id: 'q3-context-exception',
+      prompt: 'What happens inside a @contextmanager block if an exception occurs right after yield?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'The exception is thrown at the yield point, running any except or finally cleanup block before propagating.',
+          explanation: 'Wrapping yield in try/except/finally guarantees temp-file deletion or connection rollback even when callers fail.',
+        },
+        {
+          label: 'B',
+          text: 'Python skips all remaining lines in the context manager immediately.',
+          explanation: 'Only code after yield without a try/finally wrapper is skipped; try/finally and except blocks still run.',
+        },
+        {
+          label: 'C',
+          text: 'os.replace runs anyway before the exception surfaces.',
+          explanation: 'Statements following yield inside try: are skipped when an exception occurs, jumping straight to except/finally.',
+        },
+        {
+          label: 'D',
+          text: 'The exception is converted to None automatically.',
+          explanation: 'Unless caught without re-raising, the exception propagates to the caller after cleanup.',
+        },
+      ],
+    },
+    {
+      id: 'q4-dlq-purpose',
+      prompt: 'What metadata belongs in each dead-letter queue record during batch transformation?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Only a boolean True flag saying an error happened.',
+          explanation: 'A bare flag gives engineers no clue which row failed or why.',
+        },
+        {
+          label: 'B',
+          text: 'Only the transformed output schema without raw input fields.',
+          explanation: 'Failed records did not complete transformation, so raw input and index are needed for replay.',
+        },
+        {
+          label: 'C',
+          text: 'All passing records from the same batch duplicated into the error queue.',
+          explanation: 'Duplicating valid records pollutes triage and wastes storage.',
+        },
+        {
+          label: 'D',
+          text: 'The raw record or identifier, source offset/index, exception type, and error message.',
+          explanation: 'Capturing location, payload, error class, and reason allows root-cause fixes and targeted replay after schema updates.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-C (same filesystem needed for atomic os.replace), 2-B (bare except catches KeyboardInterrupt and SystemExit), 3-A
+    (exceptions throw at yield into try/except/finally), 4-D (DLQ needs raw record, index, error type, and message).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Python Official Docs: contextlib',
+      url: 'https://docs.python.org/3/library/contextlib.html',
+      note: 'Covers @contextmanager, ExitStack, and clean resource teardown patterns.',
+    },
+    {
+      title: 'Python Official Docs: Errors and Exceptions',
+      url: 'https://docs.python.org/3/tutorial/errors.html',
+      note: 'Detailed hierarchy of BaseException vs Exception and exception chaining.',
+    },
+    {
+      title: 'josephmachado/python_essentials_for_data_engineers',
+      url: 'https://github.com/josephmachado/python_essentials_for_data_engineers',
+      note: 'Applied Python pipeline patterns including clean error handling and file operations.',
+    },
+  ]}
+/>

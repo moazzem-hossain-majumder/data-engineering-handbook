@@ -1,0 +1,136 @@
+---
+id: py-13-link-header-paginator
+title: Parse RFC 8288 Link Headers for API Pagination
+type: python
+difficulty: intermediate
+module: python-for-data
+tags:
+  - http
+  - pagination
+  - link-header
+  - parsing
+prompt: Implement parse_next_link(link_header) and collect_link_pages(first_url, fetch_url, max_pages=100) to follow RFC 8288 rel="next" headers across paginated responses.
+starterCode: |
+  import re
+  from typing import Callable
+
+
+  def parse_next_link(link_header: str | None) -> str | None:
+      # Extract the URL for rel="next" from an HTTP Link header, or return None
+      raise NotImplementedError
+
+
+  def collect_link_pages(
+      first_url: str,
+      fetch_url: Callable[[str], tuple[list[dict], str | None]],
+      max_pages: int = 100,
+  ) -> list[dict]:
+      # Fetch pages starting at first_url while a next link is present
+      raise NotImplementedError
+hints:
+  - 'Split link_header on "," into individual link entries, then extract <url> and check ; parameters for rel.'
+  - 'Handle both quoted rel="next", multi-token rel="next prev", and unquoted rel=next.'
+  - 'In collect_link_pages, track visited URLs and page count to raise RuntimeError on cycles or max_pages overflow.'
+solution: |
+  import re
+  from typing import Callable
+
+  _LINK_ENTRY_RE = re.compile(r"<([^>]+)>\s*(.*)")
+  _REL_PARAM_RE = re.compile(r'(?:^|;)\s*rel\s*=\s*(?:"([^"]+)"|([^\s;,]+))', re.IGNORECASE)
+
+
+  def parse_next_link(link_header: str | None) -> str | None:
+      if not link_header or not link_header.strip():
+          return None
+
+      for part in link_header.split(","):
+          match = _LINK_ENTRY_RE.match(part.strip())
+          if not match:
+              continue
+          url, params = match.group(1), match.group(2)
+          rel_match = _REL_PARAM_RE.search(params)
+          if not rel_match:
+              continue
+          rel_raw = rel_match.group(1) if rel_match.group(1) is not None else rel_match.group(2)
+          rel_tokens = {tok.lower() for tok in rel_raw.split()}
+          if "next" in rel_tokens:
+              return url
+
+      return None
+
+
+  def collect_link_pages(
+      first_url: str,
+      fetch_url: Callable[[str], tuple[list[dict], str | None]],
+      max_pages: int = 100,
+  ) -> list[dict]:
+      if max_pages < 1:
+          raise ValueError(f"max_pages must be >= 1, got {max_pages}")
+
+      collected: list[dict] = []
+      visited: set[str] = set()
+      current_url: str | None = first_url
+      pages = 0
+
+      while current_url is not None:
+          if current_url in visited:
+              raise RuntimeError(f"Cycle detected at URL: {current_url}")
+          if pages >= max_pages:
+              raise RuntimeError(f"Exceeded max_pages={max_pages}")
+
+          visited.add(current_url)
+          items, link_header = fetch_url(current_url)
+          collected.extend(items)
+          pages += 1
+          current_url = parse_next_link(link_header)
+
+      return collected
+tests: |
+  def test_parse_next_link_variants():
+      assert parse_next_link(None) is None
+      assert parse_next_link('<https://api.test/items?p=5>; rel="last"') is None
+      h1 = '<https://api.test/items?p=1>; rel="prev", <https://api.test/items?p=3>; rel="next"'
+      assert parse_next_link(h1) == "https://api.test/items?p=3"
+      h2 = '<https://api.test/items?p=2>; rel=next'
+      assert parse_next_link(h2) == "https://api.test/items?p=2"
+      h3 = '<https://api.test/items?p=4>; title="n"; rel="prev next"'
+      assert parse_next_link(h3) == "https://api.test/items?p=4"
+
+  def test_collect_link_pages_follows_chain():
+      responses = {
+          "https://api.test/v1/events": (
+              [{"id": 1}, {"id": 2}],
+              '<https://api.test/v1/events?page=2>; rel="next"',
+          ),
+          "https://api.test/v1/events?page=2": (
+              [{"id": 3}],
+              '<https://api.test/v1/events>; rel="prev"',
+          ),
+      }
+      assert collect_link_pages("https://api.test/v1/events", responses.__getitem__) == [
+          {"id": 1},
+          {"id": 2},
+          {"id": 3},
+      ]
+
+  def test_collect_link_pages_raises_on_cycle():
+      def cyclic(url):
+          return ([{"u": url}], f"<{url}>; rel=\"next\"")
+
+      raised = False
+      try:
+          collect_link_pages("https://api.test/loop", cyclic)
+      except RuntimeError:
+          raised = True
+      assert raised
+explanation: Parsing RFC 8288 Link headers handles GitHub, Stripe-style, and REST catalog pagination without hardcoding query parameter names.
+---
+
+Implement two functions for RFC 8288 `Link` header pagination:
+
+1. `parse_next_link(link_header: str | None) -> str | None`:
+   - Inspect comma-separated `<url>; ...` entries in `link_header`.
+   - Return the URL whose `rel` parameter includes `"next"` (supporting quoted `rel="next"`, multi-value `rel="prev next"`, and unquoted `rel=next`), or `None` if absent.
+2. `collect_link_pages(first_url: str, fetch_url: Callable[[str], tuple[list[dict], str | None]], max_pages: int = 100) -> list[dict]`:
+   - Fetch `(items, link_header)` starting from `first_url` and follow `next` links until none remain.
+   - Raise `ValueError` if `max_pages < 1`, and raise `RuntimeError` if a URL repeats (cycle) or more pages remain after `max_pages`.

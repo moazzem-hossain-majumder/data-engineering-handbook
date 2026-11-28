@@ -1,0 +1,80 @@
+---
+id: sql-31-top-quake-per-mag-type
+title: Strongest Earthquake per Magnitude Scale
+type: sql
+difficulty: intermediate
+module: sql-in-depth
+tags:
+  - window-functions
+  - row-number
+  - earthquakes
+datasets:
+  - usgs_earthquakes
+prompt: 'Find the single strongest earthquake for each mag_type in usgs_earthquakes using ROW_NUMBER() partitioned by mag_type and ordered by magnitude DESC, occurred_at ASC, id ASC. Return mag_type, id, place, magnitude, and occurred_at, ordered by magnitude descending then mag_type ascending.'
+starterCode: |
+  SELECT
+    mag_type,
+    id,
+    place,
+    magnitude,
+    occurred_at
+  FROM usgs_earthquakes
+  -- Add ROW_NUMBER() OVER (PARTITION BY mag_type ORDER BY ...) and filter top 1 per mag_type
+  ;
+hints:
+  - 'Use ROW_NUMBER() OVER (PARTITION BY mag_type ORDER BY magnitude DESC, occurred_at ASC, id ASC) AS rn.'
+  - 'Keep rn = 1 via a CTE/subquery WHERE rn = 1 or directly with QUALIFY rn = 1.'
+  - 'Sort the final 8 rows by magnitude DESC, mag_type ASC.'
+expectedQuery: |
+  WITH ranked AS (
+    SELECT
+      mag_type,
+      id,
+      place,
+      magnitude,
+      occurred_at,
+      ROW_NUMBER() OVER (
+        PARTITION BY mag_type
+        ORDER BY magnitude DESC, occurred_at ASC, id ASC
+      ) AS rn
+    FROM usgs_earthquakes
+  )
+  SELECT
+    mag_type,
+    id,
+    place,
+    magnitude,
+    occurred_at
+  FROM ranked
+  WHERE rn = 1
+  ORDER BY magnitude DESC, mag_type ASC;
+orderByMatters: true
+solution: |
+  WITH ranked AS (
+    SELECT
+      mag_type,
+      id,
+      place,
+      magnitude,
+      occurred_at,
+      ROW_NUMBER() OVER (
+        PARTITION BY mag_type
+        ORDER BY magnitude DESC, occurred_at ASC, id ASC
+      ) AS rn
+    FROM usgs_earthquakes
+  )
+  SELECT
+    mag_type,
+    id,
+    place,
+    magnitude,
+    occurred_at
+  FROM ranked
+  WHERE rn = 1
+  ORDER BY magnitude DESC, mag_type ASC;
+explanation: Partitioned ROW_NUMBER() selects one representative row per mag_type while keeping all non-grouped event attributes (id, place, occurred_at) intact.
+---
+
+For every distinct `mag_type` in `usgs_earthquakes`, find the single highest-magnitude earthquake. Break ties deterministically by earliest `occurred_at` ascending, then `id` ascending.
+
+Return `mag_type`, `id`, `place`, `magnitude`, and `occurred_at`, ordered by `magnitude` descending then `mag_type` ascending.

@@ -1,0 +1,75 @@
+---
+id: py-11-dedup-stream-generator
+title: Deduplicate Streaming Records by Composite Key
+type: python
+difficulty: intermediate
+module: python-for-data
+tags:
+  - generators
+  - deduplication
+  - streaming
+  - keys
+prompt: Implement dedup_stream(records, key_fields) to lazily yield the first record for each unique composite key tuple without loading all input records into memory.
+starterCode: |
+  from typing import Iterable, Iterator
+
+
+  def dedup_stream(records: Iterable[dict], key_fields: tuple[str, ...]) -> Iterator[dict]:
+      # Validate key_fields eagerly and lazily yield first-seen records by composite key
+      raise NotImplementedError
+hints:
+  - 'Validate that key_fields is non-empty before returning the inner generator.'
+  - 'Build the hashable composite key with tuple(rec[field] for field in key_fields).'
+  - 'Track seen keys in a set and yield each unseen record immediately.'
+solution: |
+  from typing import Iterable, Iterator
+
+
+  def dedup_stream(records: Iterable[dict], key_fields: tuple[str, ...]) -> Iterator[dict]:
+      if not key_fields:
+          raise ValueError("key_fields must contain at least one field name")
+
+      def _dedup() -> Iterator[dict]:
+          seen: set[tuple] = set()
+          for rec in records:
+              key = tuple(rec[field] for field in key_fields)
+              if key in seen:
+                  continue
+              seen.add(key)
+              yield rec
+
+      return _dedup()
+tests: |
+  def test_deduplicates_lazily_preserving_first_occurrence():
+      events = (
+          e
+          for e in [
+              {"source": "web", "event_id": "e1", "seq": 1},
+              {"source": "web", "event_id": "e2", "seq": 2},
+              {"source": "web", "event_id": "e1", "seq": 3},
+              {"source": "ios", "event_id": "e1", "seq": 4},
+              {"source": "ios", "event_id": "e1", "seq": 5},
+          ]
+      )
+      stream = dedup_stream(events, ("source", "event_id"))
+      assert next(stream)["seq"] == 1
+      assert [r["seq"] for r in stream] == [2, 4]
+
+  def test_empty_key_fields_raises_eagerly():
+      raised = False
+      try:
+          dedup_stream([], ())
+      except ValueError:
+          raised = True
+      assert raised
+explanation: Storing only compact hashable key tuples instead of full record dictionaries lets streaming deduplication drop duplicates in O(1) lookup time per event.
+---
+
+Implement `dedup_stream(records: Iterable[dict], key_fields: tuple[str, ...]) -> Iterator[dict]`.
+
+Requirements:
+
+- Raise `ValueError` eagerly when called if `key_fields` is empty.
+- Stream records lazily without materializing `records` into a list.
+- Construct a composite tuple key `tuple(rec[field] for field in key_fields)` for each record.
+- Yield only the first record seen for each distinct composite key, preserving original stream order.

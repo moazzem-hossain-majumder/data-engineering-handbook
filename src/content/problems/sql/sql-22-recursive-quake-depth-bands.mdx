@@ -1,0 +1,79 @@
+---
+id: sql-22-recursive-quake-depth-bands
+title: Generate Earthquake Depth Bands Recursively
+type: sql
+difficulty: intermediate
+module: sql-in-depth
+tags:
+  - recursive-cte
+  - histograms
+  - earthquakes
+datasets:
+  - usgs_earthquakes
+prompt: 'Use WITH RECURSIVE to generate seven 100-km depth buckets from 0 to 700 (band_start 0..600, band_end = band_start + 100). LEFT JOIN usgs_earthquakes on depth_km >= band_start AND depth_km < band_end, returning band_start, band_end, quake_count, and avg_magnitude (ROUND(AVG(magnitude), 2)). Order by band_start ascending.'
+starterCode: |
+  WITH RECURSIVE depth_bands AS (
+    SELECT 0 AS band_start, 100 AS band_end
+    -- Add recursive step up to band_end < 700
+  )
+  SELECT
+    b.band_start,
+    b.band_end
+  FROM depth_bands b
+  ORDER BY b.band_start ASC;
+hints:
+  - 'In the recursive step, emit band_end AS band_start, band_end + 100 AS band_end WHERE band_end < 700.'
+  - 'LEFT JOIN usgs_earthquakes e ON e.depth_km >= b.band_start AND e.depth_km < b.band_end.'
+  - 'Use COUNT(e.id) AS quake_count (not COUNT(*), which would return 1 on empty bands) and ROUND(AVG(e.magnitude), 2) AS avg_magnitude.'
+expectedQuery: |
+  WITH RECURSIVE depth_bands AS (
+    SELECT 0 AS band_start, 100 AS band_end
+    UNION ALL
+    SELECT band_end, band_end + 100
+    FROM depth_bands
+    WHERE band_end < 700
+  )
+  SELECT
+    b.band_start,
+    b.band_end,
+    COUNT(e.id) AS quake_count,
+    ROUND(AVG(e.magnitude), 2) AS avg_magnitude
+  FROM depth_bands b
+  LEFT JOIN usgs_earthquakes e
+    ON e.depth_km >= b.band_start
+   AND e.depth_km < b.band_end
+  GROUP BY b.band_start, b.band_end
+  ORDER BY b.band_start ASC;
+orderByMatters: true
+solution: |
+  WITH RECURSIVE depth_bands AS (
+    SELECT 0 AS band_start, 100 AS band_end
+    UNION ALL
+    SELECT band_end, band_end + 100
+    FROM depth_bands
+    WHERE band_end < 700
+  )
+  SELECT
+    b.band_start,
+    b.band_end,
+    COUNT(e.id) AS quake_count,
+    ROUND(AVG(e.magnitude), 2) AS avg_magnitude
+  FROM depth_bands b
+  LEFT JOIN usgs_earthquakes e
+    ON e.depth_km >= b.band_start
+   AND e.depth_km < b.band_end
+  GROUP BY b.band_start, b.band_end
+  ORDER BY b.band_start ASC;
+explanation: Generating histogram bin boundaries recursively and counting non-NULL child IDs keeps sparse or empty depth buckets intact without hardcoding seven UNION blocks.
+---
+
+Use `WITH RECURSIVE` to build 100 km depth histogram intervals (`[0, 100)`, `[100, 200)`, ..., `[600, 700)`).
+
+`LEFT JOIN` `usgs_earthquakes` using `depth_km >= band_start AND depth_km < band_end`, then return:
+
+- `band_start`
+- `band_end`
+- `quake_count` (`COUNT(e.id)`)
+- `avg_magnitude` (`ROUND(AVG(e.magnitude), 2)`)
+
+Order by `band_start` ascending.

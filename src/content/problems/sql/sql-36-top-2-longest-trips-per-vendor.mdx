@@ -1,0 +1,82 @@
+---
+id: sql-36-top-2-longest-trips-per-vendor
+title: Two Longest-Distance Trips per Taxi Vendor
+type: sql
+difficulty: intermediate
+module: sql-in-depth
+tags:
+  - window-functions
+  - top-n-per-group
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+prompt: 'Find the 2 longest-distance trips (trip_distance) for each vendor_id in nyc_yellow_taxi using ROW_NUMBER() ordered by trip_distance DESC, pickup_at ASC, dropoff_at ASC. Return vendor_id, pickup_at, dropoff_at, trip_distance, fare_amount, and distance_rank, ordered by vendor_id ascending then distance_rank ascending.'
+starterCode: |
+  SELECT
+    vendor_id,
+    pickup_at,
+    dropoff_at,
+    trip_distance,
+    fare_amount
+  FROM nyc_yellow_taxi
+  -- Partition by vendor_id, compute distance_rank via ROW_NUMBER(), keep top 2
+  ;
+hints:
+  - 'Compute ROW_NUMBER() OVER (PARTITION BY vendor_id ORDER BY trip_distance DESC, pickup_at ASC, dropoff_at ASC) AS distance_rank.'
+  - 'Filter distance_rank <= 2 using a CTE or QUALIFY.'
+  - 'Order final output by vendor_id ASC, distance_rank ASC.'
+expectedQuery: |
+  WITH ranked_trips AS (
+    SELECT
+      vendor_id,
+      pickup_at,
+      dropoff_at,
+      trip_distance,
+      fare_amount,
+      ROW_NUMBER() OVER (
+        PARTITION BY vendor_id
+        ORDER BY trip_distance DESC, pickup_at ASC, dropoff_at ASC
+      ) AS distance_rank
+    FROM nyc_yellow_taxi
+  )
+  SELECT
+    vendor_id,
+    pickup_at,
+    dropoff_at,
+    trip_distance,
+    fare_amount,
+    distance_rank
+  FROM ranked_trips
+  WHERE distance_rank <= 2
+  ORDER BY vendor_id ASC, distance_rank ASC;
+orderByMatters: true
+solution: |
+  WITH ranked_trips AS (
+    SELECT
+      vendor_id,
+      pickup_at,
+      dropoff_at,
+      trip_distance,
+      fare_amount,
+      ROW_NUMBER() OVER (
+        PARTITION BY vendor_id
+        ORDER BY trip_distance DESC, pickup_at ASC, dropoff_at ASC
+      ) AS distance_rank
+    FROM nyc_yellow_taxi
+  )
+  SELECT
+    vendor_id,
+    pickup_at,
+    dropoff_at,
+    trip_distance,
+    fare_amount,
+    distance_rank
+  FROM ranked_trips
+  WHERE distance_rank <= 2
+  ORDER BY vendor_id ASC, distance_rank ASC;
+explanation: Partitioning by vendor_id ranks each provider independently so smaller vendors like vendor_id = 6 still surface their top 2 trips alongside high-volume vendors.
+---
+
+Identify the 2 longest-distance trips (`trip_distance`) for each `vendor_id` in `nyc_yellow_taxi` using `ROW_NUMBER() OVER (PARTITION BY vendor_id ORDER BY trip_distance DESC, pickup_at ASC, dropoff_at ASC) AS distance_rank`.
+
+Return `vendor_id`, `pickup_at`, `dropoff_at`, `trip_distance`, `fare_amount`, and `distance_rank` for `distance_rank <= 2`, ordered by `vendor_id` ascending then `distance_rank` ascending.

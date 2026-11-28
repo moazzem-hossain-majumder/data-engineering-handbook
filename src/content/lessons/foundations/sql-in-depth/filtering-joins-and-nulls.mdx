@@ -1,0 +1,269 @@
+---
+title: Filtering, Joins, and Three-Valued NULLs
+description: Handle SQL three-valued logic, IS DISTINCT FROM, COALESCE defaults, and safe LEFT JOIN predicate placement without silently dropping records.
+track: foundations
+module: sql-in-depth
+moduleNumber: 4
+order: 1
+difficulty: beginner
+estimatedMinutes: 20
+prerequisites: []
+tags:
+  - sql
+  - nulls
+  - joins
+  - three-valued-logic
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+A daily taxi KPI job reports that average passenger count rose overnight and that Staten Island recorded zero taxi zones in the billing warehouse. Nobody changed the ingestion code. Instead, an upstream vendor feed omitted `passenger_count` on 1,847 flex-fare trips, and a downstream analyst added `WHERE t.payment_type = 1` onto a `LEFT JOIN` from `nyc_taxi_zones` to `nyc_yellow_taxi`. In SQL, `NULL` means "unknown or missing," never zero and never an empty string. Treating `NULL` like a normal scalar value silently corrupts filters, averages, and outer joins while returning exit status 0 and a clean-looking table.
+
+## Core idea
+
+SQL evaluates predicates using three-valued logic: `TRUE`, `FALSE`, and `UNKNOWN`. Both `WHERE` and `HAVING` keep a row only when the predicate evaluates strictly to `TRUE`. Any comparison using `=`, `<>`, `<`, or `>` against `NULL` yields `UNKNOWN`, which `WHERE` discards just as aggressively as `FALSE`.
+
+To compare nullable columns safely, SQL provides explicit NULL-aware operators:
+
+- `IS NULL` and `IS NOT NULL` test for missingness directly and always return `TRUE` or `FALSE`.
+- `IS DISTINCT FROM` treats `NULL` as a comparable state: `NULL IS DISTINCT FROM 1` evaluates to `TRUE`, whereas `NULL <> 1` evaluates to `UNKNOWN`.
+- `COALESCE(expr, fallback)` returns the first non-null argument, which is useful when missing inputs must map to a known business default before arithmetic or grouping.
+- `NULLIF(a, b)` returns `NULL` when `a = b`, preventing division-by-zero failures such as `fare_amount / NULLIF(trip_distance, 0)`.
+
+Aggregate functions also treat `NULL` inconsistently unless you pay attention to what you pass them. `COUNT(*)` counts every row in the group regardless of nulls, while `COUNT(col)`, `SUM(col)`, and `AVG(col)` ignore rows where `col` is `NULL`. That means `AVG(passenger_count)` divides by non-null rows rather than total trips.
+
+Join order and predicate placement follow the same strict evaluation rule. When left-joining a dimension table (`nyc_taxi_zones`) to a fact table (`nyc_yellow_taxi`), putting a fact-table filter in `ON` restricts which right-hand rows match while still preserving every left-hand row. Moving that exact same condition to `WHERE` runs after the join has generated `NULL`-padded rows for unmatched zones, turning `t.payment_type = 1` into `NULL = 1` (`UNKNOWN`) and converting your `LEFT JOIN` into an inner join.
+
+```mermaid
+flowchart LR
+  Zones["nyc_taxi_zones (265 zones)"] --> JoinStep["LEFT JOIN nyc_yellow_taxi"]
+  OnFilter["ON z.location_id = t.pu_location_id AND t.payment_type = 1"] --> JoinStep
+  JoinStep -->|"Preserves unmatched zones (NULL fact cols)"| WhereCheck["WHERE z.borough IN (...)"]
+  WhereCheck -->|"Safe: filters left table only"| Result["Output keeps 0-trip boroughs"]
+```
+
+## Worked example
+
+First, quantify how `NULL` values in `passenger_count` affect inequality filters and averages in `nyc_yellow_taxi`:
+
+```sql
+SELECT
+  COUNT(*) AS total_trips,
+  COUNT(passenger_count) AS non_null_pax,
+  COUNT(*) FILTER (WHERE passenger_count <> 1) AS neq_one_only,
+  COUNT(*) FILTER (WHERE passenger_count IS DISTINCT FROM 1) AS distinct_from_one,
+  ROUND(AVG(passenger_count), 3) AS avg_ignoring_nulls,
+  ROUND(AVG(COALESCE(passenger_count, 1)), 3) AS avg_default_one
+FROM nyc_yellow_taxi;
+```
+
+Executing this in DuckDB returns:
+
+```text
+total_trips | non_null_pax | neq_one_only | distinct_from_one | avg_ignoring_nulls | avg_default_one
+------------+--------------+--------------+-------------------+--------------------+----------------
+      39478 |        37631 |         8598 |             10445 |              1.353 |           1.336
+```
+
+Notice the 1,847-row gap between `neq_one_only` (8,598) and `distinct_from_one` (10,445). Every missing `passenger_count` fails `passenger_count <> 1`, yet passes `IS DISTINCT FROM 1`. Meanwhile, imputing missing values to `1` via `COALESCE` pulls the fleet average down from `1.353` to `1.336`.
+
+Next, build a borough scorecard across `Manhattan`, `Queens`, `EWR`, and `Staten Island` for card-paid trips (`payment_type = 1`) without erasing boroughs that had zero card pickups:
+
+```sql
+SELECT
+  z.borough,
+  COUNT(DISTINCT z.location_id) AS zone_count,
+  COUNT(t.pickup_at) AS card_trips,
+  ROUND(COALESCE(AVG(t.tip_amount), 0), 2) AS avg_card_tip
+FROM nyc_taxi_zones z
+LEFT JOIN nyc_yellow_taxi t
+  ON z.location_id = t.pu_location_id
+  AND t.payment_type = 1
+WHERE z.borough IN ('Manhattan', 'Queens', 'Staten Island', 'EWR')
+GROUP BY z.borough
+ORDER BY card_trips DESC;
+```
+
+Resulting output from DuckDB:
+
+```text
+borough       | zone_count | card_trips | avg_card_tip
+--------------+------------+------------+-------------
+Manhattan     |         69 |      28115 |         3.56
+Queens        |         69 |       2743 |        10.95
+EWR           |          1 |          1 |         7.38
+Staten Island |         20 |          0 |         0.00
+```
+
+Key lines explained:
+
+- `AND t.payment_type = 1` inside `ON`: filters right-table matches before padding unmatched zones with `NULL`. Staten Island retains all 20 zones and reports `0` card trips.
+- `COUNT(t.pickup_at)`: counts non-null matched trips rather than `COUNT(*)`, which would misreport Staten Island as having 20 trips (one per zone row).
+- `COALESCE(AVG(t.tip_amount), 0)`: converts the `NULL` average for Staten Island into `0.00` instead of leaking blank cells to dashboards.
+
+## Common mistakes
+
+- **Using `!=` or `<>` to catch non-matching nullable flags:** Symptom: filtering `WHERE passenger_count <> 1` drops all 1,847 rows where `passenger_count IS NULL`. Fix: write `WHERE passenger_count IS DISTINCT FROM 1` (or explicitly add `OR passenger_count IS NULL`).
+- **Filtering the nullable side of a `LEFT JOIN` inside `WHERE`:** Symptom: moving `AND t.payment_type = 1` from `ON` to `WHERE` shrinks Staten Island from 20 zones (`0` trips) to zero rows in the output. Fix: keep right-table join predicates in the `ON` clause, and restrict `WHERE` to columns of the preserved left table or `IS NULL` anti-join checks.
+- **Counting `COUNT(*)` after a `LEFT JOIN`:** Symptom: an unvisited zone appears to have `1` trip because the preserved dimension row still exists after the outer join. Fix: count a non-null column from the right-hand table (`COUNT(t.pickup_at)`).
+- **Comparing `NULL = NULL` in join keys:** Symptom: rows with missing keys fail to match each other during reconciliation checks. Fix: join with `IS NOT DISTINCT FROM` when missing keys must match missing keys, or coalesce sentinel strings intentionally.
+
+## Practice
+
+Apply three-valued logic, `COALESCE`, `IS DISTINCT FROM`, and join filters directly in the DuckDB SQL runner:
+
+- <a href={withBase('/problems/sql-01-null-passenger-count/')}>sql-01-null-passenger-count</a>: isolate and count taxi records missing `passenger_count`.
+- <a href={withBase('/problems/sql-02-coalesce-passenger-default/')}>sql-02-coalesce-passenger-default</a>: normalize missing passenger counts with `COALESCE` before aggregating.
+- <a href={withBase('/problems/sql-03-is-distinct-from-payment/')}>sql-03-is-distinct-from-payment</a>: use NULL-safe inequality to separate non-card and unknown payment rows.
+- <a href={withBase('/problems/sql-05-quake-depth-filter/')}>sql-05-quake-depth-filter</a>: combine multi-column range predicates cleanly on `usgs_earthquakes`.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="sql-filtering-joins-and-nulls"
+  questions={[
+    {
+      id: 'q1-three-valued-neq',
+      prompt: 'In nyc_yellow_taxi, 1,847 rows have passenger_count IS NULL. What does WHERE passenger_count <> 1 do to those 1,847 rows?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'It includes them because NULL is different from 1.',
+          explanation: 'SQL does not treat NULL as unequal to 1; any comparison with <> against NULL produces UNKNOWN.',
+        },
+        {
+          label: 'B',
+          text: 'It raises a runtime type error in DuckDB.',
+          explanation: 'Comparing an integer column against NULL is valid SQL and yields UNKNOWN rather than an error.',
+        },
+        {
+          label: 'C',
+          text: 'It excludes them because NULL <> 1 evaluates to UNKNOWN, and WHERE only keeps TRUE.',
+          explanation: 'Use IS DISTINCT FROM 1 when you want NULL rows included alongside values other than 1.',
+        },
+        {
+          label: 'D',
+          text: 'It converts NULL to 0 before running the comparison.',
+          explanation: 'SQL never implicitly coerces NULL to 0; you must call COALESCE explicitly.',
+        },
+      ],
+    },
+    {
+      id: 'q2-left-join-where-trap',
+      prompt: 'You write FROM nyc_taxi_zones z LEFT JOIN nyc_yellow_taxi t ON z.location_id = t.pu_location_id WHERE t.payment_type = 1. What happens to zones with zero taxi trips?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'They appear in the output with NULL columns for t.',
+          explanation: 'They survive the LEFT JOIN step, but the subsequent WHERE filter discards them.',
+        },
+        {
+          label: 'B',
+          text: 'They are dropped because t.payment_type is NULL for unmatched rows, so NULL = 1 is UNKNOWN.',
+          explanation: 'Moving t.payment_type = 1 into the ON clause filters matching trips before outer-join padding.',
+        },
+        {
+          label: 'C',
+          text: 'DuckDB rewrites the query automatically into a RIGHT JOIN.',
+          explanation: 'Optimizers simplify this pattern into an INNER JOIN, not a RIGHT JOIN, still dropping unmatched zones.',
+        },
+        {
+          label: 'D',
+          text: 'They appear once with payment_type coerced to 0.',
+          explanation: 'Outer joins pad unmatched right-hand columns with NULL, never 0.',
+        },
+      ],
+    },
+    {
+      id: 'q3-left-join-count',
+      prompt: 'After LEFT JOIN nyc_yellow_taxi t ON z.location_id = t.pu_location_id GROUP BY z.borough, which expression counts actual trips instead of empty zone rows?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'COUNT(t.pickup_at)',
+          explanation: 'COUNT(column) skips NULLs, so unmatched zone rows padded with NULL contribute 0 to the trip count.',
+        },
+        {
+          label: 'B',
+          text: 'COUNT(*)',
+          explanation: 'COUNT(*) counts every row in the group, turning an unmatched zone row into a false count of 1.',
+        },
+        {
+          label: 'C',
+          text: 'COUNT(z.location_id)',
+          explanation: 'z.location_id comes from the preserved left table and is non-null even when zero trips occurred.',
+        },
+        {
+          label: 'D',
+          text: 'SUM(1)',
+          explanation: 'SUM(1) behaves identically to COUNT(*) and counts NULL-padded rows as 1.',
+        },
+      ],
+    },
+    {
+      id: 'q4-nullif-division',
+      prompt: 'How should you compute fare_amount / trip_distance safely when trip_distance can be 0?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'COALESCE(fare_amount / trip_distance, 0)',
+          explanation: 'Dividing by zero happens before COALESCE sees the result, triggering an error or Inf depending on engine settings.',
+        },
+        {
+          label: 'B',
+          text: 'fare_amount / ISNULL(trip_distance, 0)',
+          explanation: 'Coalescing missing values to 0 still divides by zero whenever trip_distance is 0.',
+        },
+        {
+          label: 'C',
+          text: 'WHERE trip_distance IS DISTINCT FROM NULL',
+          explanation: 'Checking for NULL does not protect against an actual numeric 0 in the denominator.',
+        },
+        {
+          label: 'D',
+          text: 'fare_amount / NULLIF(trip_distance, 0)',
+          explanation: 'NULLIF turns 0 into NULL, and dividing by NULL cleanly yields NULL instead of failing or producing Inf.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-C (NULL &lt;&gt; 1 yields UNKNOWN), 2-B (WHERE on right-table columns collapses LEFT JOIN), 3-A (COUNT(t.pickup_at)
+    skips NULL-padded rows), 4-D (NULLIF converts 0 to NULL before division).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'DuckDB Documentation: NULL Handling and Three-Valued Logic',
+      url: 'https://duckdb.org/docs/sql/data_types/nulls.html',
+      note: 'Exact semantics for NULL comparisons, IS DISTINCT FROM, and aggregate behavior in DuckDB.',
+    },
+    {
+      title: 'PostgreSQL Manual: Table Expressions and Joins',
+      url: 'https://www.postgresql.org/docs/current/queries-table-expressions.html',
+      note: 'Canonical explanation of ON vs WHERE clause evaluation order for outer joins.',
+    },
+    {
+      title: 'Modern SQL: Three-Valued Logic and NULL-Safe Comparisons',
+      url: 'https://modern-sql.com/feature/is-distinct-from',
+      note: 'Cross-dialect support matrix and examples for IS DISTINCT FROM across analytical databases.',
+    },
+  ]}
+/>

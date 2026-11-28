@@ -1,0 +1,269 @@
+---
+title: Testing Data Pipelines with pytest and DataFrame Assertions
+description: Catch silent null corruption, division-by-zero bugs, and boundary regressions early using pytest fixtures, tmp_path, parametrize, and DataFrame invariants.
+track: foundations
+module: python-for-data
+moduleNumber: 3
+order: 8
+difficulty: intermediate
+estimatedMinutes: 20
+prerequisites: ['retries-with-backoff']
+tags:
+  - python
+  - pytest
+  - testing
+  - pandas
+  - polars
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Most production data incidents never raise a Python `SyntaxError` or `NameError`. Instead, a pipeline finishes with exit code `0` while silently dropping 1,847 taxi trips whose `passenger_count` is `NULL`, dividing by zero on `$0` voided fares to produce `inf` tip averages, or rolling 7-day weather averages over unsorted timestamps. Automated `pytest` suites verify row-level invariants, edge cases, and failure contracts before bad transforms reach production tables.
+
+## Core idea
+
+`pytest` discovers files named `test_*.py` and functions prefixed with `test_`, turning plain Python `assert` statements into detailed diffs on failure. Four `pytest` features give data engineers high leverage without heavy test boilerplate:
+
+1. **`tmp_path` built-in fixture:** Provides a unique, isolated `pathlib.Path` temporary directory per test function. Write synthetic CSV or Parquet inputs with `pyarrow`, `pandas`, or `polars`, execute your pipeline function, and assert exact output files without mutating repository fixtures or colliding across parallel test workers.
+2. **`@pytest.mark.parametrize`:** Runs one test body across a table of edge inputs (null sentinels, negative earthquake depths, zero-fare rows, empty files) without duplicating test functions.
+3. **`pytest.raises(ExcType, match=...)`:** Verifies that invalid inputs (`batch_size=0`, missing required environment variables, breaking schema drift) fail loudly with descriptive error messages.
+4. **Dependency injection & `monkeypatch`:** Inject fake `clock`, `sleep_fn`, or `fetch_page` callables instead of hitting live HTTP endpoints or sleeping real seconds in CI.
+
+```mermaid
+flowchart LR
+  Setup["tmp_path + @pytest.mark.parametrize"] -->|"Synthetic Parquet or Fake API"| Run["Transform Function (Pandas / Polars / Pure Python)"]
+  Run --> Check1["Assert counts, rounding, null preservation"]
+  Run --> Check2["Assert pytest.raises on invalid inputs"]
+```
+
+When testing Pandas or Polars DataFrame transforms, go beyond `assert len(df) > 0`. Verify that outer/left joins preserve expected nulls (`passenger_count` `NULL` trips stay counted), check edge-value filters (`fare_amount > 0` before division), sort explicitly before rolling windows, and verify deterministic ordering on ties. Note also that inside browser Pyodide environments lacking Polars' native Rust Parquet reader, reading via `pyarrow.parquet` (`pl.from_arrow(pq.read_table(path)).lazy()`) keeps the exact same Polars `LazyFrame` query plan testable locally and in-browser.
+
+## Worked example
+
+Consider testing a Pandas/Polars taxi tip-ratio calculation and an earthquake depth bucketing transform using `tmp_path`, `@pytest.mark.parametrize`, and `pytest.raises`:
+
+```python
+import pandas as pd
+import pytest
+
+
+def summarize_card_tips(parquet_path: str) -> dict[int, float]:
+    df = pd.read_parquet(parquet_path)
+    valid = df[(df["payment_type"] == 1) & (df["fare_amount"] > 0) & (df["tip_amount"] >= 0)]
+    if valid.empty:
+        return {}
+    grouped = valid.assign(tip_ratio=valid["tip_amount"] / valid["fare_amount"]).groupby(
+        "vendor_id"
+    )["tip_ratio"].mean()
+    return {int(vendor): round(float(val), 4) for vendor, val in grouped.items()}
+
+
+@pytest.mark.parametrize(
+    ("fare", "tip", "payment_type", "expected"),
+    [
+        (20.0, 4.0, 1, {1: 0.2}),
+        (0.0, 2.0, 1, {}),      # zero fare excluded cleanly instead of inf
+        (15.0, 0.0, 2, {}),     # cash payment excluded from card metric
+    ],
+)
+def test_summarize_card_tips_boundaries(
+    tmp_path,
+    fare: float,
+    tip: float,
+    payment_type: int,
+    expected: dict[int, float],
+) -> None:
+    parquet_file = tmp_path / "sample_taxi.parquet"
+    df = pd.DataFrame(
+        {
+            "vendor_id": [1],
+            "payment_type": [payment_type],
+            "fare_amount": [fare],
+            "tip_amount": [tip],
+        }
+    )
+    df.to_parquet(parquet_file, index=False)
+
+    assert summarize_card_tips(str(parquet_file)) == expected
+
+
+def test_missing_file_raises_os_error(tmp_path) -> None:
+    with pytest.raises(OSError):
+        summarize_card_tips(str(tmp_path / "does_not_exist.parquet"))
+```
+
+Look at what those three boundary rows protect: a `$0` voided fare does not inject `inf` into the mean, cash trips do not drag down card tip averages, and `tmp_path` cleans up every temporary Parquet file automatically after `pytest` finishes.
+
+When moving from unit tests to real Parquet datasets like `nyc_yellow_taxi.parquet` or `usgs_earthquakes.parquet`, add property and invariant assertions alongside synthetic boundary fixtures: verify that bucket counts across `shallow`, `intermediate`, and `deep` sum exactly to total catalog rows, confirm `trip_count` sums match unfiltered totals when expected, and assert that `NULL` passenger rows are preserved rather than silently dropped by accidental `.dropna()` calls.
+
+## Common mistakes
+
+- **Calling live APIs or cloud buckets inside unit tests:** Symptom: CI fails intermittently whenever upstream endpoints rate-limit or credentials expire, and PR checks cannot run offline. Fix: isolate pure transforms and inject fake `fetch_page`, `clock`, `sleep_fn`, and `tmp_path` fixtures.
+- **Writing weak smoke assertions (`assert len(result) > 0`):** Symptom: a broken filter drops 90% of rows or swaps ascending/descending sort order while every test stays green. Fix: test exact edge cases (`0.0` fares, negative depths, null values, empty datasets, ties) with deterministic synthetic fixtures.
+- **Sharing mutable test fixtures across tests:** Symptom: `test_b` passes when run alone and fails after `test_a` mutates a shared dict or DataFrame fixture. Fix: create fresh instances per test (default `function` scope fixtures) or pass immutable structures.
+- **Sleeping real wall-clock seconds in retry or rate-limiter tests:** Symptom: unit suites take minutes to execute and flake on busy CI runners. Fix: inject fake clocks and recording `sleep_fn` lists so backoff schedules execute in microseconds.
+- **Forgetting to test `pytest.raises` failure paths:** Symptom: validation functions accidentally swallow bad arguments or return `None` instead of raising `ValueError`. Fix: assert explicit exception classes on malformed inputs.
+
+## Practice
+
+Test your Pandas and Polars data-transformation skills directly against real NYC Taxi, Weather, and USGS Earthquake Parquet datasets:
+
+- <a href={withBase('/problems/py-18-taxi-pandas-payment-mix/')}>Summarize NYC Taxi Payment Types with Pandas</a>: compute per-payment trip counts, total revenue, and average tips on
+  `nyc_yellow_taxi`.
+- <a href={withBase('/problems/py-19-taxi-pandas-borough-revenue/')}>Rank Top Pickup Boroughs by Taxi Revenue with Pandas</a>: join trips with zone lookups, filter sentinel categories, and rank
+  boroughs cleanly.
+- <a href={withBase('/problems/py-20-weather-pandas-rolling-mean/')}>Compute Peak Rolling Temperature Window by City in Pandas</a>: sort time series per partition and compute full-window rolling
+  means.
+- <a href={withBase('/problems/py-23-taxi-polars-tip-ratio/')}>Compute Card Tip Ratios by Taxi Vendor with Polars LazyFrame</a>: load Parquet through `pyarrow.parquet`, filter valid fares safely, and
+  compute mean/median tip ratios lazily.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="py-testing-with-pytest"
+  questions={[
+    {
+      id: 'q1-tmp-path',
+      prompt: 'What does pytest’s built-in tmp_path fixture provide to a test function?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'A shared directory in the repository root that persists across git commits.',
+          explanation: 'tmp_path points to an OS temporary directory outside your source tree.',
+        },
+        {
+          label: 'B',
+          text: 'A unique pathlib.Path temporary directory isolated per test invocation.',
+          explanation: 'Per-test temporary directories prevent file collisions across tests and parallel workers.',
+        },
+        {
+          label: 'C',
+          text: 'An in-memory SQL database connection.',
+          explanation: 'tmp_path is a filesystem Path object; database connections require separate setup.',
+        },
+        {
+          label: 'D',
+          text: 'A mock HTTP server listening on port 8080.',
+          explanation: 'tmp_path only provisions an isolated filesystem directory.',
+        },
+      ],
+    },
+    {
+      id: 'q2-parametrize',
+      prompt: 'Why use @pytest.mark.parametrize on edge-case data inputs?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'It skips tests automatically whenever inputs are empty.',
+          explanation: 'Parametrized cases all execute and report individually.',
+        },
+        {
+          label: 'B',
+          text: 'It converts Pandas DataFrames into Polars LazyFrames.',
+          explanation: 'parametrize drives test cases and has no connection to DataFrame engines.',
+        },
+        {
+          label: 'C',
+          text: 'It runs one test function cleanly across many distinct boundary cases and reports each failing case individually.',
+          explanation: 'Parametrization eliminates copy-pasted test bodies while isolating exactly which boundary row broke.',
+        },
+        {
+          label: 'D',
+          text: 'It disables assert introspection to save memory.',
+          explanation: 'pytest keeps full assert diff reporting for every parametrized case.',
+        },
+      ],
+    },
+    {
+      id: 'q3-zero-division',
+      prompt: 'Why should tip-ratio unit tests explicitly include a row with fare_amount=0.0?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Dividing tip_amount by 0.0 produces inf or NaN in vectorized columns unless fare_amount > 0 is filtered beforehand.',
+          explanation: 'Testing boundary zero values ensures voided or corrupt fares do not silently poison aggregate averages.',
+        },
+        {
+          label: 'B',
+          text: 'Parquet files forbid floating-point zeros.',
+          explanation: 'Parquet stores 0.0 cleanly; the bug arises during downstream division.',
+        },
+        {
+          label: 'C',
+          text: 'Polars drops rows with fare_amount=0.0 automatically without a filter.',
+          explanation: 'Polars performs IEEE float division (producing inf or NaN) unless you add an explicit .filter().',
+        },
+        {
+          label: 'D',
+          text: 'pytest cannot read DataFrames containing negative numbers.',
+          explanation: 'pytest imposes no restrictions on DataFrame contents.',
+        },
+      ],
+    },
+    {
+      id: 'q4-fake-clock',
+      prompt: 'How do you keep pytest suites fast and deterministic when testing rate limiters or backoff retries?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Use real time.sleep(30) calls and widen CI timeouts.',
+          explanation: 'Real sleeps slow down feedback loops and introduce timing flakes.',
+        },
+        {
+          label: 'B',
+          text: 'Delete all timing assertions from the test suite.',
+          explanation: 'Skipping timing checks leaves backoff caps and window eviction untested.',
+        },
+        {
+          label: 'C',
+          text: 'Hit a live production endpoint to measure network latency.',
+          explanation: 'Live network calls make unit tests flaky, slow, and dependent on external credentials.',
+        },
+        {
+          label: 'D',
+          text: 'Inject a fake clock and recording sleep_fn callable so tests verify exact delays and window evictions in microseconds.',
+          explanation: 'Dependency injection makes time-dependent logic 100% deterministic without wall-clock waiting.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (tmp_path gives per-test isolated directories), 2-C (parametrize tests boundary matrices cleanly), 3-A (zero fares
+    trigger inf/NaN without filtering), 4-D (inject fake clock and sleep_fn for instant deterministic tests).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'pytest Official Documentation: Fixtures and Parametrization',
+      url: 'https://docs.pytest.org/en/stable/',
+      note: 'Reference documentation for tmp_path, pytest.raises, monkeypatch, and parametrized tests.',
+    },
+    {
+      title: 'josephmachado/python_essentials_for_data_engineers',
+      url: 'https://github.com/josephmachado/python_essentials_for_data_engineers',
+      note: 'Includes pytest patterns and project layouts for data engineering pipelines.',
+    },
+    {
+      title: 'danielbeach/data-engineering-practice',
+      url: 'https://github.com/danielbeach/data-engineering-practice',
+      note: 'Data engineering practice challenges suited for automated testing and DataFrame validation.',
+    },
+  ]}
+/>

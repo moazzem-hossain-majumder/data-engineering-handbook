@@ -1,0 +1,78 @@
+---
+id: sql-41-taxi-cumulative-daily-revenue
+title: Cumulative Daily Taxi Revenue in January 2024
+type: sql
+difficulty: intermediate
+module: sql-in-depth
+tags:
+  - window-functions
+  - running-total
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+prompt: 'Aggregate nyc_yellow_taxi by calendar pickup date (trip_date = CAST(pickup_at AS DATE)) to compute raw SUM(total_amount), then compute daily_revenue (ROUND(..., 2)) and cumulative_revenue (ROUND(SUM(raw_daily_revenue) OVER (ORDER BY trip_date ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), 2)). Order by trip_date ascending.'
+starterCode: |
+  WITH daily_totals AS (
+    SELECT
+      CAST(pickup_at AS DATE) AS trip_date,
+      SUM(total_amount) AS raw_daily_revenue
+    FROM nyc_yellow_taxi
+    GROUP BY 1
+  )
+  SELECT
+    trip_date,
+    ROUND(raw_daily_revenue, 2) AS daily_revenue
+  FROM daily_totals
+  -- Add cumulative_revenue window sum and ORDER BY trip_date ASC
+  ;
+hints:
+  - 'Compute the running sum over unrounded raw_daily_revenue first, then apply ROUND(..., 2) so daily rounding differences never drift.'
+  - 'Use SUM(raw_daily_revenue) OVER (ORDER BY trip_date ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW).'
+  - 'Sort by trip_date ASC.'
+expectedQuery: |
+  WITH daily_totals AS (
+    SELECT
+      CAST(pickup_at AS DATE) AS trip_date,
+      SUM(total_amount) AS raw_daily_revenue
+    FROM nyc_yellow_taxi
+    GROUP BY 1
+  )
+  SELECT
+    trip_date,
+    ROUND(raw_daily_revenue, 2) AS daily_revenue,
+    ROUND(
+      SUM(raw_daily_revenue) OVER (
+        ORDER BY trip_date ASC
+        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+      ),
+      2
+    ) AS cumulative_revenue
+  FROM daily_totals
+  ORDER BY trip_date ASC;
+orderByMatters: true
+solution: |
+  WITH daily_totals AS (
+    SELECT
+      CAST(pickup_at AS DATE) AS trip_date,
+      SUM(total_amount) AS raw_daily_revenue
+    FROM nyc_yellow_taxi
+    GROUP BY 1
+  )
+  SELECT
+    trip_date,
+    ROUND(raw_daily_revenue, 2) AS daily_revenue,
+    ROUND(
+      SUM(raw_daily_revenue) OVER (
+        ORDER BY trip_date ASC
+        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+      ),
+      2
+    ) AS cumulative_revenue
+  FROM daily_totals
+  ORDER BY trip_date ASC;
+explanation: Aggregating to daily grain in a CTE before computing the running window avoids scanning 39,478 rows inside the window operator and prevents cumulative rounding drift.
+---
+
+Aggregate `nyc_yellow_taxi` by pickup date (`trip_date = CAST(pickup_at AS DATE)`) to compute `SUM(total_amount)`.
+
+In the outer query, return `trip_date`, `daily_revenue` (`ROUND(raw_daily_revenue, 2)`), and `cumulative_revenue` (running `SUM(raw_daily_revenue)` rounded to 2 decimal places), ordered by `trip_date` ascending.

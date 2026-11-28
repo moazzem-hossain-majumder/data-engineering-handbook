@@ -1,0 +1,73 @@
+---
+id: py-06-safe-json-loader
+title: Load NDJSON Streams Without Failing on Corrupt Lines
+type: python
+difficulty: beginner
+module: python-for-data
+tags:
+  - json
+  - ndjson
+  - error-handling
+  - ingestion
+prompt: Implement load_valid_ndjson(ndjson_text) to parse newline-delimited JSON line by line, skipping blank lines and recording malformed lines with 1-based line numbers.
+starterCode: |
+  import json
+
+
+  def load_valid_ndjson(ndjson_text: str) -> tuple[list[dict], list[tuple[int, str]]]:
+      # Parse each non-blank line; collect valid dicts and (line_number, error_message) pairs
+      raise NotImplementedError
+hints:
+  - 'Use enumerate(ndjson_text.splitlines(), start=1) so line numbers reflect the original input.'
+  - 'Skip blank lines after stripping whitespace, then catch json.JSONDecodeError inside the loop.'
+  - 'Reject valid JSON lines that decode to lists, numbers, or strings instead of dict objects.'
+solution: |
+  import json
+
+
+  def load_valid_ndjson(ndjson_text: str) -> tuple[list[dict], list[tuple[int, str]]]:
+      records: list[dict] = []
+      errors: list[tuple[int, str]] = []
+
+      for line_no, raw_line in enumerate(ndjson_text.splitlines(), start=1):
+          stripped = raw_line.strip()
+          if not stripped:
+              continue
+          try:
+              parsed = json.loads(stripped)
+          except json.JSONDecodeError as exc:
+              errors.append((line_no, str(exc)))
+              continue
+
+          if not isinstance(parsed, dict):
+              errors.append((line_no, f"Expected JSON object, got {type(parsed).__name__}"))
+              continue
+
+          records.append(parsed)
+
+      return records, errors
+tests: |
+  def test_separates_valid_objects_and_corrupt_lines():
+      payload = '\n{"id": 1, "ok": true}\n\n{bad json\n[1, 2, 3]\n{"id": 2, "msg": "hi"}\n'
+      records, errors = load_valid_ndjson(payload)
+      assert records == [{"id": 1, "ok": True}, {"id": 2, "msg": "hi"}]
+      assert len(errors) == 2
+      assert errors[0][0] == 4
+      assert errors[1][0] == 5
+
+  def test_empty_input_returns_empty_lists():
+      records, errors = load_valid_ndjson("   \n\n")
+      assert records == []
+      assert errors == []
+explanation: Isolating JSON decoding failures per line keeps partial ingestion batches flowing while preserving exact line numbers for triage.
+---
+
+Implement `load_valid_ndjson(ndjson_text: str) -> tuple[list[dict], list[tuple[int, str]]]`.
+
+Requirements:
+
+- Iterate lines with 1-based line numbers (`splitlines()`).
+- Skip blank lines cleanly without adding errors.
+- Parse each non-blank line with `json.loads`; if decoding raises `json.JSONDecodeError`, append `(line_number, str(exc))` to `errors`.
+- If a line parses to a non-`dict` JSON value (such as a list or scalar), append `(line_number, error_message)` to `errors`.
+- Return `(valid_dicts, errors)`.

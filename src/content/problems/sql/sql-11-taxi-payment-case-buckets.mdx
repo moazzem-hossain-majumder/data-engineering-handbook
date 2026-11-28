@@ -1,0 +1,67 @@
+---
+id: sql-11-taxi-payment-case-buckets
+title: Map Payment Codes to Labels with CASE
+type: sql
+difficulty: beginner
+module: sql-in-depth
+tags:
+  - case
+  - aggregation
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+prompt: 'Use a CASE expression to map payment_type in nyc_yellow_taxi to payment_label (1 -> Card, 2 -> Cash, 3 -> No charge, 4 -> Dispute, ELSE Unknown). Return payment_label, trip_count, and avg_tip (rounded to 2 decimals), ordered by trip_count descending then payment_label ascending.'
+starterCode: |
+  SELECT
+    CASE payment_type
+      WHEN 1 THEN 'Card'
+      -- Map remaining payment_type codes (2, 3, 4) and ELSE 'Unknown'
+    END AS payment_label,
+    COUNT(*) AS trip_count
+  FROM nyc_yellow_taxi
+  GROUP BY 1;
+hints:
+  - "Map 1 to 'Card', 2 to 'Cash', 3 to 'No charge', 4 to 'Dispute', and ELSE 'Unknown'."
+  - 'Compute ROUND(AVG(tip_amount), 2) AS avg_tip.'
+  - 'Group by the CASE expression (or GROUP BY 1) and order by trip_count DESC, payment_label ASC.'
+expectedQuery: |
+  SELECT
+    CASE payment_type
+      WHEN 1 THEN 'Card'
+      WHEN 2 THEN 'Cash'
+      WHEN 3 THEN 'No charge'
+      WHEN 4 THEN 'Dispute'
+      ELSE 'Unknown'
+    END AS payment_label,
+    COUNT(*) AS trip_count,
+    ROUND(AVG(tip_amount), 2) AS avg_tip
+  FROM nyc_yellow_taxi
+  GROUP BY 1
+  ORDER BY trip_count DESC, payment_label ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    CASE payment_type
+      WHEN 1 THEN 'Card'
+      WHEN 2 THEN 'Cash'
+      WHEN 3 THEN 'No charge'
+      WHEN 4 THEN 'Dispute'
+      ELSE 'Unknown'
+    END AS payment_label,
+    COUNT(*) AS trip_count,
+    ROUND(AVG(tip_amount), 2) AS avg_tip
+  FROM nyc_yellow_taxi
+  GROUP BY 1
+  ORDER BY trip_count DESC, payment_label ASC;
+explanation: A searched or simple CASE expression turns integer lookup codes into readable categories inline without needing an external dimension join.
+---
+
+Use a `CASE` expression to translate numeric `payment_type` codes in `nyc_yellow_taxi` into human-readable labels:
+
+- `1` -> `'Card'`
+- `2` -> `'Cash'`
+- `3` -> `'No charge'`
+- `4` -> `'Dispute'`
+- all other values -> `'Unknown'`
+
+Return `payment_label`, `trip_count`, and `avg_tip` (`ROUND(AVG(tip_amount), 2)`), ordered by `trip_count` descending then `payment_label` ascending.

@@ -1,0 +1,82 @@
+---
+id: py-10-chunked-batch-generator
+title: Yield Fixed-Size Batches from a Streaming Iterable
+type: python
+difficulty: intermediate
+module: python-for-data
+tags:
+  - generators
+  - batching
+  - itertools
+  - streaming
+prompt: Implement iter_batches(records, batch_size) to yield list chunks of up to batch_size items lazily from any iterable, validating batch_size >= 1 eagerly when called.
+starterCode: |
+  from itertools import islice
+  from typing import Iterable, Iterator, TypeVar
+
+  T = TypeVar("T")
+
+
+  def iter_batches(records: Iterable[T], batch_size: int) -> Iterator[list[T]]:
+      # Validate batch_size eagerly, then lazily yield list chunks using islice
+      raise NotImplementedError
+hints:
+  - 'In Python, a function with yield inside its body does not run until next() is called; validate batch_size < 1 before returning a helper generator.'
+  - 'Convert records with it = iter(records) once so single-pass generators advance properly.'
+  - 'Loop with batch = list(islice(it, batch_size)) and break when batch is empty.'
+solution: |
+  from itertools import islice
+  from typing import Iterable, Iterator, TypeVar
+
+  T = TypeVar("T")
+
+
+  def iter_batches(records: Iterable[T], batch_size: int) -> Iterator[list[T]]:
+      if batch_size < 1:
+          raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+
+      def _chunk_stream() -> Iterator[list[T]]:
+          it = iter(records)
+          while True:
+              batch = list(islice(it, batch_size))
+              if not batch:
+                  break
+              yield batch
+
+      return _chunk_stream()
+tests: |
+  def test_chunks_generator_lazily_with_trailing_remainder():
+      pulled = []
+
+      def source():
+          for i in range(7):
+              pulled.append(i)
+              yield i
+
+      batches = iter_batches(source(), 3)
+      first = next(batches)
+      assert first == [0, 1, 2]
+      assert pulled == [0, 1, 2]
+      assert list(batches) == [[3, 4, 5], [6]]
+
+  def test_empty_iterable_yields_no_batches():
+      assert list(iter_batches([], 5)) == []
+
+  def test_invalid_batch_size_raises_eagerly():
+      raised = False
+      try:
+          iter_batches([1, 2, 3], 0)
+      except ValueError:
+          raised = True
+      assert raised
+explanation: Separating eager validation from an inner generator guarantees invalid batch sizes fail immediately while valid streams pull only batch_size items into memory at a time.
+---
+
+Implement `iter_batches(records: Iterable[T], batch_size: int) -> Iterator[list[T]]`.
+
+Requirements:
+
+- Raise `ValueError` immediately upon calling `iter_batches` if `batch_size < 1` (before iterating the result).
+- Accept any `Iterable[T]` including one-shot generators.
+- Lazily pull at most `batch_size` items at a time and yield `list[T]` batches, ending with a shorter final list if the stream length is not divisible by `batch_size`.
+- Yield nothing for an empty iterable.

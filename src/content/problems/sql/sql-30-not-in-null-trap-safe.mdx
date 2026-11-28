@@ -1,0 +1,80 @@
+---
+id: sql-30-not-in-null-trap-safe
+title: Fix the NOT IN NULL Trap with NOT EXISTS
+type: sql
+difficulty: intermediate
+module: sql-in-depth
+tags:
+  - nulls
+  - anti-join
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+  - nyc_taxi_zones
+prompt: 'The starter query checks verified pickups (CASE WHEN passenger_count IS NOT NULL THEN pu_location_id END) using NOT IN, which silently returns 0 rows because NULL values enter the subquery list. Rewrite the filter safely (using NOT EXISTS or filtering NULLs) to return all zones in nyc_taxi_zones that had zero verified pickups: location_id, borough, and zone, ordered by location_id ascending.'
+starterCode: |
+  WITH verified_pickups AS (
+    SELECT
+      CASE
+        WHEN passenger_count IS NOT NULL THEN pu_location_id
+      END AS verified_pu_id
+    FROM nyc_yellow_taxi
+  )
+  SELECT
+    z.location_id,
+    z.borough,
+    z.zone
+  FROM nyc_taxi_zones z
+  WHERE z.location_id NOT IN (
+    SELECT verified_pu_id FROM verified_pickups
+  )
+  ORDER BY z.location_id ASC;
+hints:
+  - 'In SQL three-valued logic, x NOT IN (1, NULL) evaluates to UNKNOWN, never TRUE, causing 0 rows to pass.'
+  - 'Replace the NOT IN filter with WHERE NOT EXISTS (SELECT 1 FROM verified_pickups v WHERE v.verified_pu_id = z.location_id).'
+  - 'Alternatively, add WHERE verified_pu_id IS NOT NULL inside the NOT IN subquery, though NOT EXISTS is safer by default.'
+expectedQuery: |
+  WITH verified_pickups AS (
+    SELECT
+      CASE
+        WHEN passenger_count IS NOT NULL THEN pu_location_id
+      END AS verified_pu_id
+    FROM nyc_yellow_taxi
+  )
+  SELECT
+    z.location_id,
+    z.borough,
+    z.zone
+  FROM nyc_taxi_zones z
+  WHERE NOT EXISTS (
+    SELECT 1
+    FROM verified_pickups v
+    WHERE v.verified_pu_id = z.location_id
+  )
+  ORDER BY z.location_id ASC;
+orderByMatters: true
+solution: |
+  WITH verified_pickups AS (
+    SELECT
+      CASE
+        WHEN passenger_count IS NOT NULL THEN pu_location_id
+      END AS verified_pu_id
+    FROM nyc_yellow_taxi
+  )
+  SELECT
+    z.location_id,
+    z.borough,
+    z.zone
+  FROM nyc_taxi_zones z
+  WHERE NOT EXISTS (
+    SELECT 1
+    FROM verified_pickups v
+    WHERE v.verified_pu_id = z.location_id
+  )
+  ORDER BY z.location_id ASC;
+explanation: Because x NOT IN (..., NULL) expands to x != a AND x != NULL (which is UNKNOWN), a single NULL wipes out the entire result set; NOT EXISTS avoids three-valued NULL traps completely.
+---
+
+The starter query defines a `verified_pickups` CTE that yields `pu_location_id` when `passenger_count IS NOT NULL` and `NULL` otherwise. Because `NOT IN` encounters `NULL`s in the subquery list, it returns **0 rows**.
+
+Fix the query so it reliably returns every zone (`location_id`, `borough`, `zone`) in `nyc_taxi_zones` that never had a verified (`passenger_count IS NOT NULL`) pickup, ordered by `location_id` ascending.

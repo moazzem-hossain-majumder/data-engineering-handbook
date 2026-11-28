@@ -1,0 +1,85 @@
+---
+id: py-21-quake-pandas-depth-buckets
+title: Bucket Earthquakes by Focal Depth Band with Pandas
+type: python
+difficulty: intermediate
+module: python-for-data
+tags:
+  - pandas
+  - binning
+  - earthquakes
+  - parquet
+datasets:
+  - usgs_earthquakes
+prompt: Implement depth_bucket_stats(parquet_path) using pandas to classify earthquakes into shallow (< 70 km), intermediate (70 to < 300 km), and deep (>= 300 km) bands and return event counts and magnitude summaries.
+starterCode: |
+  import pandas as pd
+
+
+  def depth_bucket_stats(parquet_path: str) -> dict[str, dict[str, float | int]]:
+      # Bin depth_km into shallow, intermediate, and deep bands using pd.cut
+      raise NotImplementedError
+hints:
+  - 'Use pd.cut(df["depth_km"], bins=[-float("inf"), 70.0, 300.0, float("inf")], labels=["shallow", "intermediate", "deep"], right=False) so negative shallow depths are included.'
+  - 'Pass observed=False to groupby so all three depth bands appear cleanly.'
+  - 'Return event_count (int), avg_magnitude (round to 2 decimals), and max_magnitude (round to 2 decimals).'
+solution: |
+  import pandas as pd
+
+
+  def depth_bucket_stats(parquet_path: str) -> dict[str, dict[str, float | int]]:
+      df = pd.read_parquet(parquet_path)
+      df = df.copy()
+      df["depth_band"] = pd.cut(
+          df["depth_km"],
+          bins=[-float("inf"), 70.0, 300.0, float("inf")],
+          labels=["shallow", "intermediate", "deep"],
+          right=False,
+      )
+      grouped = df.groupby("depth_band", observed=False).agg(
+          event_count=("magnitude", "count"),
+          avg_magnitude=("magnitude", "mean"),
+          max_magnitude=("magnitude", "max"),
+      )
+      return {
+          str(band): {
+              "event_count": int(row["event_count"]),
+              "avg_magnitude": round(float(row["avg_magnitude"]), 2),
+              "max_magnitude": round(float(row["max_magnitude"]), 2),
+          }
+          for band, row in grouped.iterrows()
+      }
+tests: |
+  import os
+
+
+  def test_depth_bucket_counts_cover_entire_catalog():
+      path = os.path.join(os.environ.get("DATA_DIR", "/data"), "usgs_earthquakes.parquet")
+      res = depth_bucket_stats(path)
+      assert set(res.keys()) == {"shallow", "intermediate", "deep"}
+      assert res["shallow"]["event_count"] == 4809
+      assert res["intermediate"]["event_count"] == 1201
+      assert res["deep"]["event_count"] == 318
+      assert sum(v["event_count"] for v in res.values()) == 6328
+
+  def test_magnitude_ranges_valid():
+      path = os.path.join(os.environ.get("DATA_DIR", "/data"), "usgs_earthquakes.parquet")
+      res = depth_bucket_stats(path)
+      for stats in res.values():
+          assert 2.5 <= stats["avg_magnitude"] <= stats["max_magnitude"] <= 9.5
+explanation: Half-open pd.cut intervals starting at -inf properly classify sub-sea-level shallow quakes with negative depth_km instead of dropping them as NaN.
+---
+
+Implement `depth_bucket_stats(parquet_path: str) -> dict[str, dict[str, float | int]]` using `pandas`.
+
+Read `/data/usgs_earthquakes.parquet` and assign each event to a `depth_band` using half-open intervals (`right=False`):
+
+- `"shallow"`: `depth_km < 70.0` (including negative depths above datum)
+- `"intermediate"`: `70.0 <= depth_km < 300.0`
+- `"deep"`: `depth_km >= 300.0`
+
+Return a dictionary keyed by `"shallow"`, `"intermediate"`, and `"deep"`, each holding:
+
+- `event_count`: `int`
+- `avg_magnitude`: mean `magnitude` rounded to 2 decimal places
+- `max_magnitude`: maximum `magnitude` rounded to 2 decimal places

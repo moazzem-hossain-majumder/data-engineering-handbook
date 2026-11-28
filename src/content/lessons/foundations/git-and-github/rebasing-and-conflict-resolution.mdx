@@ -1,0 +1,282 @@
+---
+title: Interactive Rebasing and Merge Conflict Resolution
+description: Sync feature branches cleanly onto main, squash noisy WIP commits with rebase -i, and resolve SQL conflicts without overwriting teammate changes.
+track: foundations
+module: git-and-github
+moduleNumber: 2
+order: 2
+difficulty: intermediate
+estimatedMinutes: 20
+prerequisites:
+  - branching-and-prs
+tags:
+  - git
+  - rebase
+  - merge-conflicts
+  - force-with-lease
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+While you spend two days adding a `payment_type` column and unit test on a feature branch, a teammate merges a PR on `main` adding `vendor_id` to the exact same `SELECT` list in `models/staging/stg_trips.sql`. Merging carelessly or blindly choosing "Accept Current" during conflict resolution silently deletes your teammate's column and breaks downstream marts. Knowing how to replay commits cleanly with `git rebase`, read conflict markers accurately, and push rewritten branches safely with `--force-with-lease` keeps team history linear and conflict fixes reliable.
+
+## Core idea
+
+`git merge` and `git rebase` integrate upstream changes from `main` in fundamentally different ways:
+
+- `git merge origin/main` creates a new two-parent merge commit joining your branch tip with `main`. Existing commit SHAs on your branch do not change.
+- `git rebase origin/main` temporarily lifts your branch's commits, fast-forwards your branch base to the latest tip of `origin/main`, and replays each of your commits one by one, producing brand-new commit hashes (`C1'`, `C2'`).
+
+```mermaid
+flowchart LR
+  subgraph Before["Before rebase"]
+    B_M1["main: M1"] --> B_M2["main: M2 (adds vendor_id)"]
+    B_M1 --> B_C1["feat: C1 (adds payment_type)"]
+    B_C1 --> B_C2["feat: C2 (adds test)"]
+  end
+  subgraph After["After git rebase origin/main"]
+    A_M1["main: M1"] --> A_M2["main: M2 (adds vendor_id)"]
+    A_M2 --> A_C1["feat: C1' (replayed onto M2)"]
+    A_C1 --> A_C2["feat: C2' (replayed onto C1')"]
+  end
+```
+
+Follow the golden rule of rebasing: rewrite commits ONLY on private or single-author feature branches, NEVER on shared `main` or branches other developers actively build on. Because rebasing produces new commit SHAs, a plain `git push` after rebasing an already-pushed PR branch is rejected (non-fast-forward). Always push rebased PR branches with `git push --force-with-lease` rather than `--force`: `--force-with-lease` verifies that the remote branch still points to the commit you last fetched, aborting safely if a teammate pushed another commit in the meantime.
+
+When preparing a PR for review, interactive rebase (`git rebase -i origin/main`) lets you tidy local history using four core actions:
+
+- `pick`: keep the commit as-is.
+- `reword`: keep the diff, edit the commit message.
+- `squash` / `fixup`: fold a `"fix typo"` or `"lint"` commit into the preceding commit (`fixup` discards the noisy message automatically).
+- `drop`: remove an experimental debug commit entirely.
+
+Understanding conflict markers during `git rebase` prevents the most frequent conflict mistake. During `git merge`, `HEAD` is your feature branch. During `git rebase`, Git checks out `origin/main` first and replays your commits on top, so **`HEAD` is `origin/main` (upstream)** and the bottom section (`>>>>>>> feat-commit`) is **your incoming commit**. Enabling `git config --global merge.conflictStyle zdiff3` adds a third middle block showing the common ancestor before either branch edited the file, making it far easier to see whether an upstream line was added, deleted, or modified. For recurring conflict patterns on long-lived branches, `git config --global rerere.enabled true` ("reuse recorded resolution") remembers how you resolved a conflict hunk once and replays that resolution automatically if you rebase again later.
+
+## Worked example
+
+Suppose `origin/main` added `vendor_id` to `models/staging/stg_trips.sql` while your branch `feat/add-payment-type` added `payment_type` on the exact same line. Run `git rebase origin/main`, resolve the SQL conflict keeping both columns, check for stray conflict markers, and continue cleanly:
+
+```bash
+git fetch origin
+git rebase origin/main
+```
+
+Git pauses at the conflicting commit and prints:
+
+```text
+Auto-merging models/staging/stg_trips.sql
+CONFLICT (content): Merge conflict in models/staging/stg_trips.sql
+error: could not apply 6d3a910... feat(stg): add payment_type to trips model
+hint: Resolve all conflicts manually, mark them as resolved with
+hint: "git add <pathspec>", then run "git rebase --continue".
+hint: You can instead skip this commit: run "git rebase --skip".
+hint: To abort and get back to the original branch state, run "git rebase --abort".
+```
+
+Inspecting `models/staging/stg_trips.sql` shows:
+
+```sql
+SELECT
+  trip_id,
+  pickup_at,
+<<<<<<< HEAD
+  vendor_id,
+=======
+  payment_type,
+>>>>>>> 6d3a910 (feat(stg): add payment_type to trips model)
+  fare_amount
+FROM raw.yellow_trips
+```
+
+Notice that `HEAD` holds `vendor_id` (from `origin/main`), while `6d3a910` holds `payment_type` (your branch commit). Both columns belong in the staging model. Edit `models/staging/stg_trips.sql` to keep both lines and remove all three conflict marker lines (`<<<<<<< HEAD`, `=======`, and `>>>>>>> 6d3a910`):
+
+```sql
+SELECT
+  trip_id,
+  pickup_at,
+  vendor_id,
+  payment_type,
+  fare_amount
+FROM raw.yellow_trips
+```
+
+Now verify no leftover conflict markers remain anywhere, stage the resolved file, finish the rebase, and push safely:
+
+```bash
+git diff --check
+git add models/staging/stg_trips.sql
+git rebase --continue
+git push --force-with-lease origin feat/add-payment-type
+```
+
+Resulting `stdout`:
+
+```text
+Successfully rebased and updated refs/heads/feat/add-payment-type.
+To github.com:org/analytics-warehouse.git
+ + 6d3a910...a91e402 feat/add-payment-type -> feat/add-payment-type (forced update)
+```
+
+Notice that `--force-with-lease` updated the remote PR branch cleanly from `6d3a910` to `a91e402`, and if things had gone wrong mid-resolution, `git rebase --abort` would have restored your branch to its exact pre-rebase state.
+
+## Common mistakes
+
+- **Confusing `HEAD` during a rebase conflict:** Symptom: assuming `HEAD` is your own feature work and choosing "Accept Current" (`HEAD`), accidentally deleting your new `payment_type` logic or vice versa. Fix: remember that during `git rebase`, `HEAD` is the target base (`origin/main`) and the bottom labeled block is your replayed commit.
+- **Using `git push --force` instead of `--force-with-lease`:** Symptom: overwriting a teammate's hotfix commit pushed to the same PR branch 10 minutes earlier without noticing. Fix: always use `--force-with-lease` so Git aborts if the remote ref moved unexpectedly.
+- **Rebasing shared branches (`main` or multi-author release branches):** Symptom: every collaborator's local repo hits divergent commit histories and duplicate commits appear in PRs. Fix: never rebase shared branches; only rebase local or single-owner feature branches.
+- **Leaving conflict markers or trailing whitespace after conflict resolution:** Symptom: staging a partially resolved file triggers SQL parse failures in CI. Fix: always run `git diff --check` and run local tests (`pytest` or `dbt compile`) before `git rebase --continue`.
+
+## Practice
+
+In a temporary local practice directory, create two branches that modify adjacent lines in a sample `query.sql` file, run `git rebase main` on the second branch, observe the `HEAD` vs commit marker labels firsthand, verify `git diff --check` catches an unresolved marker, and finish with `git rebase --continue`. Next, tackle <a href={withBase('/problems/py-02-git-ignore-matcher/')}>Git Ignore Matcher</a> or explore the <a href={withBase('/problems/')}>Problems catalog</a>.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="git-rebasing-and-conflicts"
+  questions={[
+    {
+      id: 'q1-rebase-head-side',
+      prompt: 'During git rebase origin/main, what does the <<<<<<< HEAD block inside a conflict marker represent?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Your incoming feature-branch commit currently being replayed.',
+          explanation: 'During git merge, HEAD is your branch, whereas during git rebase, Git checks out origin/main first so HEAD is upstream main.',
+        },
+        {
+          label: 'B',
+          text: 'The upstream origin/main commit onto which your branch commits are being replayed.',
+          explanation: 'Git switches HEAD to origin/main before replaying each feature commit listed after the >>>>>>> marker.',
+        },
+        {
+          label: 'C',
+          text: 'The common ancestor commit before both branches diverged.',
+          explanation: 'The common ancestor only appears if merge.conflictStyle=diff3 is enabled under a ||||||| marker.',
+        },
+        {
+          label: 'D',
+          text: 'Lines already committed to the stash stack.',
+          explanation: 'HEAD in conflict markers always comes from the rebase target commit, never git stash.',
+        },
+      ],
+    },
+    {
+      id: 'q2-force-with-lease',
+      prompt: 'Why is git push --force-with-lease safer than git push --force after rebasing a PR branch?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'It refuses the push if someone else updated the remote branch since your last fetch, preventing silent overwrites.',
+          explanation: '--force-with-lease checks the remote ref tip against your local remote-tracking ref before overwriting.',
+        },
+        {
+          label: 'B',
+          text: 'It automatically merges remote commits without changing local SHAs.',
+          explanation: '--force-with-lease still performs a non-fast-forward update when safe; it simply guards against unseen remote changes.',
+        },
+        {
+          label: 'C',
+          text: 'It encrypts commit diffs before sending them to GitHub.',
+          explanation: 'Transport encryption is handled by SSH or HTTPS regardless of force flags.',
+        },
+        {
+          label: 'D',
+          text: 'It allows force-pushing directly onto protected main branches.',
+          explanation: 'Remote branch protection blocks force pushes regardless of whether --force or --force-with-lease is used.',
+        },
+      ],
+    },
+    {
+      id: 'q3-rebase-interactive',
+      prompt: 'Which interactive rebase action combines a small "fix lint" commit into the prior commit while discarding the "fix lint" commit message?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'pick',
+          explanation: 'pick keeps the commit separate with its original message.',
+        },
+        {
+          label: 'B',
+          text: 'drop',
+          explanation: 'drop removes both the commit message and its code changes.',
+        },
+        {
+          label: 'C',
+          text: 'fixup',
+          explanation: 'fixup folds the commit changes into the previous commit and discards the redundant commit message (unlike squash, which opens an editor to combine messages).',
+        },
+        {
+          label: 'D',
+          text: 'reword',
+          explanation: 'reword edits a commit message without merging the commit into the previous one.',
+        },
+      ],
+    },
+    {
+      id: 'q4-rebase-abort',
+      prompt: 'Halfway through resolving a tricky 6-file rebase conflict, you decide to start over safely. Which command restores the branch cleanly?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'git reset --hard HEAD~6',
+          explanation: 'Resetting during an in-progress rebase leaves rebase state metadata in .git/rebase-merge and discards unapplied steps.',
+        },
+        {
+          label: 'B',
+          text: 'git rebase --skip',
+          explanation: '--skip discards the entire current conflicting commit rather than cancelling the rebase.',
+        },
+        {
+          label: 'C',
+          text: 'rm -rf .git/hooks',
+          explanation: 'Hooks are unrelated to an active rebase state directory.',
+        },
+        {
+          label: 'D',
+          text: 'git rebase --abort',
+          explanation: 'git rebase --abort cancels the rebase cleanly and restores your branch pointer and working tree to before the rebase started.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (HEAD is origin/main during rebase), 2-A (--force-with-lease prevents overwriting unseen remote commits), 3-C (fixup
+    folds changes and drops the extra message), 4-D (git rebase --abort restores pre-rebase state).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Git Reference: git-rebase',
+      url: 'https://git-scm.com/docs/git-rebase',
+      note: 'Complete documentation for interactive rebase (-i), --continue, --abort, and conflict handling.',
+    },
+    {
+      title: 'Pro Git Book: Rebasing and the Perils of Rebasing',
+      url: 'https://git-scm.com/book/en/v2/Git-Branching-Rebasing',
+      note: 'Explains why public shared commits must never be rebased.',
+    },
+    {
+      title: 'josephmachado/data_engineering_best_practices',
+      url: 'https://github.com/josephmachado/data_engineering_best_practices',
+      note: 'Team collaboration workflows for clean SQL and pipeline codebases.',
+    },
+  ]}
+/>

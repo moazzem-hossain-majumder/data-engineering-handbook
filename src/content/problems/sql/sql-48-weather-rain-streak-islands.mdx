@@ -1,0 +1,100 @@
+---
+id: sql-48-weather-rain-streak-islands
+title: Consecutive Rainy-Day Islands by City
+type: sql
+difficulty: advanced
+module: sql-in-depth
+tags:
+  - gaps-and-islands
+  - window-functions
+  - weather
+datasets:
+  - open_meteo_weather
+prompt: 'Find all consecutive rainy-day streaks (precip_mm > 0.0) lasting at least 5 days in open_meteo_weather using the date-minus-ROW_NUMBER() islands technique. Return city, streak_start, streak_end, streak_days, and total_precip_mm (ROUND(SUM(precip_mm), 2)), ordered by streak_days DESC, city ASC, streak_start ASC.'
+starterCode: |
+  WITH rainy_days AS (
+    SELECT
+      city,
+      obs_date,
+      precip_mm,
+      ROW_NUMBER() OVER (PARTITION BY city ORDER BY obs_date ASC) AS rn
+    FROM open_meteo_weather
+    WHERE precip_mm > 0.0
+  )
+  -- Group by city and obs_date - CAST(rn AS INT), filter COUNT(*) >= 5
+  SELECT * FROM rainy_days LIMIT 10;
+hints:
+  - 'Subtract CAST(rn AS INT) days from obs_date: consecutive rainy dates shift back to the exact same anchor date (island_key).'
+  - 'Group by city and island_key, computing MIN(obs_date) AS streak_start, MAX(obs_date) AS streak_end, COUNT(*) AS streak_days, and ROUND(SUM(precip_mm), 2) AS total_precip_mm.'
+  - 'Filter HAVING COUNT(*) >= 5 and order by streak_days DESC, city ASC, streak_start ASC.'
+expectedQuery: |
+  WITH rainy_days AS (
+    SELECT
+      city,
+      obs_date,
+      precip_mm,
+      ROW_NUMBER() OVER (PARTITION BY city ORDER BY obs_date ASC) AS rn
+    FROM open_meteo_weather
+    WHERE precip_mm > 0.0
+  ),
+  islands AS (
+    SELECT
+      city,
+      obs_date - CAST(rn AS INT) AS island_key,
+      obs_date,
+      precip_mm
+    FROM rainy_days
+  )
+  SELECT
+    city,
+    MIN(obs_date) AS streak_start,
+    MAX(obs_date) AS streak_end,
+    COUNT(*) AS streak_days,
+    ROUND(SUM(precip_mm), 2) AS total_precip_mm
+  FROM islands
+  GROUP BY city, island_key
+  HAVING COUNT(*) >= 5
+  ORDER BY streak_days DESC, city ASC, streak_start ASC;
+orderByMatters: true
+solution: |
+  WITH rainy_days AS (
+    SELECT
+      city,
+      obs_date,
+      precip_mm,
+      ROW_NUMBER() OVER (PARTITION BY city ORDER BY obs_date ASC) AS rn
+    FROM open_meteo_weather
+    WHERE precip_mm > 0.0
+  ),
+  islands AS (
+    SELECT
+      city,
+      obs_date - CAST(rn AS INT) AS island_key,
+      obs_date,
+      precip_mm
+    FROM rainy_days
+  )
+  SELECT
+    city,
+    MIN(obs_date) AS streak_start,
+    MAX(obs_date) AS streak_end,
+    COUNT(*) AS streak_days,
+    ROUND(SUM(precip_mm), 2) AS total_precip_mm
+  FROM islands
+  GROUP BY city, island_key
+  HAVING COUNT(*) >= 5
+  ORDER BY streak_days DESC, city ASC, streak_start ASC;
+explanation: When both obs_date and ROW_NUMBER() increment by 1 across consecutive days, obs_date - rn stays constant for the whole streak and jumps whenever a dry gap occurs.
+---
+
+Identify consecutive rainy-day streaks (`precip_mm > 0.0`) lasting at least 5 days for each city in `open_meteo_weather` using the `obs_date - CAST(ROW_NUMBER() OVER (...) AS INT)` gaps-and-islands pattern.
+
+Return streaks with `COUNT(*) >= 5`:
+
+- `city`
+- `streak_start`
+- `streak_end`
+- `streak_days`
+- `total_precip_mm` (`ROUND(SUM(precip_mm), 2)`)
+
+Order by `streak_days DESC, city ASC, streak_start ASC`.

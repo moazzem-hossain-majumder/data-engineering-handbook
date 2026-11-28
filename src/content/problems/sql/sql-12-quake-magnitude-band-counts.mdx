@@ -1,0 +1,64 @@
+---
+id: sql-12-quake-magnitude-band-counts
+title: Bucket Earthquakes into Magnitude Bands
+type: sql
+difficulty: beginner
+module: sql-in-depth
+tags:
+  - case
+  - aggregation
+  - earthquakes
+datasets:
+  - usgs_earthquakes
+prompt: 'Classify earthquakes in usgs_earthquakes into mag_band using CASE: Minor (<4.0), Light (4.0-4.9), Moderate (5.0-5.9), and Strong (6.0+). Return mag_band, quake_count, and avg_depth_km (rounded to 2 decimals), ordered by quake_count descending then mag_band ascending.'
+starterCode: |
+  SELECT
+    CASE
+      WHEN magnitude < 4.0 THEN 'Minor (<4.0)'
+      -- Add remaining magnitude bands
+    END AS mag_band,
+    COUNT(*) AS quake_count
+  FROM usgs_earthquakes
+  GROUP BY 1;
+hints:
+  - "Ordered WHEN clauses stop at the first match: < 4.0, < 5.0, < 6.0, ELSE 'Strong (6.0+)'."
+  - 'Include ROUND(AVG(depth_km), 2) AS avg_depth_km.'
+  - 'Order by quake_count DESC, mag_band ASC.'
+expectedQuery: |
+  SELECT
+    CASE
+      WHEN magnitude < 4.0 THEN 'Minor (<4.0)'
+      WHEN magnitude < 5.0 THEN 'Light (4.0-4.9)'
+      WHEN magnitude < 6.0 THEN 'Moderate (5.0-5.9)'
+      ELSE 'Strong (6.0+)'
+    END AS mag_band,
+    COUNT(*) AS quake_count,
+    ROUND(AVG(depth_km), 2) AS avg_depth_km
+  FROM usgs_earthquakes
+  GROUP BY 1
+  ORDER BY quake_count DESC, mag_band ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    CASE
+      WHEN magnitude < 4.0 THEN 'Minor (<4.0)'
+      WHEN magnitude < 5.0 THEN 'Light (4.0-4.9)'
+      WHEN magnitude < 6.0 THEN 'Moderate (5.0-5.9)'
+      ELSE 'Strong (6.0+)'
+    END AS mag_band,
+    COUNT(*) AS quake_count,
+    ROUND(AVG(depth_km), 2) AS avg_depth_km
+  FROM usgs_earthquakes
+  GROUP BY 1
+  ORDER BY quake_count DESC, mag_band ASC;
+explanation: Sequential WHEN conditions evaluate top-down, cleanly partitioning continuous floating-point magnitudes into non-overlapping labels with no boundary gaps.
+---
+
+Bucket every event in `usgs_earthquakes` into `mag_band` using `CASE`:
+
+- `magnitude < 4.0`: `'Minor (<4.0)'`
+- `magnitude >= 4.0 AND magnitude < 5.0`: `'Light (4.0-4.9)'`
+- `magnitude >= 5.0 AND magnitude < 6.0`: `'Moderate (5.0-5.9)'`
+- `magnitude >= 6.0`: `'Strong (6.0+)'`
+
+Return `mag_band`, `quake_count`, and `avg_depth_km` (`ROUND(AVG(depth_km), 2)`), ordered by `quake_count` descending then `mag_band` ascending.

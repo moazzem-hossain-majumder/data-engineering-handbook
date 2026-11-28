@@ -1,0 +1,63 @@
+---
+id: sql-15-taxi-grouping-sets-vendor-pay
+title: Multi-Level Subtotals with GROUPING SETS
+type: sql
+difficulty: intermediate
+module: sql-in-depth
+tags:
+  - grouping-sets
+  - aggregation
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+prompt: 'Use GROUPING SETS ((vendor_id, payment_type), (vendor_id), ()) on nyc_yellow_taxi to compute trip_count and total_revenue (ROUND(SUM(total_amount), 2)) across vendor-payment pairs, vendor subtotals, and the grand total. Order by vendor_id ascending NULLS LAST, payment_type ascending NULLS LAST.'
+starterCode: |
+  SELECT
+    vendor_id,
+    payment_type,
+    COUNT(*) AS trip_count,
+    ROUND(SUM(total_amount), 2) AS total_revenue
+  FROM nyc_yellow_taxi
+  -- Replace GROUP BY with GROUPING SETS ((vendor_id, payment_type), (vendor_id), ())
+  GROUP BY vendor_id, payment_type;
+hints:
+  - 'Replace the GROUP BY list with GROUP BY GROUPING SETS ((vendor_id, payment_type), (vendor_id), ()).'
+  - 'The empty tuple () produces the single grand-total row with NULL in both grouping columns.'
+  - 'Use ORDER BY vendor_id ASC NULLS LAST, payment_type ASC NULLS LAST so subtotal and grand-total rows appear predictably.'
+expectedQuery: |
+  SELECT
+    vendor_id,
+    payment_type,
+    COUNT(*) AS trip_count,
+    ROUND(SUM(total_amount), 2) AS total_revenue
+  FROM nyc_yellow_taxi
+  GROUP BY GROUPING SETS (
+    (vendor_id, payment_type),
+    (vendor_id),
+    ()
+  )
+  ORDER BY vendor_id ASC NULLS LAST, payment_type ASC NULLS LAST;
+orderByMatters: true
+solution: |
+  SELECT
+    vendor_id,
+    payment_type,
+    COUNT(*) AS trip_count,
+    ROUND(SUM(total_amount), 2) AS total_revenue
+  FROM nyc_yellow_taxi
+  GROUP BY GROUPING SETS (
+    (vendor_id, payment_type),
+    (vendor_id),
+    ()
+  )
+  ORDER BY vendor_id ASC NULLS LAST, payment_type ASC NULLS LAST;
+explanation: GROUPING SETS computes detail rows, vendor subtotals, and the grand total in a single table scan instead of three separate UNION ALL queries.
+---
+
+Use `GROUPING SETS` on `nyc_yellow_taxi` to produce three levels of aggregation in one query:
+
+1. `(vendor_id, payment_type)` detail rows
+2. `(vendor_id)` subtotals
+3. `()` grand total
+
+Return `vendor_id`, `payment_type`, `trip_count`, and `total_revenue` (`ROUND(SUM(total_amount), 2)`), ordered by `vendor_id ASC NULLS LAST, payment_type ASC NULLS LAST`.

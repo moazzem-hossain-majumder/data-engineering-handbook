@@ -1,0 +1,62 @@
+---
+id: sql-42-weather-7day-moving-avg
+title: 7-Day Trailing Moving Average Max Temperature
+type: sql
+difficulty: intermediate
+module: sql-in-depth
+tags:
+  - window-functions
+  - moving-average
+  - weather
+datasets:
+  - open_meteo_weather
+prompt: 'Compute a trailing 7-day moving average of temp_max_c per city in open_meteo_weather using AVG(temp_max_c) OVER (PARTITION BY city ORDER BY obs_date ASC ROWS BETWEEN 6 PRECEDING AND CURRENT ROW), rounded to 2 decimals. Return city, obs_date, temp_max_c, and ma7_temp_max_c, ordered by city ascending then obs_date ascending.'
+starterCode: |
+  SELECT
+    city,
+    obs_date,
+    temp_max_c
+  FROM open_meteo_weather
+  -- Add ma7_temp_max_c with ROWS BETWEEN 6 PRECEDING AND CURRENT ROW
+  ORDER BY city ASC, obs_date ASC;
+hints:
+  - 'A 7-day trailing frame includes the current row plus the 6 preceding rows: ROWS BETWEEN 6 PRECEDING AND CURRENT ROW.'
+  - 'Partition by city and order by obs_date ASC.'
+  - 'Round the moving average to 2 decimals with ROUND(..., 2) AS ma7_temp_max_c.'
+expectedQuery: |
+  SELECT
+    city,
+    obs_date,
+    temp_max_c,
+    ROUND(
+      AVG(temp_max_c) OVER (
+        PARTITION BY city
+        ORDER BY obs_date ASC
+        ROWS BETWEEN 6 PRECEDING AND CURRENT ROW
+      ),
+      2
+    ) AS ma7_temp_max_c
+  FROM open_meteo_weather
+  ORDER BY city ASC, obs_date ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    city,
+    obs_date,
+    temp_max_c,
+    ROUND(
+      AVG(temp_max_c) OVER (
+        PARTITION BY city
+        ORDER BY obs_date ASC
+        ROWS BETWEEN 6 PRECEDING AND CURRENT ROW
+      ),
+      2
+    ) AS ma7_temp_max_c
+  FROM open_meteo_weather
+  ORDER BY city ASC, obs_date ASC;
+explanation: ROWS BETWEEN 6 PRECEDING AND CURRENT ROW averages up to 7 consecutive daily observations (current day plus 6 prior days) within each city series.
+---
+
+Smooth daily maximum temperature fluctuations in `open_meteo_weather` with a trailing 7-day moving average (`ROWS BETWEEN 6 PRECEDING AND CURRENT ROW`) partitioned by `city` and ordered by `obs_date` ascending.
+
+Return `city`, `obs_date`, `temp_max_c`, and `ma7_temp_max_c` (`ROUND(..., 2)`), ordered by `city` ascending then `obs_date` ascending.

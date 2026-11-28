@@ -1,0 +1,124 @@
+---
+id: sql-23-cte-multi-hop-zone-outliers
+title: High-Fare Outlier Zones vs Borough Baseline
+type: sql
+difficulty: advanced
+module: sql-in-depth
+tags:
+  - cte
+  - joins
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+  - nyc_taxi_zones
+prompt: "Using multi-stage CTEs: (1) compute per-pickup-zone trip_count and zone_avg_fare for zones with >= 20 trips; (2) join nyc_taxi_zones excluding Unknown and N/A boroughs and compute each borough's unweighted average of those qualifying zone_avg_fare values (borough_avg_fare); (3) return outlier zones where zone_avg_fare > 1.5 * borough_avg_fare with location_id, borough, zone, trip_count, zone_avg_fare (rounded to 2 decimals), and borough_avg_fare (rounded to 2 decimals), ordered by zone_avg_fare descending then location_id ascending."
+starterCode: |
+  WITH zone_stats AS (
+    SELECT
+      pu_location_id AS location_id,
+      COUNT(*) AS trip_count,
+      AVG(fare_amount) AS raw_zone_avg_fare
+    FROM nyc_yellow_taxi
+    GROUP BY pu_location_id
+    HAVING COUNT(*) >= 20
+  )
+  -- Join nyc_taxi_zones (excluding 'Unknown', 'N/A'), compute borough_avg_fare, and filter zone_avg_fare > 1.5 * borough_avg_fare
+  SELECT * FROM zone_stats LIMIT 10;
+hints:
+  - "In a second CTE enriched_zones, join zone_stats to nyc_taxi_zones on location_id and filter z.borough NOT IN ('Unknown', 'N/A')."
+  - 'In a third CTE borough_baselines, group enriched_zones by borough and compute AVG(raw_zone_avg_fare) AS raw_borough_avg_fare.'
+  - 'Join enriched_zones to borough_baselines on borough, filter e.raw_zone_avg_fare > 1.5 * b.raw_borough_avg_fare, and round both averages to 2 decimals in the final SELECT.'
+expectedQuery: |
+  WITH zone_stats AS (
+    SELECT
+      pu_location_id AS location_id,
+      COUNT(*) AS trip_count,
+      AVG(fare_amount) AS raw_zone_avg_fare
+    FROM nyc_yellow_taxi
+    GROUP BY pu_location_id
+    HAVING COUNT(*) >= 20
+  ),
+  enriched_zones AS (
+    SELECT
+      z.location_id,
+      z.borough,
+      z.zone,
+      zs.trip_count,
+      zs.raw_zone_avg_fare
+    FROM zone_stats zs
+    JOIN nyc_taxi_zones z
+      ON zs.location_id = z.location_id
+    WHERE z.borough NOT IN ('Unknown', 'N/A')
+  ),
+  borough_baselines AS (
+    SELECT
+      borough,
+      AVG(raw_zone_avg_fare) AS raw_borough_avg_fare
+    FROM enriched_zones
+    GROUP BY borough
+  )
+  SELECT
+    e.location_id,
+    e.borough,
+    e.zone,
+    e.trip_count,
+    ROUND(e.raw_zone_avg_fare, 2) AS zone_avg_fare,
+    ROUND(b.raw_borough_avg_fare, 2) AS borough_avg_fare
+  FROM enriched_zones e
+  JOIN borough_baselines b
+    ON e.borough = b.borough
+  WHERE e.raw_zone_avg_fare > 1.5 * b.raw_borough_avg_fare
+  ORDER BY zone_avg_fare DESC, e.location_id ASC;
+orderByMatters: true
+solution: |
+  WITH zone_stats AS (
+    SELECT
+      pu_location_id AS location_id,
+      COUNT(*) AS trip_count,
+      AVG(fare_amount) AS raw_zone_avg_fare
+    FROM nyc_yellow_taxi
+    GROUP BY pu_location_id
+    HAVING COUNT(*) >= 20
+  ),
+  enriched_zones AS (
+    SELECT
+      z.location_id,
+      z.borough,
+      z.zone,
+      zs.trip_count,
+      zs.raw_zone_avg_fare
+    FROM zone_stats zs
+    JOIN nyc_taxi_zones z
+      ON zs.location_id = z.location_id
+    WHERE z.borough NOT IN ('Unknown', 'N/A')
+  ),
+  borough_baselines AS (
+    SELECT
+      borough,
+      AVG(raw_zone_avg_fare) AS raw_borough_avg_fare
+    FROM enriched_zones
+    GROUP BY borough
+  )
+  SELECT
+    e.location_id,
+    e.borough,
+    e.zone,
+    e.trip_count,
+    ROUND(e.raw_zone_avg_fare, 2) AS zone_avg_fare,
+    ROUND(b.raw_borough_avg_fare, 2) AS borough_avg_fare
+  FROM enriched_zones e
+  JOIN borough_baselines b
+    ON e.borough = b.borough
+  WHERE e.raw_zone_avg_fare > 1.5 * b.raw_borough_avg_fare
+  ORDER BY zone_avg_fare DESC, e.location_id ASC;
+explanation: Multi-stage CTEs step cleanly from trip grain to zone grain to borough baseline before comparing each zone against its borough peers.
+---
+
+Identify pickup zones whose average fare exceeds their borough baseline by more than 50%:
+
+1. Aggregate `nyc_yellow_taxi` by `pu_location_id` for zones with `COUNT(*) >= 20` to compute `trip_count` and raw `AVG(fare_amount)`.
+2. Join `nyc_taxi_zones` and exclude `borough IN ('Unknown', 'N/A')`.
+3. Compute each borough's unweighted mean across those qualifying zone averages (`AVG(zone_avg_fare)`).
+4. Return zones where `zone_avg_fare > 1.5 * borough_avg_fare`.
+
+Output `location_id`, `borough`, `zone`, `trip_count`, `zone_avg_fare` (`ROUND(..., 2)`), and `borough_avg_fare` (`ROUND(..., 2)`), ordered by `zone_avg_fare` descending then `location_id` ascending.

@@ -1,0 +1,100 @@
+---
+id: py-09-streaming-csv-filter
+title: Stream and Filter Large CSV Files with Generators
+type: python
+difficulty: beginner
+module: python-for-data
+tags:
+  - generators
+  - csv
+  - streaming
+  - memory
+prompt: Implement a generator function stream_filtered_csv(csv_path, min_amount, allowed_statuses) that reads CSV rows lazily and yields matching rows with amount converted to float.
+starterCode: |
+  import csv
+  import math
+  from pathlib import Path
+  from typing import Iterator
+
+
+  def stream_filtered_csv(
+      csv_path: str | Path,
+      min_amount: float,
+      allowed_statuses: set[str],
+  ) -> Iterator[dict[str, object]]:
+      # Open csv_path with csv.DictReader and yield matching rows one at a time
+      raise NotImplementedError
+hints:
+  - 'Use with open(csv_path, mode="r", encoding="utf-8", newline="") as fh: and csv.DictReader(fh).'
+  - 'Strip row["status"] before testing membership in allowed_statuses.'
+  - 'Parse row["amount"] inside try/except ValueError and check math.isfinite(amt) and amt >= min_amount before yielding.'
+solution: |
+  import csv
+  import math
+  from pathlib import Path
+  from typing import Iterator
+
+
+  def stream_filtered_csv(
+      csv_path: str | Path,
+      min_amount: float,
+      allowed_statuses: set[str],
+  ) -> Iterator[dict[str, object]]:
+      with open(csv_path, mode="r", encoding="utf-8", newline="") as fh:
+          reader = csv.DictReader(fh)
+          for row in reader:
+              status = (row.get("status") or "").strip()
+              if status not in allowed_statuses:
+                  continue
+              raw_amount = (row.get("amount") or "").strip()
+              try:
+                  amount = float(raw_amount)
+              except ValueError:
+                  continue
+              if not math.isfinite(amount) or amount < min_amount:
+                  continue
+              cleaned: dict[str, object] = dict(row)
+              cleaned["status"] = status
+              cleaned["amount"] = amount
+              yield cleaned
+tests: |
+  import inspect
+  import tempfile
+  from pathlib import Path
+
+
+  def test_streams_and_filters_csv_lazily():
+      assert inspect.isgeneratorfunction(stream_filtered_csv)
+      csv_text = (
+          "id,status,amount\n"
+          "1, paid ,25.50\n"
+          "2,failed,99.00\n"
+          "3,paid,9.99\n"
+          "4,settled,bad\n"
+          "5,settled,100\n"
+      )
+      with tempfile.TemporaryDirectory() as tmpdir:
+          path = Path(tmpdir) / "tx.csv"
+          path.write_text(csv_text, encoding="utf-8")
+          gen = stream_filtered_csv(path, 20.0, {"paid", "settled"})
+          first = next(gen)
+          assert first == {"id": "1", "status": "paid", "amount": 25.5}
+          rest = list(gen)
+          assert rest == [{"id": "5", "status": "settled", "amount": 100.0}]
+
+  def test_handles_empty_csv():
+      with tempfile.TemporaryDirectory() as tmpdir:
+          path = Path(tmpdir) / "empty.csv"
+          path.write_text("id,status,amount\n", encoding="utf-8")
+          assert list(stream_filtered_csv(path, 0.0, {"paid"})) == []
+explanation: Returning a generator over csv.DictReader keeps memory usage O(1) regardless of file size because rows are parsed and discarded one at a time.
+---
+
+Implement the generator function `stream_filtered_csv(csv_path: str | Path, min_amount: float, allowed_statuses: set[str]) -> Iterator[dict[str, object]]`.
+
+Requirements:
+
+- Stream `csv_path` using `csv.DictReader` and `yield` matching records one row at a time (do not materialize the full CSV into a list).
+- Strip whitespace from `status`; skip any row whose status is not in `allowed_statuses`.
+- Parse `amount` as a finite `float`; skip rows with missing, non-numeric, or non-finite amounts, or where `amount < min_amount`.
+- Yield a dictionary copy with `"status"` stripped and `"amount"` converted to `float`.

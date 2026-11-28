@@ -1,0 +1,86 @@
+---
+id: py-24-schema-drift-detector
+title: Detect Breaking vs Additive Schema Drift
+type: python
+difficulty: advanced
+module: python-for-data
+tags:
+  - schema-drift
+  - data-contracts
+  - typing
+  - validation
+prompt: Implement detect_schema_drift(expected, observed) to classify missing columns, added columns, and type changes, marking drift as breaking when columns disappear or types change.
+starterCode: |
+  def detect_schema_drift(
+      expected: dict[str, str],
+      observed: dict[str, str],
+  ) -> dict[str, object]:
+      # Compare expected vs observed column-to-type mappings and classify breaking changes
+      raise NotImplementedError
+hints:
+  - 'Normalize type names with .strip().lower() before comparing so case differences do not raise false alarms.'
+  - 'Compute sorted missing_columns (expected - observed) and sorted added_columns (observed - expected).'
+  - 'Set is_breaking = bool(missing_columns or type_changes); purely additive columns are backward compatible.'
+solution: |
+  def detect_schema_drift(
+      expected: dict[str, str],
+      observed: dict[str, str],
+  ) -> dict[str, object]:
+      missing_columns = sorted(col for col in expected if col not in observed)
+      added_columns = sorted(col for col in observed if col not in expected)
+
+      type_changes: dict[str, dict[str, str]] = {}
+      for col in sorted(set(expected) & set(observed)):
+          exp_type = expected[col].strip().lower()
+          obs_type = observed[col].strip().lower()
+          if exp_type != obs_type:
+              type_changes[col] = {"expected": exp_type, "observed": obs_type}
+
+      return {
+          "missing_columns": missing_columns,
+          "added_columns": added_columns,
+          "type_changes": type_changes,
+          "is_breaking": bool(missing_columns or type_changes),
+      }
+tests: |
+  def test_additive_only_drift_is_non_breaking():
+      expected = {"order_id": "VARCHAR", "amount": "double"}
+      observed = {"order_id": "varchar", "amount": "DOUBLE", "promo_code": "varchar"}
+      report = detect_schema_drift(expected, observed)
+      assert report == {
+          "missing_columns": [],
+          "added_columns": ["promo_code"],
+          "type_changes": {},
+          "is_breaking": False,
+      }
+
+  def test_missing_and_type_changed_columns_are_breaking():
+      expected = {"id": "int", "price": "float", "legacy_flag": "bool"}
+      observed = {"id": "int", "price": "varchar", "extra": "int"}
+      report = detect_schema_drift(expected, observed)
+      assert report["missing_columns"] == ["legacy_flag"]
+      assert report["added_columns"] == ["extra"]
+      assert report["type_changes"] == {"price": {"expected": "float", "observed": "varchar"}}
+      assert report["is_breaking"] is True
+
+  def test_identical_schemas_produce_clean_report():
+      schema = {"a": "int", "b": "str"}
+      assert detect_schema_drift(schema, dict(schema)) == {
+          "missing_columns": [],
+          "added_columns": [],
+          "type_changes": {},
+          "is_breaking": False,
+      }
+explanation: Separating backward-compatible additive columns from breaking removals or type changes lets ingestion jobs alert appropriately instead of failing unnecessarily on new upstream attributes.
+---
+
+Implement `detect_schema_drift(expected: dict[str, str], observed: dict[str, str]) -> dict[str, object]`.
+
+Requirements:
+
+- Normalize type strings using `.strip().lower()` before comparing.
+- Return a dictionary with:
+  - `"missing_columns"`: sorted list of columns present in `expected` but missing in `observed`
+  - `"added_columns"`: sorted list of columns present in `observed` but missing in `expected`
+  - `"type_changes"`: dictionary mapping each shared column whose normalized type differs to `{"expected": ..., "observed": ...}`
+  - `"is_breaking"`: `True` if `missing_columns` or `type_changes` is non-empty, `False` otherwise

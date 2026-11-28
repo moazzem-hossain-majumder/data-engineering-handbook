@@ -1,0 +1,111 @@
+---
+id: py-12-cursor-pagination-collector
+title: Stream Cursor-Paginated API Responses Safely
+type: python
+difficulty: intermediate
+module: python-for-data
+tags:
+  - pagination
+  - api
+  - generators
+  - ingestion
+prompt: Implement fetch_all_cursor_pages(fetch_page, max_pages=100) to lazily yield items across cursor-paginated pages while guarding against repeated cursor loops and unbounded pagination.
+starterCode: |
+  from typing import Callable, Iterator
+
+
+  def fetch_all_cursor_pages(
+      fetch_page: Callable[[str | None], dict],
+      max_pages: int = 100,
+  ) -> Iterator[dict]:
+      # Yield items across pages returned by fetch_page(cursor)
+      raise NotImplementedError
+hints:
+  - 'Validate max_pages >= 1 eagerly before returning an inner generator.'
+  - 'Each call fetch_page(cursor) returns {"items": [...], "next_cursor": ...}; stop when next_cursor is None or "".'
+  - 'Track seen_cursors and page count; raise RuntimeError if a non-empty next_cursor repeats or if more pages remain after max_pages.'
+solution: |
+  from typing import Callable, Iterator
+
+
+  def fetch_all_cursor_pages(
+      fetch_page: Callable[[str | None], dict],
+      max_pages: int = 100,
+  ) -> Iterator[dict]:
+      if max_pages < 1:
+          raise ValueError(f"max_pages must be >= 1, got {max_pages}")
+
+      def _stream_pages() -> Iterator[dict]:
+          cursor: str | None = None
+          seen_cursors: set[str] = set()
+          pages_fetched = 0
+
+          while True:
+              page = fetch_page(cursor)
+              pages_fetched += 1
+              for item in page.get("items", []):
+                  yield item
+
+              next_cursor = page.get("next_cursor")
+              if not next_cursor:
+                  break
+              if next_cursor in seen_cursors:
+                  raise RuntimeError(f"Repeated pagination cursor detected: {next_cursor!r}")
+              if pages_fetched >= max_pages:
+                  raise RuntimeError(f"Pagination exceeded max_pages={max_pages}")
+
+              seen_cursors.add(next_cursor)
+              cursor = next_cursor
+
+      return _stream_pages()
+tests: |
+  def test_streams_all_cursor_pages_in_order():
+      pages = {
+          None: {"items": [{"id": 1}, {"id": 2}], "next_cursor": "c2"},
+          "c2": {"items": [{"id": 3}], "next_cursor": "c3"},
+          "c3": {"items": [{"id": 4}], "next_cursor": None},
+      }
+      calls = []
+
+      def fetch(cur):
+          calls.append(cur)
+          return pages[cur]
+
+      out = list(fetch_all_cursor_pages(fetch))
+      assert out == [{"id": 1}, {"id": 2}, {"id": 3}, {"id": 4}]
+      assert calls == [None, "c2", "c3"]
+
+  def test_detects_cursor_cycle():
+      def bad_fetch(cur):
+          return {"items": [{"id": 1}], "next_cursor": "loop" if cur is None else "loop"}
+
+      raised = False
+      try:
+          list(fetch_all_cursor_pages(bad_fetch))
+      except RuntimeError:
+          raised = True
+      assert raised
+
+  def test_enforces_max_pages_guard():
+      def infinite_fetch(cur):
+          n = 1 if cur is None else int(cur) + 1
+          return {"items": [{"page": n}], "next_cursor": str(n)}
+
+      raised = False
+      try:
+          list(fetch_all_cursor_pages(infinite_fetch, max_pages=3))
+      except RuntimeError:
+          raised = True
+      assert raised
+explanation: Tracking seen cursors and bounding page iterations prevents broken upstream APIs from trapping batch ingestion workers in infinite loops.
+---
+
+Implement `fetch_all_cursor_pages(fetch_page: Callable[[str | None], dict], max_pages: int = 100) -> Iterator[dict]`.
+
+Requirements:
+
+- Validate `max_pages >= 1` eagerly (raising `ValueError`).
+- Start with `cursor = None` and call `fetch_page(cursor)`, expecting a dict with `"items"` (list of dicts) and `"next_cursor"` (`str | None`).
+- Yield each item from `"items"` lazily.
+- Stop cleanly when `"next_cursor"` is `None` or `""`.
+- Raise `RuntimeError` if a non-empty `next_cursor` repeats a previously returned cursor or if another page cursor remains after reaching `max_pages`.

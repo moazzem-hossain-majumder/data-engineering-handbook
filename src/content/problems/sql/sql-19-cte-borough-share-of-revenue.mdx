@@ -1,0 +1,87 @@
+---
+id: sql-19-cte-borough-share-of-revenue
+title: Pickup Borough Share of Total Revenue
+type: sql
+difficulty: intermediate
+module: sql-in-depth
+tags:
+  - cte
+  - joins
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+  - nyc_taxi_zones
+prompt: "Use CTEs joining nyc_yellow_taxi and nyc_taxi_zones on pu_location_id = location_id (excluding Unknown and N/A boroughs) to compute each borough's revenue and percentage share of revenue across those named boroughs. Return borough, borough_revenue (rounded to 2 decimals), and revenue_share_pct (rounded to 2 decimals), ordered by borough_revenue descending then borough ascending."
+starterCode: |
+  WITH borough_totals AS (
+    SELECT
+      z.borough,
+      SUM(t.total_amount) AS raw_revenue
+    FROM nyc_yellow_taxi t
+    JOIN nyc_taxi_zones z
+      ON t.pu_location_id = z.location_id
+    WHERE z.borough NOT IN ('Unknown', 'N/A')
+    GROUP BY z.borough
+  )
+  -- Add grand_total CTE and compute revenue_share_pct
+  SELECT borough, ROUND(raw_revenue, 2) AS borough_revenue FROM borough_totals;
+hints:
+  - 'Add a second CTE grand_total AS (SELECT SUM(raw_revenue) AS total_rev FROM borough_totals).'
+  - 'CROSS JOIN grand_total and compute ROUND(100.0 * b.raw_revenue / g.total_rev, 2) AS revenue_share_pct.'
+  - 'Round raw_revenue only in the final SELECT so the denominator sums unrounded borough totals.'
+expectedQuery: |
+  WITH borough_totals AS (
+    SELECT
+      z.borough,
+      SUM(t.total_amount) AS raw_revenue
+    FROM nyc_yellow_taxi t
+    JOIN nyc_taxi_zones z
+      ON t.pu_location_id = z.location_id
+    WHERE z.borough NOT IN ('Unknown', 'N/A')
+    GROUP BY z.borough
+  ),
+  grand_total AS (
+    SELECT SUM(raw_revenue) AS total_revenue
+    FROM borough_totals
+  )
+  SELECT
+    b.borough,
+    ROUND(b.raw_revenue, 2) AS borough_revenue,
+    ROUND(100.0 * b.raw_revenue / g.total_revenue, 2) AS revenue_share_pct
+  FROM borough_totals b
+  CROSS JOIN grand_total g
+  ORDER BY borough_revenue DESC, b.borough ASC;
+orderByMatters: true
+solution: |
+  WITH borough_totals AS (
+    SELECT
+      z.borough,
+      SUM(t.total_amount) AS raw_revenue
+    FROM nyc_yellow_taxi t
+    JOIN nyc_taxi_zones z
+      ON t.pu_location_id = z.location_id
+    WHERE z.borough NOT IN ('Unknown', 'N/A')
+    GROUP BY z.borough
+  ),
+  grand_total AS (
+    SELECT SUM(raw_revenue) AS total_revenue
+    FROM borough_totals
+  )
+  SELECT
+    b.borough,
+    ROUND(b.raw_revenue, 2) AS borough_revenue,
+    ROUND(100.0 * b.raw_revenue / g.total_revenue, 2) AS revenue_share_pct
+  FROM borough_totals b
+  CROSS JOIN grand_total g
+  ORDER BY borough_revenue DESC, b.borough ASC;
+explanation: Aggregating per borough in a CTE first reduces 39,478 trips down to 5 rows before computing the grand total and percentage shares.
+---
+
+Join `nyc_yellow_taxi` with `nyc_taxi_zones` on `pu_location_id = location_id`, excluding `borough IN ('Unknown', 'N/A')`.
+
+Using CTEs:
+
+1. Compute raw `SUM(total_amount)` per pickup `borough`.
+2. Sum those borough totals in a second CTE and compute each borough's share of total named-borough revenue.
+
+Return `borough`, `borough_revenue` (rounded to 2 decimals), and `revenue_share_pct` (`ROUND(100.0 * raw_revenue / total_revenue, 2)`), ordered by `borough_revenue` descending then `borough` ascending.

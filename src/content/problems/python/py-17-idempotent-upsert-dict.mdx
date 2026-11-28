@@ -1,0 +1,88 @@
+---
+id: py-17-idempotent-upsert-dict
+title: Perform Idempotent Last-Write-Wins Event Upserts
+type: python
+difficulty: intermediate
+module: python-for-data
+tags:
+  - idempotency
+  - deduplication
+  - upsert
+  - ingestion
+prompt: Implement upsert_events(store, incoming, key_field="id", updated_field="updated_at") so replaying identical or stale batches leaves target state unchanged and returns insert/update/skip counts.
+starterCode: |
+  def upsert_events(
+      store: dict[str, dict],
+      incoming: list[dict],
+      key_field: str = "id",
+      updated_field: str = "updated_at",
+  ) -> dict[str, int]:
+      # Insert new keys, update only if rec[updated_field] > existing[updated_field], skip older/equal
+      raise NotImplementedError
+hints:
+  - 'Use str(rec[key_field]) as the key in store and store dict(rec) copies so external mutations do not corrupt state.'
+  - 'When key already exists, update only when rec[updated_field] > store[key][updated_field].'
+  - 'Return {"inserted": inserted, "updated": updated, "skipped": skipped}.'
+solution: |
+  def upsert_events(
+      store: dict[str, dict],
+      incoming: list[dict],
+      key_field: str = "id",
+      updated_field: str = "updated_at",
+  ) -> dict[str, int]:
+      inserted = 0
+      updated = 0
+      skipped = 0
+
+      for rec in incoming:
+          if key_field not in rec or updated_field not in rec:
+              raise ValueError(f"Record missing required fields {key_field!r} or {updated_field!r}")
+          key = str(rec[key_field])
+          if key not in store:
+              store[key] = dict(rec)
+              inserted += 1
+          elif rec[updated_field] > store[key][updated_field]:
+              store[key] = dict(rec)
+              updated += 1
+          else:
+              skipped += 1
+
+      return {"inserted": inserted, "updated": updated, "skipped": skipped}
+tests: |
+  def test_idempotent_replay_and_stale_event_handling():
+      store = {}
+      batch_1 = [
+          {"id": "o1", "updated_at": "2026-11-28T10:00:00Z", "status": "pending"},
+          {"id": "o2", "updated_at": "2026-11-28T10:05:00Z", "status": "paid"},
+      ]
+      c1 = upsert_events(store, batch_1)
+      assert c1 == {"inserted": 2, "updated": 0, "skipped": 0}
+
+      # Replay exact same batch -> idempotent no-op
+      c2 = upsert_events(store, batch_1)
+      assert c2 == {"inserted": 0, "updated": 0, "skipped": 2}
+
+      # Mix of newer update, stale out-of-order event, and new insert
+      batch_2 = [
+          {"id": "o1", "updated_at": "2026-11-28T10:10:00Z", "status": "shipped"},
+          {"id": "o2", "updated_at": "2026-11-28T09:59:00Z", "status": "pending"},
+          {"id": "o3", "updated_at": "2026-11-28T10:12:00Z", "status": "paid"},
+      ]
+      c3 = upsert_events(store, batch_2)
+      assert c3 == {"inserted": 1, "updated": 1, "skipped": 1}
+      assert store["o1"]["status"] == "shipped"
+      assert store["o2"]["status"] == "paid"
+      assert store["o3"]["status"] == "paid"
+explanation: Guarding updates with a monotonic updated_at comparison makes retries and overlapping lookback windows idempotent even when messages arrive out of order.
+---
+
+Implement `upsert_events(store: dict[str, dict], incoming: list[dict], key_field: str = "id", updated_field: str = "updated_at") -> dict[str, int]`.
+
+Requirements:
+
+- Raise `ValueError` if any incoming record lacks `key_field` or `updated_field`.
+- For each record, key `store` by `str(rec[key_field])`:
+  - If unseen, insert `dict(rec)` and increment `inserted`.
+  - If seen and `rec[updated_field] > store[key][updated_field]`, replace with `dict(rec)` and increment `updated`.
+  - Otherwise (equal or older timestamp), keep existing state and increment `skipped`.
+- Return `{"inserted": ..., "updated": ..., "skipped": ...}`.

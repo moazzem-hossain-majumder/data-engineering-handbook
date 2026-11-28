@@ -1,0 +1,261 @@
+---
+title: Gaps and Islands Patterns
+description: Collapse consecutive dates, integers, and status streaks into start-end intervals using the row-number difference trick and boundary flags.
+track: foundations
+module: sql-in-depth
+moduleNumber: 4
+order: 7
+difficulty: advanced
+estimatedMinutes: 25
+prerequisites:
+  - window-functions-and-ranking
+tags:
+  - sql
+  - gaps-and-islands
+  - streaks
+  - window-functions
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Event logs and sensor feeds rarely emit tidy "streak started / streak ended" records. Weather stations emit one row per day (`precip_mm > 0` or `0.0`), uptime monitors emit periodic heartbeats, and subscription tables log daily active snapshots. When a product manager asks for the longest continuous dry spell in San Francisco, or an SRE wants to collapse consecutive rainy days into distinct storm episodes with start date, end date, and cumulative rainfall, ordinary `GROUP BY city` merges separate storms across the whole year into one row. Gaps-and-islands queries assign a shared synthetic group key to every contiguous run so `GROUP BY` collapses each streak cleanly.
+
+## Core idea
+
+Two canonical SQL patterns solve almost every gaps-and-islands problem:
+
+1. **The Row-Number Difference Trick (dense sequences):** Suppose we filter `open_meteo_weather` down to rainy days (`precip_mm > 0`) for one city and assign `ROW_NUMBER() OVER (PARTITION BY city ORDER BY obs_date)`. While dates advance consecutively (`Feb 13, 14, 15`), `ROW_NUMBER()` also advances by 1 (`1, 2, 3`). Subtracting `ROW_NUMBER() * INTERVAL '1 day'` from `obs_date` produces the _exact same anchor date_ for every day inside an unbroken streak. Whenever a dry day breaks the chain, `obs_date` jumps by 2 or more days while `ROW_NUMBER()` only steps by 1, shifting the difference forward to a brand-new constant key for the next island!
+2. **The `LAG` + Cumulative `SUM` Boundary Pattern (arbitrary gaps or state flips):** When steps are not uniformly 1 day or 1 integer (for example, consecutive rows sharing the same `status` or irregular timestamp gaps), inspect the previous row with `LAG()`. Emit `1` whenever a new island starts and `0` otherwise, then take `SUM(is_new_island) OVER (PARTITION BY entity ORDER BY ts)` to number each island sequentially (`1, 2, 3, ...`).
+
+```mermaid
+flowchart LR
+  D1["2024-02-13 (rn=1) -> diff: Feb 12"] --- D2["2024-02-14 (rn=2) -> diff: Feb 12"]
+  D2 -.->|"Dry gap on Feb 15"| D3["2024-02-16 (rn=3) -> diff: Feb 13"]
+  D3 --- D4["2024-02-17 (rn=4) -> diff: Feb 13"]
+```
+
+To find **gaps** (missing intervals between islands), apply `LEAD(obs_date)` over the filtered events and keep rows where `next_date - obs_date > 1`, returning `(gap_start = obs_date + 1 day, gap_end = next_date - 1 day)` for every break in continuity. When your base table already contains a complete calendar spine such as `open_meteo_weather`, you can also invert the filter (`precip_mm = 0`) to turn dry gaps directly into islands and measure every city's longest dry spell with the exact same `obs_date - rn * INTERVAL '1 day'` trick.
+
+## Worked example
+
+Let's detect every unbroken rainy-day streak (`precip_mm > 0`) of 10 or more consecutive days across all four cities in `open_meteo_weather`:
+
+```sql
+WITH rainy_days AS (
+  SELECT
+    city,
+    obs_date,
+    precip_mm,
+    CAST(ROW_NUMBER() OVER (PARTITION BY city ORDER BY obs_date) AS INTEGER) AS rn
+  FROM open_meteo_weather
+  WHERE precip_mm > 0
+),
+islands AS (
+  SELECT
+    city,
+    obs_date,
+    precip_mm,
+    obs_date - rn * INTERVAL '1 day' AS island_key
+  FROM rainy_days
+)
+SELECT
+  city,
+  MIN(obs_date) AS streak_start,
+  MAX(obs_date) AS streak_end,
+  COUNT(*) AS streak_days,
+  ROUND(SUM(precip_mm), 1) AS total_precip_mm
+FROM islands
+GROUP BY city, island_key
+HAVING COUNT(*) >= 10
+ORDER BY streak_days DESC, streak_start;
+```
+
+Running this in DuckDB returns all 10 multi-week rain streaks across 2024:
+
+```text
+city     | streak_start | streak_end | streak_days | total_precip_mm
+---------+--------------+------------+-------------+----------------
+London   | 2024-02-13   | 2024-03-02 |          19 |            65.9
+New York | 2024-03-31   | 2024-04-15 |          16 |            83.5
+Tokyo    | 2024-08-21   | 2024-09-03 |          14 |           159.2
+London   | 2024-03-09   | 2024-03-20 |          12 |            36.1
+London   | 2024-06-30   | 2024-07-11 |          12 |            70.5
+Tokyo    | 2024-09-24   | 2024-10-05 |          12 |            50.8
+London   | 2024-04-27   | 2024-05-07 |          11 |            47.0
+London   | 2024-05-13   | 2024-05-22 |          10 |            34.4
+New York | 2024-07-09   | 2024-07-18 |          10 |            76.2
+London   | 2024-10-14   | 2024-10-23 |          10 |            36.8
+```
+
+Key lines explained:
+
+- `WHERE precip_mm > 0`: strips out dry days before numbering, creating the gaps between wet islands.
+- `PARTITION BY city ORDER BY obs_date`: keeps each city's calendar sequence isolated and strictly ascending.
+- `obs_date - rn * INTERVAL '1 day' AS island_key`: stays invariant across every consecutive rainy day (note leap day `2024-02-29` inside London's 19-day streak works naturally with `INTERVAL '1 day'`).
+- `GROUP BY city, island_key`: collapses each streak into `MIN(obs_date)`, `MAX(obs_date)`, `COUNT(*)`, and `SUM(precip_mm)`. Note you must group by `(city, island_key)` rather than `island_key` alone in case two different cities happen to land on the exact same anchor date.
+
+## Common mistakes
+
+- **Using `obs_date - rn` when duplicate dates exist in the input:** Symptom: if two events occur on the same `obs_date`, `ROW_NUMBER()` increments by 1 while `obs_date` stays flat, splitting one continuous streak into multiple broken islands. Fix: either deduplicate to unique `(city, obs_date)` grain first or replace `ROW_NUMBER()` with `DENSE_RANK()` over `obs_date`.
+- **Grouping by `island_key` without `city`:** Symptom: two separate cities whose streaks happen to compute the same anchor date merge into one mangled streak row. Fix: always include every `PARTITION BY` column in the final `GROUP BY`.
+- **Putting `HAVING COUNT(*) >= 10` inside the `islands` CTE:** Symptom: invalid SQL or premature filtering before the island aggregation completes. Fix: filter qualifying events (`precip_mm > 0`) _before_ computing `island_key`, and filter streak lengths (`HAVING COUNT(*) >= 10`) _after_ `GROUP BY city, island_key`.
+- **Attempting the row-number trick on non-uniform sequences:** Symptom: hourly IoT readings missing random 5-minute intervals cannot align with integer `ROW_NUMBER()` subtraction. Fix: switch to the `LAG()` + cumulative `SUM(boundary_flag)` method covered in Sessionization Patterns.
+
+## Practice
+
+Solve streak-detection and island-aggregation challenges on `open_meteo_weather`:
+
+- <a href={withBase('/problems/sql-48-weather-rain-streak-islands/')}>sql-48-weather-rain-streak-islands</a>: collapse consecutive rainy days into start, end, and length islands.
+- <a href={withBase('/problems/sql-50-weather-dry-spell-max-length/')}>sql-50-weather-dry-spell-max-length</a>: invert the condition to find each city's longest unbroken dry spell.
+- <a href={withBase('/problems/sql-52-weather-warm-streak-25c/')}>sql-52-weather-warm-streak-25c</a>: detect consecutive days reaching `temp_max_c >= 25.0`.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="sql-gaps-and-islands"
+  questions={[
+    {
+      id: 'q1-date-minus-rn-invariant',
+      prompt: "Why does obs_date - ROW_NUMBER() * INTERVAL '1 day' stay constant inside an unbroken daily streak?",
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Both obs_date and ROW_NUMBER() increment by exactly 1 day per row, so their difference stays fixed until a missing date creates a jump.',
+          explanation: 'As soon as a day is skipped, obs_date jumps by 2+ while ROW_NUMBER() adds only 1, shifting the difference to a new island key.',
+        },
+        {
+          label: 'B',
+          text: 'ROW_NUMBER() resets automatically whenever a gap occurs.',
+          explanation: 'ROW_NUMBER() does not know about date gaps; it increments monotonically across the partition.',
+        },
+        {
+          label: 'C',
+          text: "INTERVAL '1 day' rounds dates to Monday.",
+          explanation: 'Subtracting N days shifts linearly without snapping to weekday boundaries.',
+        },
+        {
+          label: 'D',
+          text: 'DuckDB treats subtraction inside CTEs as DATE_TRUNC.',
+          explanation: 'DuckDB performs exact calendar date arithmetic.',
+        },
+      ],
+    },
+    {
+      id: 'q2-duplicate-dates-trap',
+      prompt: 'What breaks if a table has two rows on the same date (2024-05-01, 2024-05-01, 2024-05-02) and you apply obs_date - ROW_NUMBER()?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'SQL throws a primary key violation.',
+          explanation: 'Window functions allow duplicate sort keys without throwing errors.',
+        },
+        {
+          label: 'B',
+          text: 'ROW_NUMBER() returns NULL for duplicates.',
+          explanation: 'ROW_NUMBER() always returns unique sequential integers.',
+        },
+        {
+          label: 'C',
+          text: 'ROW_NUMBER() increments on the duplicate date while obs_date does not, splitting one island into two.',
+          explanation: 'Use DENSE_RANK() OVER (PARTITION BY city ORDER BY obs_date) or deduplicate to unique dates first.',
+        },
+        {
+          label: 'D',
+          text: 'RANK() behaves identically to DENSE_RANK() here.',
+          explanation: 'RANK() skips numbers after ties, which breaks the +1 step alignment; only DENSE_RANK() stays aligned.',
+        },
+      ],
+    },
+    {
+      id: 'q3-group-by-partition-cols',
+      prompt: 'Why must the outer aggregation write GROUP BY city, island_key instead of GROUP BY island_key?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'SQL forbids selecting city unless it appears in WHERE.',
+          explanation: 'Non-aggregated SELECT columns must appear in GROUP BY, not WHERE.',
+        },
+        {
+          label: 'B',
+          text: 'Two different cities could independently produce the exact same anchor date as island_key and get merged together.',
+          explanation: 'Always carry every PARTITION BY column into the island GROUP BY.',
+        },
+        {
+          label: 'C',
+          text: 'COUNT(*) becomes slower without city.',
+          explanation: 'Correctness, not speed, requires keeping city in the group key.',
+        },
+        {
+          label: 'D',
+          text: 'MIN(obs_date) cannot run on DATE columns alone.',
+          explanation: 'MIN() works directly on DATE columns regardless of other grouping keys.',
+        },
+      ],
+    },
+    {
+      id: 'q4-finding-gaps',
+      prompt: 'Using open_meteo_weather (which has all 366 days of 2024), what is the cleanest way to find the longest dry spell (precip_mm = 0)?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Filter WHERE precip_mm > 0 and multiply COUNT(*) by -1.',
+          explanation: 'Filtering to rainy days counts rain streaks, not dry spells.',
+        },
+        {
+          label: 'B',
+          text: 'Use DISTINCT precip_mm = 0.',
+          explanation: 'DISTINCT collapses rows without preserving consecutive stretches.',
+        },
+        {
+          label: 'C',
+          text: 'Join the table to itself three times.',
+          explanation: 'Self-joins only check fixed-length windows and fail on arbitrary streak lengths.',
+        },
+        {
+          label: 'D',
+          text: 'Filter WHERE precip_mm = 0 and apply the exact same ROW_NUMBER() island trick.',
+          explanation: 'When the table already has a row for every calendar date, filtering the opposite condition turns gaps into islands directly.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-A (date and row number advance in lockstep), 2-C (use DENSE_RANK or deduplicate duplicate dates), 3-B (include
+    partition keys in GROUP BY), 4-D (invert filter to turn dry gaps into islands).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'DuckDB Blog: Gaps and Islands in SQL',
+      url: 'https://duckdb.org/docs/sql/functions/window_functions.html',
+      note: 'Window ranking and date arithmetic building blocks used to group contiguous sequences.',
+    },
+    {
+      title: 'Modern SQL: Gaps and Islands Using Window Functions',
+      url: 'https://modern-sql.com/use-case/gaps-and-islands',
+      note: 'Compares DENSE_RANK subtraction against LAG plus running-sum boundary flagging.',
+    },
+    {
+      title: 'Redgate Simple Talk: Solving Gaps and Islands with Window Functions',
+      url: 'https://www.red-gate.com/simple-talk/databases/sql-server/t-sql-programming-sql-server/the-sql-of-gaps-and-islands-in-sequences/',
+      note: 'Walkthrough of edge cases involving duplicates, open intervals, and boundary transitions.',
+    },
+  ]}
+/>

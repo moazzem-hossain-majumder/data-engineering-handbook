@@ -1,0 +1,63 @@
+---
+id: sql-09-taxi-zone-borough-revenue
+title: Pickup Borough Trip Volume and Revenue
+type: sql
+difficulty: beginner
+module: sql-in-depth
+tags:
+  - joins
+  - aggregation
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+  - nyc_taxi_zones
+prompt: 'Join nyc_yellow_taxi to nyc_taxi_zones on pickup location (pu_location_id = location_id), excluding Unknown and N/A boroughs. Return borough, trip_count, total_revenue (SUM of total_amount rounded to 2 decimals), and avg_total (AVG of total_amount rounded to 2 decimals), ordered by total_revenue descending then borough ascending.'
+starterCode: |
+  SELECT
+    z.borough,
+    COUNT(*) AS trip_count
+  FROM nyc_yellow_taxi t
+  -- Join nyc_taxi_zones, exclude 'Unknown' and 'N/A', add total_revenue and avg_total
+  GROUP BY z.borough;
+hints:
+  - 'JOIN nyc_taxi_zones z ON t.pu_location_id = z.location_id.'
+  - "Filter out placeholder rows using WHERE z.borough NOT IN ('Unknown', 'N/A')."
+  - 'Compute ROUND(SUM(t.total_amount), 2) AS total_revenue and ROUND(AVG(t.total_amount), 2) AS avg_total.'
+expectedQuery: |
+  SELECT
+    z.borough,
+    COUNT(*) AS trip_count,
+    ROUND(SUM(t.total_amount), 2) AS total_revenue,
+    ROUND(AVG(t.total_amount), 2) AS avg_total
+  FROM nyc_yellow_taxi t
+  JOIN nyc_taxi_zones z
+    ON t.pu_location_id = z.location_id
+  WHERE z.borough NOT IN ('Unknown', 'N/A')
+  GROUP BY z.borough
+  ORDER BY total_revenue DESC, z.borough ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    z.borough,
+    COUNT(*) AS trip_count,
+    ROUND(SUM(t.total_amount), 2) AS total_revenue,
+    ROUND(AVG(t.total_amount), 2) AS avg_total
+  FROM nyc_yellow_taxi t
+  JOIN nyc_taxi_zones z
+    ON t.pu_location_id = z.location_id
+  WHERE z.borough NOT IN ('Unknown', 'N/A')
+  GROUP BY z.borough
+  ORDER BY total_revenue DESC, z.borough ASC;
+explanation: NYC TLC lookup zones encode unmapped coordinates as literal strings Unknown and N/A rather than SQL NULL, so filtering them explicitly keeps borough totals accurate.
+---
+
+Join `nyc_yellow_taxi` (`t`) to `nyc_taxi_zones` (`z`) on `t.pu_location_id = z.location_id`.
+
+Exclude zones where `z.borough` is `'Unknown'` or `'N/A'`, then return per pickup borough:
+
+- `borough`
+- `trip_count`
+- `total_revenue`: `ROUND(SUM(t.total_amount), 2)`
+- `avg_total`: `ROUND(AVG(t.total_amount), 2)`
+
+Order by `total_revenue` descending, then `borough` ascending.

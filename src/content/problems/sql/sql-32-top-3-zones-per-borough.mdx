@@ -1,0 +1,117 @@
+---
+id: sql-32-top-3-zones-per-borough
+title: Top 3 Busiest Pickup Zones per Borough
+type: sql
+difficulty: intermediate
+module: sql-in-depth
+tags:
+  - window-functions
+  - top-n-per-group
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+  - nyc_taxi_zones
+prompt: 'Aggregate pickup trips in nyc_yellow_taxi joined to nyc_taxi_zones (excluding Unknown and N/A boroughs) by borough, location_id, and zone, computing trip_count and total_revenue (ROUND(SUM(total_amount), 2)). Rank zones within each borough using ROW_NUMBER() by trip_count DESC, location_id ASC, keep the top 3 per borough (zone_rank <= 3), and return borough, location_id, zone, trip_count, total_revenue, and zone_rank ordered by borough ASC, zone_rank ASC.'
+starterCode: |
+  WITH zone_totals AS (
+    SELECT
+      z.borough,
+      z.location_id,
+      z.zone,
+      COUNT(*) AS trip_count,
+      ROUND(SUM(t.total_amount), 2) AS total_revenue
+    FROM nyc_yellow_taxi t
+    JOIN nyc_taxi_zones z
+      ON t.pu_location_id = z.location_id
+    WHERE z.borough NOT IN ('Unknown', 'N/A')
+    GROUP BY z.borough, z.location_id, z.zone
+  )
+  -- Rank within each borough using ROW_NUMBER() and keep zone_rank <= 3
+  SELECT * FROM zone_totals LIMIT 10;
+hints:
+  - 'Compute ROW_NUMBER() OVER (PARTITION BY borough ORDER BY trip_count DESC, location_id ASC) AS zone_rank in a second CTE.'
+  - 'Filter WHERE zone_rank <= 3 (or use QUALIFY zone_rank <= 3).'
+  - 'Order final output by borough ASC, zone_rank ASC.'
+expectedQuery: |
+  WITH zone_totals AS (
+    SELECT
+      z.borough,
+      z.location_id,
+      z.zone,
+      COUNT(*) AS trip_count,
+      ROUND(SUM(t.total_amount), 2) AS total_revenue
+    FROM nyc_yellow_taxi t
+    JOIN nyc_taxi_zones z
+      ON t.pu_location_id = z.location_id
+    WHERE z.borough NOT IN ('Unknown', 'N/A')
+    GROUP BY z.borough, z.location_id, z.zone
+  ),
+  ranked_zones AS (
+    SELECT
+      borough,
+      location_id,
+      zone,
+      trip_count,
+      total_revenue,
+      ROW_NUMBER() OVER (
+        PARTITION BY borough
+        ORDER BY trip_count DESC, location_id ASC
+      ) AS zone_rank
+    FROM zone_totals
+  )
+  SELECT
+    borough,
+    location_id,
+    zone,
+    trip_count,
+    total_revenue,
+    zone_rank
+  FROM ranked_zones
+  WHERE zone_rank <= 3
+  ORDER BY borough ASC, zone_rank ASC;
+orderByMatters: true
+solution: |
+  WITH zone_totals AS (
+    SELECT
+      z.borough,
+      z.location_id,
+      z.zone,
+      COUNT(*) AS trip_count,
+      ROUND(SUM(t.total_amount), 2) AS total_revenue
+    FROM nyc_yellow_taxi t
+    JOIN nyc_taxi_zones z
+      ON t.pu_location_id = z.location_id
+    WHERE z.borough NOT IN ('Unknown', 'N/A')
+    GROUP BY z.borough, z.location_id, z.zone
+  ),
+  ranked_zones AS (
+    SELECT
+      borough,
+      location_id,
+      zone,
+      trip_count,
+      total_revenue,
+      ROW_NUMBER() OVER (
+        PARTITION BY borough
+        ORDER BY trip_count DESC, location_id ASC
+      ) AS zone_rank
+    FROM zone_totals
+  )
+  SELECT
+    borough,
+    location_id,
+    zone,
+    trip_count,
+    total_revenue,
+    zone_rank
+  FROM ranked_zones
+  WHERE zone_rank <= 3
+  ORDER BY borough ASC, zone_rank ASC;
+explanation: Aggregating to (borough, location_id, zone) before applying a partitioned ROW_NUMBER() window is the standard top-N-per-group pattern.
+---
+
+Join `nyc_yellow_taxi` to `nyc_taxi_zones` on pickup (`pu_location_id = location_id`), excluding `'Unknown'` and `'N/A'` boroughs.
+
+First aggregate to `(borough, location_id, zone)` with `trip_count` and `total_revenue = ROUND(SUM(total_amount), 2)`. Then rank zones within each `borough` by `trip_count DESC, location_id ASC` and keep `zone_rank <= 3`.
+
+Return `borough`, `location_id`, `zone`, `trip_count`, `total_revenue`, and `zone_rank`, ordered by `borough` ascending then `zone_rank` ascending.

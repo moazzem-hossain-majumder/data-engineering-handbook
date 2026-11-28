@@ -1,0 +1,60 @@
+---
+id: sql-13-weather-case-city-pivot
+title: Monthly City Max Temperature Pivot
+type: sql
+difficulty: intermediate
+module: sql-in-depth
+tags:
+  - pivoting
+  - case
+  - weather
+datasets:
+  - open_meteo_weather
+prompt: "Pivot open_meteo_weather by calendar month (obs_month = CAST(DATE_TRUNC('month', obs_date) AS DATE)) to show each city's monthly average daily max temperature rounded to 2 decimals: london_avg_max, new_york_avg_max, san_francisco_avg_max, and tokyo_avg_max. Order by obs_month ascending."
+starterCode: |
+  SELECT
+    CAST(DATE_TRUNC('month', obs_date) AS DATE) AS obs_month,
+    ROUND(AVG(CASE WHEN city = 'London' THEN temp_max_c END), 2) AS london_avg_max
+  FROM open_meteo_weather
+  -- Add new_york_avg_max, san_francisco_avg_max, tokyo_avg_max
+  GROUP BY 1
+  ORDER BY obs_month ASC;
+hints:
+  - "Use AVG(CASE WHEN city = '...' THEN temp_max_c END) or AVG(temp_max_c) FILTER (WHERE city = '...') per city."
+  - 'Omit ELSE 0 inside CASE so non-matching cities become NULL and are ignored by AVG().'
+  - 'Wrap each AVG in ROUND(..., 2) and sort by obs_month ASC.'
+expectedQuery: |
+  SELECT
+    CAST(DATE_TRUNC('month', obs_date) AS DATE) AS obs_month,
+    ROUND(AVG(CASE WHEN city = 'London' THEN temp_max_c END), 2) AS london_avg_max,
+    ROUND(AVG(CASE WHEN city = 'New York' THEN temp_max_c END), 2) AS new_york_avg_max,
+    ROUND(AVG(CASE WHEN city = 'San Francisco' THEN temp_max_c END), 2) AS san_francisco_avg_max,
+    ROUND(AVG(CASE WHEN city = 'Tokyo' THEN temp_max_c END), 2) AS tokyo_avg_max
+  FROM open_meteo_weather
+  GROUP BY 1
+  ORDER BY obs_month ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    CAST(DATE_TRUNC('month', obs_date) AS DATE) AS obs_month,
+    ROUND(AVG(CASE WHEN city = 'London' THEN temp_max_c END), 2) AS london_avg_max,
+    ROUND(AVG(CASE WHEN city = 'New York' THEN temp_max_c END), 2) AS new_york_avg_max,
+    ROUND(AVG(CASE WHEN city = 'San Francisco' THEN temp_max_c END), 2) AS san_francisco_avg_max,
+    ROUND(AVG(CASE WHEN city = 'Tokyo' THEN temp_max_c END), 2) AS tokyo_avg_max
+  FROM open_meteo_weather
+  GROUP BY 1
+  ORDER BY obs_month ASC;
+explanation: Leaving out the ELSE branch inside AVG(CASE WHEN ...) produces NULL for other cities so AVG computes the true mean for that city alone.
+---
+
+Pivot `open_meteo_weather` from tall daily rows into a 12-row monthly comparison table across all four cities.
+
+Group by `CAST(DATE_TRUNC('month', obs_date) AS DATE) AS obs_month` and compute each city's average `temp_max_c` rounded to 2 decimal places:
+
+- `obs_month`
+- `london_avg_max`
+- `new_york_avg_max`
+- `san_francisco_avg_max`
+- `tokyo_avg_max`
+
+Order by `obs_month` ascending.

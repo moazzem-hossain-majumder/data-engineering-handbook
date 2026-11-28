@@ -1,0 +1,54 @@
+---
+id: sql-35-qualify-wettest-day-per-city
+title: Single Wettest Day per City with QUALIFY
+type: sql
+difficulty: intermediate
+module: sql-in-depth
+tags:
+  - qualify
+  - window-functions
+  - weather
+datasets:
+  - open_meteo_weather
+prompt: 'Use QUALIFY with ROW_NUMBER() on open_meteo_weather to return the single wettest day per city (highest precip_mm, ties broken by earliest obs_date ASC). Return city, obs_date, and precip_mm, ordered by city ascending.'
+starterCode: |
+  SELECT
+    city,
+    obs_date,
+    precip_mm
+  FROM open_meteo_weather
+  -- Add QUALIFY ROW_NUMBER() OVER (...) = 1 and ORDER BY city ASC
+  ;
+hints:
+  - 'QUALIFY filters rows after window functions execute, avoiding an outer wrapper CTE.'
+  - 'Write QUALIFY ROW_NUMBER() OVER (PARTITION BY city ORDER BY precip_mm DESC, obs_date ASC) = 1.'
+  - 'Order final output by city ASC.'
+expectedQuery: |
+  SELECT
+    city,
+    obs_date,
+    precip_mm
+  FROM open_meteo_weather
+  QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY city
+    ORDER BY precip_mm DESC, obs_date ASC
+  ) = 1
+  ORDER BY city ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    city,
+    obs_date,
+    precip_mm
+  FROM open_meteo_weather
+  QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY city
+    ORDER BY precip_mm DESC, obs_date ASC
+  ) = 1
+  ORDER BY city ASC;
+explanation: DuckDB evaluates QUALIFY after SELECT window functions, letting you filter directly on ROW_NUMBER() without nesting a subquery or CTE.
+---
+
+Use DuckDB's `QUALIFY` clause with `ROW_NUMBER()` on `open_meteo_weather` to keep only the single wettest day (`precip_mm` descending, breaking ties by `obs_date` ascending) for each `city`.
+
+Return `city`, `obs_date`, and `precip_mm`, ordered by `city` ascending.

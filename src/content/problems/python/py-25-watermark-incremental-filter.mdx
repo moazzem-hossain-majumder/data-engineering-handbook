@@ -1,0 +1,118 @@
+---
+id: py-25-watermark-incremental-filter
+title: Extract Incremental Batches with Lookback Watermarks
+type: python
+difficulty: advanced
+module: python-for-data
+tags:
+  - watermark
+  - incremental
+  - ingestion
+  - datetime
+prompt: Implement extract_incremental_batch(events, last_watermark, watermark_field="updated_at", id_field="id", lookback_seconds=0) to filter events past a watermark (with optional lookback window), sort deterministically, and advance the watermark.
+starterCode: |
+  from datetime import datetime, timedelta, timezone
+
+
+  def extract_incremental_batch(
+      events: list[dict],
+      last_watermark: str | None,
+      watermark_field: str = "updated_at",
+      id_field: str = "id",
+      lookback_seconds: int = 0,
+  ) -> tuple[list[dict], str | None]:
+      # Parse ISO timestamps, apply watermark + lookback filter, sort by (ts, id), return (batch, new_watermark)
+      raise NotImplementedError
+hints:
+  - 'Normalize ISO-8601 strings ending in "Z" to "+00:00" before calling datetime.fromisoformat(), and attach timezone.utc if tzinfo is None.'
+  - 'When last_watermark is not None, compute cutoff = wm_ts - timedelta(seconds=lookback_seconds); keep ts > cutoff if lookback_seconds == 0 else ts >= cutoff.'
+  - 'Sort selected events by (parse_ts(e[watermark_field]), str(e[id_field])) and return (selected, selected[-1][watermark_field] if selected else last_watermark).'
+solution: |
+  from datetime import datetime, timedelta, timezone
+
+
+  def _parse_iso(ts_str: str) -> datetime:
+      normalized = ts_str.strip()
+      if normalized.endswith("Z"):
+          normalized = normalized[:-1] + "+00:00"
+      dt = datetime.fromisoformat(normalized)
+      if dt.tzinfo is None:
+          dt = dt.replace(tzinfo=timezone.utc)
+      return dt.astimezone(timezone.utc)
+
+
+  def extract_incremental_batch(
+      events: list[dict],
+      last_watermark: str | None,
+      watermark_field: str = "updated_at",
+      id_field: str = "id",
+      lookback_seconds: int = 0,
+  ) -> tuple[list[dict], str | None]:
+      if lookback_seconds < 0:
+          raise ValueError(f"lookback_seconds must be >= 0, got {lookback_seconds}")
+
+      cutoff: datetime | None = None
+      if last_watermark is not None:
+          cutoff = _parse_iso(last_watermark) - timedelta(seconds=lookback_seconds)
+
+      selected_pairs: list[tuple[datetime, str, dict]] = []
+      for ev in events:
+          ev_ts = _parse_iso(str(ev[watermark_field]))
+          if cutoff is not None:
+              if lookback_seconds == 0 and ev_ts <= cutoff:
+                  continue
+              if lookback_seconds > 0 and ev_ts < cutoff:
+                  continue
+          selected_pairs.append((ev_ts, str(ev[id_field]), ev))
+
+      selected_pairs.sort(key=lambda item: (item[0], item[1]))
+      selected = [item[2] for item in selected_pairs]
+      new_watermark = (
+          str(selected[-1][watermark_field]) if selected else last_watermark
+      )
+      return selected, new_watermark
+tests: |
+  def test_strict_watermark_and_deterministic_sorting():
+      events = [
+          {"id": "b", "updated_at": "2026-11-28T10:05:00Z"},
+          {"id": "a", "updated_at": "2026-11-28T10:05:00+00:00"},
+          {"id": "old", "updated_at": "2026-11-28T10:00:00Z"},
+          {"id": "c", "updated_at": "2026-11-28T10:02:00Z"},
+      ]
+      batch, new_wm = extract_incremental_batch(events, "2026-11-28T10:00:00Z")
+      assert [e["id"] for e in batch] == ["c", "a", "b"]
+      assert new_wm == "2026-11-28T10:05:00Z"
+
+  def test_lookback_window_captures_late_arriving_events():
+      events = [
+          {"id": "1", "updated_at": "2026-11-28T10:00:00Z"},
+          {"id": "2", "updated_at": "2026-11-28T09:56:00Z"},
+          {"id": "3", "updated_at": "2026-11-28T09:50:00Z"},
+      ]
+      batch, new_wm = extract_incremental_batch(
+          events,
+          "2026-11-28T10:00:00Z",
+          lookback_seconds=300,
+      )
+      assert [e["id"] for e in batch] == ["2", "1"]
+      assert new_wm == "2026-11-28T10:00:00Z"
+
+  def test_empty_selection_preserves_previous_watermark():
+      events = [{"id": "1", "updated_at": "2026-11-28T09:00:00Z"}]
+      batch, new_wm = extract_incremental_batch(events, "2026-11-28T10:00:00Z")
+      assert batch == []
+      assert new_wm == "2026-11-28T10:00:00Z"
+explanation: Comparing parsed UTC timestamps rather than raw ISO strings handles mixed Z and +00:00 offsets while lookback overlap plus idempotent upserts safely absorb late-arriving records.
+---
+
+Implement `extract_incremental_batch(events: list[dict], last_watermark: str | None, watermark_field: str = "updated_at", id_field: str = "id", lookback_seconds: int = 0) -> tuple[list[dict], str | None]`.
+
+Requirements:
+
+- Raise `ValueError` if `lookback_seconds < 0`.
+- Parse ISO-8601 strings (supporting `"Z"` and explicit offsets, treating naive timestamps as UTC) into UTC `datetime` objects before comparing.
+- If `last_watermark is None`, include all events; otherwise compute `cutoff = parse(last_watermark) - timedelta(seconds=lookback_seconds)`:
+  - When `lookback_seconds == 0`, keep events strictly newer (`event_ts > cutoff`).
+  - When `lookback_seconds > 0`, keep events inside the lookback window (`event_ts >= cutoff`).
+- Sort selected events ascending by `(parsed_timestamp, str(event[id_field]))`.
+- Return `(selected_events, new_watermark)`, setting `new_watermark` to the `watermark_field` string of the last selected event or keeping `last_watermark` if `selected_events` is empty.

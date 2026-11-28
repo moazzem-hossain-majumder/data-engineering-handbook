@@ -1,0 +1,88 @@
+---
+id: sql-18-cte-city-hottest-month
+title: Hottest Month per City via Chained CTEs
+type: sql
+difficulty: intermediate
+module: sql-in-depth
+tags:
+  - cte
+  - weather
+  - aggregation
+datasets:
+  - open_meteo_weather
+prompt: "Use chained CTEs on open_meteo_weather to compute monthly average temp_max_c rounded to 2 decimals (obs_month = CAST(DATE_TRUNC('month', obs_date) AS DATE)) and return each city's single hottest month: city, obs_month, and avg_max_c. Order by avg_max_c descending then city ascending."
+starterCode: |
+  WITH monthly_temps AS (
+    SELECT
+      city,
+      CAST(DATE_TRUNC('month', obs_date) AS DATE) AS obs_month,
+      ROUND(AVG(temp_max_c), 2) AS avg_max_c
+    FROM open_meteo_weather
+    GROUP BY 1, 2
+  )
+  -- Add a second CTE finding MAX(avg_max_c) per city, then join back to monthly_temps
+  SELECT * FROM monthly_temps LIMIT 5;
+hints:
+  - 'In a second CTE city_peaks, compute SELECT city, MAX(avg_max_c) AS max_monthly_avg FROM monthly_temps GROUP BY city.'
+  - 'Join monthly_temps m ON m.city = p.city AND m.avg_max_c = p.max_monthly_avg.'
+  - 'Order final output by m.avg_max_c DESC, m.city ASC.'
+expectedQuery: |
+  WITH monthly_temps AS (
+    SELECT
+      city,
+      CAST(DATE_TRUNC('month', obs_date) AS DATE) AS obs_month,
+      ROUND(AVG(temp_max_c), 2) AS avg_max_c
+    FROM open_meteo_weather
+    GROUP BY 1, 2
+  ),
+  city_peaks AS (
+    SELECT
+      city,
+      MAX(avg_max_c) AS peak_avg_c
+    FROM monthly_temps
+    GROUP BY city
+  )
+  SELECT
+    m.city,
+    m.obs_month,
+    m.avg_max_c
+  FROM monthly_temps m
+  JOIN city_peaks p
+    ON m.city = p.city
+   AND m.avg_max_c = p.peak_avg_c
+  ORDER BY m.avg_max_c DESC, m.city ASC;
+orderByMatters: true
+solution: |
+  WITH monthly_temps AS (
+    SELECT
+      city,
+      CAST(DATE_TRUNC('month', obs_date) AS DATE) AS obs_month,
+      ROUND(AVG(temp_max_c), 2) AS avg_max_c
+    FROM open_meteo_weather
+    GROUP BY 1, 2
+  ),
+  city_peaks AS (
+    SELECT
+      city,
+      MAX(avg_max_c) AS peak_avg_c
+    FROM monthly_temps
+    GROUP BY city
+  )
+  SELECT
+    m.city,
+    m.obs_month,
+    m.avg_max_c
+  FROM monthly_temps m
+  JOIN city_peaks p
+    ON m.city = p.city
+   AND m.avg_max_c = p.peak_avg_c
+  ORDER BY m.avg_max_c DESC, m.city ASC;
+explanation: Chaining two CTEs separates grain aggregation (city-month) from peak selection (city) cleanly before introducing window functions.
+---
+
+Using chained CTEs on `open_meteo_weather`:
+
+1. Aggregate daily observations to `(city, obs_month)` where `obs_month = CAST(DATE_TRUNC('month', obs_date) AS DATE)`, computing `avg_max_c = ROUND(AVG(temp_max_c), 2)`.
+2. Find each city's maximum monthly `avg_max_c` and join back to recover the winning `obs_month`.
+
+Return `city`, `obs_month`, and `avg_max_c`, ordered by `avg_max_c` descending then `city` ascending.

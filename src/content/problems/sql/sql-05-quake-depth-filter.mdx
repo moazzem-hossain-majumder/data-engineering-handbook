@@ -1,0 +1,56 @@
+---
+id: sql-05-quake-depth-filter
+title: Deep Significant Earthquakes Filter
+type: sql
+difficulty: beginner
+module: sql-in-depth
+tags:
+  - filtering
+  - ordering
+  - earthquakes
+datasets:
+  - usgs_earthquakes
+prompt: 'Return all deep significant earthquakes from usgs_earthquakes where depth_km >= 300.0 and magnitude >= 5.0. Output id, occurred_at, place, depth_km, and magnitude, ordered by depth_km descending then id ascending.'
+starterCode: |
+  SELECT
+    id,
+    occurred_at,
+    place,
+    depth_km,
+    magnitude
+  FROM usgs_earthquakes
+  -- Filter depth_km >= 300.0 and magnitude >= 5.0, then sort
+  ;
+hints:
+  - 'Filter with WHERE depth_km >= 300.0 AND magnitude >= 5.0.'
+  - 'Sort deepest first using ORDER BY depth_km DESC, id ASC.'
+  - 'No LIMIT clause is needed; return all matching events.'
+expectedQuery: |
+  SELECT
+    id,
+    occurred_at,
+    place,
+    depth_km,
+    magnitude
+  FROM usgs_earthquakes
+  WHERE depth_km >= 300.0
+    AND magnitude >= 5.0
+  ORDER BY depth_km DESC, id ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    id,
+    occurred_at,
+    place,
+    depth_km,
+    magnitude
+  FROM usgs_earthquakes
+  WHERE depth_km >= 300.0
+    AND magnitude >= 5.0
+  ORDER BY depth_km DESC, id ASC;
+explanation: Subduction-zone earthquakes below 300 km are relatively rare; adding id ASC as a secondary sort key ensures deterministic output when depths match.
+---
+
+Filter `usgs_earthquakes` to deep-focus events with `depth_km >= 300.0` and `magnitude >= 5.0`.
+
+Return `id`, `occurred_at`, `place`, `depth_km`, and `magnitude`, ordered by `depth_km` descending and `id` ascending.

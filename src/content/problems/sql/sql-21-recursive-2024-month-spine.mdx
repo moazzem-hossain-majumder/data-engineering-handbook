@@ -1,0 +1,91 @@
+---
+id: sql-21-recursive-2024-month-spine
+title: Recursive 2024 Month Spine for London Freezes
+type: sql
+difficulty: intermediate
+module: sql-in-depth
+tags:
+  - recursive-cte
+  - date-spine
+  - weather
+datasets:
+  - open_meteo_weather
+prompt: "Use WITH RECURSIVE to generate the 12 first-of-month dates of 2024 (2024-01-01 to 2024-12-01). LEFT JOIN London freezing days (city = 'London' AND temp_min_c < 0.0) from open_meteo_weather to return month_start and freezing_days (0 when none), ordered by month_start ascending."
+starterCode: |
+  WITH RECURSIVE month_spine AS (
+    SELECT DATE '2024-01-01' AS month_start
+    -- Add recursive step incrementing by 1 month until DATE '2024-12-01'
+  ),
+  london_freezes AS (
+    SELECT
+      CAST(DATE_TRUNC('month', obs_date) AS DATE) AS obs_month,
+      COUNT(*) AS freezing_days
+    FROM open_meteo_weather
+    WHERE city = 'London' AND temp_min_c < 0.0
+    GROUP BY 1
+  )
+  SELECT month_start FROM month_spine;
+hints:
+  - "In the recursive member, compute CAST(month_start + INTERVAL 1 MONTH AS DATE) WHERE month_start < DATE '2024-12-01'."
+  - "Filter city = 'London' AND temp_min_c < 0.0 inside the CTE rather than in the outer WHERE clause so zero-count months are not dropped."
+  - 'Use COALESCE(f.freezing_days, 0) AS freezing_days and ORDER BY s.month_start ASC.'
+expectedQuery: |
+  WITH RECURSIVE month_spine AS (
+    SELECT DATE '2024-01-01' AS month_start
+    UNION ALL
+    SELECT CAST(month_start + INTERVAL 1 MONTH AS DATE)
+    FROM month_spine
+    WHERE month_start < DATE '2024-12-01'
+  ),
+  london_freezes AS (
+    SELECT
+      CAST(DATE_TRUNC('month', obs_date) AS DATE) AS obs_month,
+      COUNT(*) AS freezing_days
+    FROM open_meteo_weather
+    WHERE city = 'London'
+      AND temp_min_c < 0.0
+    GROUP BY 1
+  )
+  SELECT
+    m.month_start,
+    COALESCE(f.freezing_days, 0) AS freezing_days
+  FROM month_spine m
+  LEFT JOIN london_freezes f
+    ON m.month_start = f.obs_month
+  ORDER BY m.month_start ASC;
+orderByMatters: true
+solution: |
+  WITH RECURSIVE month_spine AS (
+    SELECT DATE '2024-01-01' AS month_start
+    UNION ALL
+    SELECT CAST(month_start + INTERVAL 1 MONTH AS DATE)
+    FROM month_spine
+    WHERE month_start < DATE '2024-12-01'
+  ),
+  london_freezes AS (
+    SELECT
+      CAST(DATE_TRUNC('month', obs_date) AS DATE) AS obs_month,
+      COUNT(*) AS freezing_days
+    FROM open_meteo_weather
+    WHERE city = 'London'
+      AND temp_min_c < 0.0
+    GROUP BY 1
+  )
+  SELECT
+    m.month_start,
+    COALESCE(f.freezing_days, 0) AS freezing_days
+  FROM month_spine m
+  LEFT JOIN london_freezes f
+    ON m.month_start = f.obs_month
+  ORDER BY m.month_start ASC;
+explanation: Filtering the right-hand table inside a CTE before LEFT JOIN prevents outer-join elimination and ensures warm months still appear with freezing_days = 0.
+---
+
+Generate a 12-month calendar spine (`2024-01-01` through `2024-12-01`) with `WITH RECURSIVE`.
+
+Pre-aggregate freezing days (`temp_min_c < 0.0`) for `city = 'London'` in `open_meteo_weather` grouped by `CAST(DATE_TRUNC('month', obs_date) AS DATE)`, then `LEFT JOIN` to the month spine.
+
+Return 12 rows ordered by `month_start` ascending:
+
+- `month_start` (`DATE`)
+- `freezing_days` (`0` for months with no sub-zero days)

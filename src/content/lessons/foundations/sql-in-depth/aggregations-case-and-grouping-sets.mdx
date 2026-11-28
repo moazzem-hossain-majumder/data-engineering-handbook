@@ -1,0 +1,261 @@
+---
+title: Aggregations, CASE Pivots, and GROUPING SETS
+description: Build conditional aggregations, SQL pivots with CASE and FILTER, and multi-grain rollups using GROUPING SETS and GROUPING().
+track: foundations
+module: sql-in-depth
+moduleNumber: 4
+order: 2
+difficulty: beginner
+estimatedMinutes: 20
+prerequisites:
+  - filtering-joins-and-nulls
+tags:
+  - sql
+  - aggregation
+  - grouping-sets
+  - case-when
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Finance teams rarely ask for one flat group-by table. They want Manhattan vs. Queens totals split by Card vs. Cash, plus a borough subtotal row and a grand total row, all reconciled to the penny in a single query. Issuing three separate `SELECT ... GROUP BY` queries glued together with `UNION ALL` scans the underlying Parquet files three times and invites subtle filter drift whenever one branch gets edited without the others. Mastering conditional aggregation (`CASE` and `FILTER`) alongside `GROUPING SETS` computes multi-grain summaries and pivoted breakdowns in one table scan.
+
+## Core idea
+
+A `GROUP BY` clause collapses rows sharing identical grouping keys into one output row per distinct key tuple. Before aggregation runs, `WHERE` drops individual input rows; after aggregation finishes, `HAVING` drops entire summarized groups based on aggregate results such as `HAVING SUM(total_amount) > 10000`. Pushing row-level filters into `WHERE` rather than `HAVING` reduces the number of tuples entering the hash table and keeps plans fast.
+
+When you need several slices side by side in columns instead of stacked in rows, use conditional aggregation. Classic ANSI SQL wraps `CASE WHEN` inside an aggregate:
+
+- `SUM(CASE WHEN payment_type = 1 THEN total_amount ELSE 0 END)` computes card revenue while leaving cash rows in the same group.
+- `COUNT(CASE WHEN tip_amount > 0 THEN 1 END)` counts only matching rows because `CASE` defaults to `NULL` when no branch matches, and `COUNT(expr)` ignores `NULL`.
+- DuckDB and PostgreSQL also support the cleaner `FILTER (WHERE ...)` clause: `COUNT(*) FILTER (WHERE tip_amount > 0)`.
+
+When you need multiple aggregation levels stacked vertically in one pass, use `GROUPING SETS`, `ROLLUP`, or `CUBE`:
+
+- `GROUPING SETS ((a, b), (a), ())` explicitly lists the exact grouping combinations to compute: detail `(a, b)`, subtotal `(a)`, and grand total `()`.
+- `ROLLUP(a, b)` is shorthand for `GROUPING SETS ((a, b), (a), ())`, ideal for strict hierarchies such as `(borough, zone)` or `(year, month, day)`.
+- `CUBE(a, b)` generates all $2^n$ subsets: `(a, b)`, `(a)`, `(b)`, and `()`.
+
+```mermaid
+flowchart TD
+  Fact["Filtered Taxi + Zone Rows"] --> GS["GROUP BY GROUPING SETS"]
+  GS --> Detail["(borough, payment_type): detail cells"]
+  GS --> Subtotal["(borough): payment_type set to NULL, GROUPING = 1"]
+  GS --> Grand["(): both set to NULL, GROUPING = 1"]
+```
+
+Because `GROUPING SETS` inserts `NULL` as a placeholder for rolled-up dimensions, real `NULL` values in your data become indistinguishable from subtotal rows unless you inspect the `GROUPING(col)` bitmask. `GROUPING(col)` returns `1` when `col` is rolled up into a subtotal and `0` when `col` is a real grouping key.
+
+## Worked example
+
+Consider a single-pass revenue summary across `Manhattan` and `Queens` split by Card (`1`) and Cash (`2`), including per-borough subtotals and an overall grand total, plus a count of tipped trips via `FILTER`:
+
+```sql
+SELECT
+  CASE
+    WHEN GROUPING(z.borough) = 1 THEN 'ALL BOROUGHS'
+    ELSE z.borough
+  END AS borough,
+  CASE
+    WHEN GROUPING(t.payment_type) = 1 THEN 'ALL PAYMENTS'
+    WHEN t.payment_type = 1 THEN 'Card'
+    WHEN t.payment_type = 2 THEN 'Cash'
+    ELSE 'Other'
+  END AS payment_method,
+  COUNT(*) AS trips,
+  COUNT(*) FILTER (WHERE t.tip_amount > 0) AS tipped_trips,
+  ROUND(SUM(t.total_amount), 2) AS total_revenue
+FROM nyc_yellow_taxi t
+JOIN nyc_taxi_zones z
+  ON t.pu_location_id = z.location_id
+WHERE z.borough IN ('Manhattan', 'Queens')
+  AND t.payment_type IN (1, 2)
+GROUP BY GROUPING SETS ((z.borough, t.payment_type), (z.borough), ())
+ORDER BY GROUPING(z.borough), z.borough, GROUPING(t.payment_type), t.payment_type;
+```
+
+Executing this query in DuckDB outputs:
+
+```text
+borough      | payment_method | trips | tipped_trips | total_revenue
+-------------+----------------+-------+--------------+--------------
+Manhattan    | Card           | 28115 |        27019 |     659390.65
+Manhattan    | Cash           |  5100 |            0 |      98588.66
+Manhattan    | ALL PAYMENTS   | 33215 |        27019 |     757979.31
+Queens       | Card           |  2743 |         2499 |     211917.08
+Queens       | Cash           |   699 |            0 |      37261.75
+Queens       | ALL PAYMENTS   |  3442 |         2499 |     249178.83
+ALL BOROUGHS | ALL PAYMENTS   | 36657 |        29518 |    1007158.14
+```
+
+Key lines explained:
+
+- `WHEN GROUPING(t.payment_type) = 1 THEN 'ALL PAYMENTS'` appears _before_ `WHEN t.payment_type = 1 ... ELSE 'Other'`. If you omit the `GROUPING()` check and rely on `COALESCE` or an `ELSE 'Other'` branch, subtotal rows get mislabeled as `'Other'` because `t.payment_type` is `NULL` on subtotal rows.
+- `COUNT(*) FILTER (WHERE t.tip_amount > 0)` reveals a real domain quirk in NYC TLC meters: all 5,799 cash trips across both boroughs record `0` tipped trips because cash tips are not logged electronically.
+- `ORDER BY GROUPING(z.borough), z.borough, GROUPING(t.payment_type), t.payment_type` forces detail rows (`GROUPING = 0`) cleanly above their subtotal (`GROUPING = 1`) and places the grand total last.
+
+## Common mistakes
+
+- **Using `COALESCE(col, 'Total')` without checking `GROUPING(col)`:** Symptom: if a column already contains genuine `NULL` values (such as `passenger_count`), both the missing-data group and the grand total display `'Total'`. Fix: test `GROUPING(col) = 1` explicitly in a `CASE` expression before labeling missing values.
+- **Writing `COUNT(CASE WHEN cond THEN 1 ELSE 0 END)`:** Symptom: conditional counts return the total row count of the group instead of matching rows. Fix: omit `ELSE 0` (or write `ELSE NULL`) because `COUNT()` counts `0` just like `1` and only skips `NULL`; better yet, use `COUNT(*) FILTER (WHERE cond)` in engines that support it.
+- **Putting row-level predicates in `HAVING` instead of `WHERE`:** Symptom: `SELECT z.borough, COUNT(*) FROM ... GROUP BY z.borough HAVING z.borough = 'Queens'` fails or forces the engine to hash every borough before discarding 90% of groups. Fix: place row and dimension filters in `WHERE`, and reserve `HAVING` strictly for conditions involving aggregates.
+- **Duplicating aggregates across `UNION ALL` branches:** Symptom: running three separate `GROUP BY` queries for detail, subtotal, and grand total triples I/O and risks inconsistent `WHERE` clauses over time. Fix: replace multi-branch aggregation unions with a single `GROUPING SETS` or `ROLLUP` clause.
+
+## Practice
+
+Put conditional aggregation, `CASE` pivots, and `GROUPING SETS` to work in the interactive SQL workspace:
+
+- <a href={withBase('/problems/sql-09-taxi-zone-borough-revenue/')}>sql-09-taxi-zone-borough-revenue</a>: join trips to zones and aggregate borough-level trip volume and revenue.
+- <a href={withBase('/problems/sql-13-weather-case-city-pivot/')}>sql-13-weather-case-city-pivot</a>: pivot city metrics into columns with conditional `CASE WHEN` expressions.
+- <a href={withBase('/problems/sql-15-taxi-grouping-sets-vendor-pay/')}>sql-15-taxi-grouping-sets-vendor-pay</a>: compute vendor, payment, and overall totals in a single `GROUPING SETS` scan.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="sql-aggregations-case-and-grouping-sets"
+  questions={[
+    {
+      id: 'q1-case-count-else-zero',
+      prompt: 'Why does COUNT(CASE WHEN tip_amount > 0 THEN 1 ELSE 0 END) return the wrong count of tipped trips?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'CASE cannot appear inside COUNT().',
+          explanation: 'Conditional CASE expressions inside aggregate functions are standard ANSI SQL.',
+        },
+        {
+          label: 'B',
+          text: 'COUNT() counts every non-null value including 0, so ELSE 0 makes non-matching rows count as 1.',
+          explanation: 'Omit ELSE 0 (leaving NULL for non-matching rows) or switch to SUM(CASE WHEN ... THEN 1 ELSE 0 END) or COUNT(*) FILTER (WHERE ...).',
+        },
+        {
+          label: 'C',
+          text: 'DuckDB treats 0 as FALSE and raises a type mismatch.',
+          explanation: 'DuckDB counts integer 0 as a normal non-null value without raising an error.',
+        },
+        {
+          label: 'D',
+          text: 'COUNT() skips negative tips automatically.',
+          explanation: 'COUNT(expr) checks only whether expr IS NOT NULL, regardless of numeric sign.',
+        },
+      ],
+    },
+    {
+      id: 'q2-grouping-function',
+      prompt: 'What problem does GROUPING(z.borough) solve in a GROUP BY GROUPING SETS query?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'It sorts NULL rows above non-null rows automatically.',
+          explanation: 'GROUPING() returns an integer 0 or 1; sorting happens only if you include it in ORDER BY.',
+        },
+        {
+          label: 'B',
+          text: 'It filters out zero-count groups before output.',
+          explanation: 'Filtering aggregate groups is the job of HAVING, not GROUPING().',
+        },
+        {
+          label: 'C',
+          text: 'It returns 1 for synthesized subtotal NULLs and 0 for actual data rows, preventing collisions with real NULLs.',
+          explanation: 'Checking GROUPING(col) = 1 separates subtotal rows from records whose natural attribute is NULL.',
+        },
+        {
+          label: 'D',
+          text: 'It forces the optimizer to skip hash aggregation.',
+          explanation: 'GROUPING() reads metadata from the grouping set execution without disabling hash aggregation.',
+        },
+      ],
+    },
+    {
+      id: 'q3-rollup-expansion',
+      prompt: 'Which grouping sets are equivalent to GROUP BY ROLLUP(borough, payment_type)?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'GROUPING SETS ((borough, payment_type), (borough), ())',
+          explanation: 'ROLLUP strips columns from right to left down to the empty grand-total set ().',
+        },
+        {
+          label: 'B',
+          text: 'GROUPING SETS ((borough, payment_type), (borough), (payment_type), ())',
+          explanation: 'Including (payment_type) by itself produces CUBE(borough, payment_type), not ROLLUP.',
+        },
+        {
+          label: 'C',
+          text: 'GROUPING SETS ((borough), (payment_type))',
+          explanation: 'ROLLUP always includes the full tuple and the empty tuple ().',
+        },
+        {
+          label: 'D',
+          text: 'GROUPING SETS ((borough, payment_type))',
+          explanation: 'A single tuple behaves like an ordinary GROUP BY without subtotals.',
+        },
+      ],
+    },
+    {
+      id: 'q4-where-vs-having',
+      prompt: 'When should a condition live in HAVING instead of WHERE?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Whenever filtering on a categorical string column like borough.',
+          explanation: 'Row-level dimension filters belong in WHERE so unneeded rows never enter aggregation.',
+        },
+        {
+          label: 'B',
+          text: 'Whenever you want to filter NULL values before joining.',
+          explanation: 'Join-time and pre-aggregation filtering belong in ON or WHERE.',
+        },
+        {
+          label: 'C',
+          text: 'Whenever the query uses DISTINCT.',
+          explanation: 'HAVING requires or implies grouping and tests post-aggregation conditions.',
+        },
+        {
+          label: 'D',
+          text: 'When the predicate tests an aggregated metric such as COUNT(*) >= 10 or SUM(total_amount) > 5000.',
+          explanation: 'Aggregates are not computed yet during WHERE evaluation, so post-group thresholds must go in HAVING.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (COUNT counts 0 as non-null), 2-C (GROUPING distinguishes rolled-up NULLs), 3-A (ROLLUP strips right-to-left), 4-D
+    (HAVING filters aggregated metrics).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'DuckDB Documentation: GROUP BY, GROUPING SETS, ROLLUP, and CUBE',
+      url: 'https://duckdb.org/docs/sql/query_syntax/grouping_sets.html',
+      note: 'Syntax reference and execution details for multi-dimensional grouping sets in DuckDB.',
+    },
+    {
+      title: 'DuckDB Documentation: Aggregate FILTER Clause',
+      url: 'https://duckdb.org/docs/sql/query_syntax/filter.html',
+      note: 'Clean conditional aggregation syntax compared with legacy CASE WHEN wrappers.',
+    },
+    {
+      title: 'PostgreSQL Manual: GROUPING SETS, CUBE, and ROLLUP',
+      url: 'https://www.postgresql.org/docs/current/queries-table-expressions.html#QUERIES-GROUPING-SETS',
+      note: 'Standard specification for GROUPING() bitmasks and multi-level rollups.',
+    },
+  ]}
+/>

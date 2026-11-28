@@ -1,0 +1,55 @@
+---
+id: sql-26-left-join-anti-dropoff-zones
+title: Unvisited Dropoff Zones via LEFT JOIN Anti-Join
+type: sql
+difficulty: intermediate
+module: sql-in-depth
+tags:
+  - anti-join
+  - left-join
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+  - nyc_taxi_zones
+prompt: 'Use a LEFT JOIN ... IS NULL anti-join pattern between nyc_taxi_zones and nyc_yellow_taxi to find all zones that never appear as a dropoff location (do_location_id). Return location_id, borough, and zone, ordered by location_id ascending.'
+starterCode: |
+  SELECT
+    z.location_id,
+    z.borough,
+    z.zone
+  FROM nyc_taxi_zones z
+  LEFT JOIN nyc_yellow_taxi t
+    ON z.location_id = t.do_location_id
+  -- Keep only unmatched dimension rows
+  ORDER BY z.location_id ASC;
+hints:
+  - 'Unmatched rows from a LEFT JOIN receive NULL in all right-table columns.'
+  - 'Filter with WHERE t.do_location_id IS NULL.'
+  - 'Because unmatched zones appear only once, no DISTINCT is required, though sorting by z.location_id ASC keeps output deterministic.'
+expectedQuery: |
+  SELECT
+    z.location_id,
+    z.borough,
+    z.zone
+  FROM nyc_taxi_zones z
+  LEFT JOIN nyc_yellow_taxi t
+    ON z.location_id = t.do_location_id
+  WHERE t.do_location_id IS NULL
+  ORDER BY z.location_id ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    z.location_id,
+    z.borough,
+    z.zone
+  FROM nyc_taxi_zones z
+  LEFT JOIN nyc_yellow_taxi t
+    ON z.location_id = t.do_location_id
+  WHERE t.do_location_id IS NULL
+  ORDER BY z.location_id ASC;
+explanation: Filtering on IS NULL against the join key of the right-hand table after a LEFT JOIN is the classic relational anti-join idiom.
+---
+
+Use a `LEFT JOIN` anti-join between `nyc_taxi_zones` (`z`) and `nyc_yellow_taxi` (`t`) on `z.location_id = t.do_location_id` to find every zone that never received a dropoff trip.
+
+Return `location_id`, `borough`, and `zone`, ordered by `location_id` ascending.

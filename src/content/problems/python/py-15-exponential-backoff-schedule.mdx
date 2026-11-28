@@ -1,0 +1,114 @@
+---
+id: py-15-exponential-backoff-schedule
+title: Compute Capped Exponential Backoff Delay Schedules
+type: python
+difficulty: beginner
+module: python-for-data
+tags:
+  - retries
+  - backoff
+  - jitter
+  - math
+prompt: Implement compute_backoff_delays(attempts, base_delay=0.5, max_delay=30.0, factor=2.0, jitter_fn=None) to produce capped exponential wait durations with optional deterministic or random jitter.
+starterCode: |
+  from typing import Callable
+
+
+  def compute_backoff_delays(
+      attempts: int,
+      base_delay: float = 0.5,
+      max_delay: float = 30.0,
+      factor: float = 2.0,
+      jitter_fn: Callable[[float], float] | None = None,
+  ) -> list[float]:
+      # Validate parameters and compute [min(max_delay, base_delay * factor**i), ...]
+      raise NotImplementedError
+hints:
+  - 'Validate attempts >= 0, base_delay > 0, max_delay >= base_delay, and factor >= 1.0.'
+  - 'For retry index i in range(attempts), compute capped = min(max_delay, base_delay * (factor ** i)).'
+  - 'If jitter_fn is given, clamp float(jitter_fn(capped)) into [0.0, max_delay].'
+solution: |
+  from typing import Callable
+
+
+  def compute_backoff_delays(
+      attempts: int,
+      base_delay: float = 0.5,
+      max_delay: float = 30.0,
+      factor: float = 2.0,
+      jitter_fn: Callable[[float], float] | None = None,
+  ) -> list[float]:
+      if attempts < 0:
+          raise ValueError(f"attempts must be >= 0, got {attempts}")
+      if base_delay <= 0:
+          raise ValueError(f"base_delay must be > 0, got {base_delay}")
+      if max_delay < base_delay:
+          raise ValueError(f"max_delay ({max_delay}) must be >= base_delay ({base_delay})")
+      if factor < 1.0:
+          raise ValueError(f"factor must be >= 1.0, got {factor}")
+
+      delays: list[float] = []
+      for i in range(attempts):
+          capped = min(max_delay, float(base_delay) * (float(factor) ** i))
+          if jitter_fn is not None:
+              val = float(jitter_fn(capped))
+              val = min(float(max_delay), max(0.0, val))
+              delays.append(val)
+          else:
+              delays.append(float(capped))
+      return delays
+tests: |
+  def test_computes_capped_exponential_schedule():
+      assert compute_backoff_delays(5, base_delay=1.0, max_delay=10.0, factor=2.0) == [
+          1.0,
+          2.0,
+          4.0,
+          8.0,
+          10.0,
+      ]
+
+  def test_zero_attempts_returns_empty_list():
+      assert compute_backoff_delays(0) == []
+
+  def test_applies_and_clamps_jitter_fn():
+      out = compute_backoff_delays(
+          3,
+          base_delay=1.0,
+          max_delay=5.0,
+          factor=2.0,
+          jitter_fn=lambda cap: cap * 0.5,
+      )
+      assert out == [0.5, 1.0, 2.0]
+
+      clamped = compute_backoff_delays(
+          2,
+          base_delay=2.0,
+          max_delay=3.0,
+          jitter_fn=lambda cap: cap + 10.0,
+      )
+      assert clamped == [3.0, 3.0]
+
+  def test_invalid_inputs_raise_value_error():
+      for kwargs in [
+          {"attempts": -1},
+          {"attempts": 2, "base_delay": 0.0},
+          {"attempts": 2, "base_delay": 5.0, "max_delay": 2.0},
+          {"attempts": 2, "factor": 0.5},
+      ]:
+          raised = False
+          try:
+              compute_backoff_delays(**kwargs)
+          except ValueError:
+              raised = True
+          assert raised
+explanation: Capping exponential backoff and injecting a jitter callable prevents synchronized retry storms across concurrent workers while keeping unit tests deterministic.
+---
+
+Implement `compute_backoff_delays(attempts: int, base_delay: float = 0.5, max_delay: float = 30.0, factor: float = 2.0, jitter_fn: Callable[[float], float] | None = None) -> list[float]`.
+
+Requirements:
+
+- Validate `attempts >= 0`, `base_delay > 0`, `max_delay >= base_delay`, and `factor >= 1.0` (raising `ValueError` otherwise).
+- For each retry index `i` from `0` to `attempts - 1`, compute `capped = min(max_delay, base_delay * (factor ** i))`.
+- If `jitter_fn` is provided, pass `capped` to `jitter_fn(capped)` and clamp the returned float to `[0.0, max_delay]`.
+- Return the list of `attempts` float wait durations.

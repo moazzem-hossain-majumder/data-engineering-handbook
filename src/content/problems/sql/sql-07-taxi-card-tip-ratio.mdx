@@ -1,0 +1,58 @@
+---
+id: sql-07-taxi-card-tip-ratio
+title: Credit Card Tip Percentage by Vendor
+type: sql
+difficulty: beginner
+module: sql-in-depth
+tags:
+  - filtering
+  - arithmetic
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+prompt: 'For credit card trips (payment_type = 1) with fare_amount > 0 in nyc_yellow_taxi, compute vendor_id, trip_count, and avg_tip_pct (average of tip_amount / fare_amount * 100, rounded to 2 decimal places). Order by vendor_id ascending.'
+starterCode: |
+  SELECT
+    vendor_id,
+    COUNT(*) AS trip_count
+  FROM nyc_yellow_taxi
+  -- Filter payment_type = 1 AND fare_amount > 0, compute ROUND(AVG(tip_amount / fare_amount) * 100, 2) AS avg_tip_pct
+  GROUP BY vendor_id
+  ORDER BY vendor_id ASC;
+hints:
+  - 'Always guard division with fare_amount > 0 to avoid divide-by-zero or distorted negative-fare ratios.'
+  - 'Use ROUND(AVG(tip_amount / fare_amount) * 100, 2) AS avg_tip_pct.'
+  - 'Note that cash trips (payment_type = 2) rarely record tips, so filtering payment_type = 1 avoids biasing the average.'
+expectedQuery: |
+  SELECT
+    vendor_id,
+    COUNT(*) AS trip_count,
+    ROUND(AVG(tip_amount / fare_amount) * 100, 2) AS avg_tip_pct
+  FROM nyc_yellow_taxi
+  WHERE payment_type = 1
+    AND fare_amount > 0
+  GROUP BY vendor_id
+  ORDER BY vendor_id ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    vendor_id,
+    COUNT(*) AS trip_count,
+    ROUND(AVG(tip_amount / fare_amount) * 100, 2) AS avg_tip_pct
+  FROM nyc_yellow_taxi
+  WHERE payment_type = 1
+    AND fare_amount > 0
+  GROUP BY vendor_id
+  ORDER BY vendor_id ASC;
+explanation: Filtering to positive-fare card trips prevents divide-by-zero errors and excludes unrecorded cash tips when measuring average tip percentage across vendors.
+---
+
+Filter `nyc_yellow_taxi` to credit card trips (`payment_type = 1`) with `fare_amount > 0`.
+
+Group by `vendor_id` and return:
+
+- `vendor_id`
+- `trip_count`
+- `avg_tip_pct`: mean of `(tip_amount / fare_amount) * 100`, rounded to 2 decimal places
+
+Order by `vendor_id` ascending.

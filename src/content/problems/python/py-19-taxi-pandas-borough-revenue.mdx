@@ -1,0 +1,106 @@
+---
+id: py-19-taxi-pandas-borough-revenue
+title: Rank Top Pickup Boroughs by Taxi Revenue with Pandas
+type: python
+difficulty: intermediate
+module: python-for-data
+tags:
+  - pandas
+  - joins
+  - nyc-taxi
+  - parquet
+datasets:
+  - nyc_yellow_taxi
+  - nyc_taxi_zones
+prompt: Implement top_pickup_boroughs(trips_path, zones_path, top_n=5) in pandas by joining trips to TLC zones on pickup location, excluding Unknown and N/A boroughs, and ranking by total_revenue descending.
+starterCode: |
+  import pandas as pd
+
+
+  def top_pickup_boroughs(
+      trips_path: str,
+      zones_path: str,
+      top_n: int = 5,
+  ) -> list[dict[str, object]]:
+      # Read both Parquet datasets, join on pu_location_id == location_id, filter, aggregate, and rank
+      raise NotImplementedError
+hints:
+  - 'Merge trips and zones with trips.merge(zones, left_on="pu_location_id", right_on="location_id", how="inner").'
+  - 'Filter out null boroughs and rows where borough is in {"Unknown", "N/A"}.'
+  - 'Sort aggregated rows by ["total_revenue", "borough"] with ascending=[False, True] and slice [:top_n].'
+solution: |
+  import pandas as pd
+
+
+  def top_pickup_boroughs(
+      trips_path: str,
+      zones_path: str,
+      top_n: int = 5,
+  ) -> list[dict[str, object]]:
+      if top_n < 1:
+          raise ValueError(f"top_n must be >= 1, got {top_n}")
+
+      trips = pd.read_parquet(trips_path)
+      zones = pd.read_parquet(zones_path)
+      merged = trips.merge(
+          zones[["location_id", "borough"]],
+          left_on="pu_location_id",
+          right_on="location_id",
+          how="inner",
+      )
+      valid = merged[merged["borough"].notna() & ~merged["borough"].isin(["Unknown", "N/A"])]
+
+      grouped = (
+          valid.groupby("borough", as_index=False)
+          .agg(
+              trip_count=("total_amount", "count"),
+              total_revenue=("total_amount", "sum"),
+              avg_distance=("trip_distance", "mean"),
+          )
+          .sort_values(["total_revenue", "borough"], ascending=[False, True])
+          .head(top_n)
+      )
+
+      return [
+          {
+              "borough": str(row["borough"]),
+              "trip_count": int(row["trip_count"]),
+              "total_revenue": round(float(row["total_revenue"]), 2),
+              "avg_distance": round(float(row["avg_distance"]), 2),
+          }
+          for _, row in grouped.iterrows()
+      ]
+tests: |
+  import os
+
+
+  def test_top_pickup_boroughs_ranking_and_exclusions():
+      data_dir = os.environ.get("DATA_DIR", "/data")
+      trips_path = os.path.join(data_dir, "nyc_yellow_taxi.parquet")
+      zones_path = os.path.join(data_dir, "nyc_taxi_zones.parquet")
+      res = top_pickup_boroughs(trips_path, zones_path, top_n=5)
+      assert [r["borough"] for r in res] == ["Manhattan", "Queens", "Brooklyn", "Bronx", "EWR"]
+      assert res[0]["trip_count"] == 35288
+      assert res[1]["avg_distance"] > res[0]["avg_distance"]
+
+  def test_top_n_limit_respected():
+      data_dir = os.environ.get("DATA_DIR", "/data")
+      res = top_pickup_boroughs(
+          os.path.join(data_dir, "nyc_yellow_taxi.parquet"),
+          os.path.join(data_dir, "nyc_taxi_zones.parquet"),
+          top_n=2,
+      )
+      assert len(res) == 2
+      assert res[0]["total_revenue"] > res[1]["total_revenue"]
+explanation: Joining fact trips to a small dimension lookup table and explicitly filtering unknown sentinel categories produces clean borough-level revenue rankings.
+---
+
+Implement `top_pickup_boroughs(trips_path: str, zones_path: str, top_n: int = 5) -> list[dict[str, object]]` using `pandas`.
+
+Requirements:
+
+- Read `/data/nyc_yellow_taxi.parquet` (`trips_path`) and `/data/nyc_taxi_zones.parquet` (`zones_path`).
+- Raise `ValueError` if `top_n < 1`.
+- Join trips to zones on `pu_location_id == location_id`, excluding rows where `borough` is null, `"Unknown"`, or `"N/A"`.
+- Aggregate per `borough`: `trip_count` (`int`), `total_revenue` (sum of `total_amount`, rounded to 2 decimals), and `avg_distance` (mean of `trip_distance`, rounded to 2 decimals).
+- Order by `total_revenue` descending (tie-breaking on `borough` ascending) and return the top `top_n` dictionaries.

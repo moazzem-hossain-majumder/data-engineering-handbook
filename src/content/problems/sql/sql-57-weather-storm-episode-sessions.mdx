@@ -1,0 +1,131 @@
+---
+id: sql-57-weather-storm-episode-sessions
+title: Sessionize Multi-Day Storm Episodes per City
+type: sql
+difficulty: advanced
+module: sql-in-depth
+tags:
+  - sessionization
+  - window-functions
+  - weather
+datasets:
+  - open_meteo_weather
+prompt: "Filter open_meteo_weather to storm days (precip_mm >= 10.0 OR wind_max_kmh >= 40.0). Within each city ordered by obs_date ASC, start a new storm episode whenever the day gap from the previous storm day exceeds 2 days (DATE_DIFF('day', prev_obs_date, obs_date) > 2 or NULL), assigning episode_id via running SUM per city. Return episodes with storm_days >= 2: city, episode_id, episode_start, episode_end, storm_days, total_precip_mm (ROUND(SUM(precip_mm), 2)), and peak_wind_kmh (MAX(wind_max_kmh)), ordered by storm_days DESC, total_precip_mm DESC, city ASC, episode_start ASC."
+starterCode: |
+  WITH storm_days AS (
+    SELECT
+      city,
+      obs_date,
+      precip_mm,
+      wind_max_kmh,
+      DATE_DIFF(
+        'day',
+        LAG(obs_date) OVER (PARTITION BY city ORDER BY obs_date ASC),
+        obs_date
+      ) AS gap_days
+    FROM open_meteo_weather
+    WHERE precip_mm >= 10.0 OR wind_max_kmh >= 40.0
+  )
+  -- Assign episode_id per city using gap_days > 2, aggregate, and keep HAVING COUNT(*) >= 2
+  SELECT * FROM storm_days LIMIT 10;
+hints:
+  - 'Compute episode_id = SUM(CASE WHEN gap_days IS NULL OR gap_days > 2 THEN 1 ELSE 0 END) OVER (PARTITION BY city ORDER BY obs_date ASC).'
+  - 'Group by city, episode_id and compute MIN(obs_date) AS episode_start, MAX(obs_date) AS episode_end, COUNT(*) AS storm_days, ROUND(SUM(precip_mm), 2) AS total_precip_mm, MAX(wind_max_kmh) AS peak_wind_kmh.'
+  - 'Keep HAVING COUNT(*) >= 2 and sort by storm_days DESC, total_precip_mm DESC, city ASC, episode_start ASC.'
+expectedQuery: |
+  WITH storm_days AS (
+    SELECT
+      city,
+      obs_date,
+      precip_mm,
+      wind_max_kmh,
+      DATE_DIFF(
+        'day',
+        LAG(obs_date) OVER (PARTITION BY city ORDER BY obs_date ASC),
+        obs_date
+      ) AS gap_days
+    FROM open_meteo_weather
+    WHERE precip_mm >= 10.0 OR wind_max_kmh >= 40.0
+  ),
+  episodes AS (
+    SELECT
+      city,
+      obs_date,
+      precip_mm,
+      wind_max_kmh,
+      SUM(CASE WHEN gap_days IS NULL OR gap_days > 2 THEN 1 ELSE 0 END) OVER (
+        PARTITION BY city
+        ORDER BY obs_date ASC
+      ) AS episode_id
+    FROM storm_days
+  )
+  SELECT
+    city,
+    episode_id,
+    MIN(obs_date) AS episode_start,
+    MAX(obs_date) AS episode_end,
+    COUNT(*) AS storm_days,
+    ROUND(SUM(precip_mm), 2) AS total_precip_mm,
+    MAX(wind_max_kmh) AS peak_wind_kmh
+  FROM episodes
+  GROUP BY city, episode_id
+  HAVING COUNT(*) >= 2
+  ORDER BY storm_days DESC, total_precip_mm DESC, city ASC, episode_start ASC;
+orderByMatters: true
+solution: |
+  WITH storm_days AS (
+    SELECT
+      city,
+      obs_date,
+      precip_mm,
+      wind_max_kmh,
+      DATE_DIFF(
+        'day',
+        LAG(obs_date) OVER (PARTITION BY city ORDER BY obs_date ASC),
+        obs_date
+      ) AS gap_days
+    FROM open_meteo_weather
+    WHERE precip_mm >= 10.0 OR wind_max_kmh >= 40.0
+  ),
+  episodes AS (
+    SELECT
+      city,
+      obs_date,
+      precip_mm,
+      wind_max_kmh,
+      SUM(CASE WHEN gap_days IS NULL OR gap_days > 2 THEN 1 ELSE 0 END) OVER (
+        PARTITION BY city
+        ORDER BY obs_date ASC
+      ) AS episode_id
+    FROM storm_days
+  )
+  SELECT
+    city,
+    episode_id,
+    MIN(obs_date) AS episode_start,
+    MAX(obs_date) AS episode_end,
+    COUNT(*) AS storm_days,
+    ROUND(SUM(precip_mm), 2) AS total_precip_mm,
+    MAX(wind_max_kmh) AS peak_wind_kmh
+  FROM episodes
+  GROUP BY city, episode_id
+  HAVING COUNT(*) >= 2
+  ORDER BY storm_days DESC, total_precip_mm DESC, city ASC, episode_start ASC;
+explanation: Tolerating a 2-day quiet gap via sessionization merges front-to-back storm waves belonging to the same weather system, whereas strict gaps-and-islands would split them.
+---
+
+Filter `open_meteo_weather` to storm days (`precip_mm >= 10.0 OR wind_max_kmh >= 40.0`).
+
+Unlike strict contiguous islands, treat two storm days separated by at most 2 days (`gap_days <= 2`) as part of the same storm episode (`episode_id` increments per `city` when `gap_days IS NULL OR gap_days > 2`).
+
+Keep episodes with `storm_days >= 2` and return:
+
+- `city`
+- `episode_id`
+- `episode_start`
+- `episode_end`
+- `storm_days`
+- `total_precip_mm` (`ROUND(SUM(precip_mm), 2)`)
+- `peak_wind_kmh` (`MAX(wind_max_kmh)`)
+
+Order by `storm_days DESC, total_precip_mm DESC, city ASC, episode_start ASC`.

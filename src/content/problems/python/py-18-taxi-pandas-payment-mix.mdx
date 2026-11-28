@@ -1,0 +1,71 @@
+---
+id: py-18-taxi-pandas-payment-mix
+title: Summarize NYC Taxi Payment Types with Pandas
+type: python
+difficulty: beginner
+module: python-for-data
+tags:
+  - pandas
+  - parquet
+  - nyc-taxi
+  - aggregation
+datasets:
+  - nyc_yellow_taxi
+prompt: Implement payment_type_summary(parquet_path) using pandas to return a dictionary keyed by payment_type integer with trip_count, total_revenue, and avg_tip.
+starterCode: |
+  import pandas as pd
+
+
+  def payment_type_summary(parquet_path: str) -> dict[int, dict[str, float | int]]:
+      df = pd.read_parquet(parquet_path)
+      # Group by payment_type and compute trip_count, total_revenue, avg_tip
+      raise NotImplementedError
+hints:
+  - 'Group by "payment_type" with as_index=False and aggregate count of total_amount, sum of total_amount, and mean of tip_amount.'
+  - 'Convert keys with int(row["payment_type"]) and trip counts with int(row["trip_count"]).'
+  - 'Round total_revenue and avg_tip with round(float(...), 2).'
+solution: |
+  import pandas as pd
+
+
+  def payment_type_summary(parquet_path: str) -> dict[int, dict[str, float | int]]:
+      df = pd.read_parquet(parquet_path)
+      grouped = df.groupby("payment_type", as_index=False).agg(
+          trip_count=("total_amount", "count"),
+          total_revenue=("total_amount", "sum"),
+          avg_tip=("tip_amount", "mean"),
+      )
+      return {
+          int(row["payment_type"]): {
+              "trip_count": int(row["trip_count"]),
+              "total_revenue": round(float(row["total_revenue"]), 2),
+              "avg_tip": round(float(row["avg_tip"]), 2),
+          }
+          for _, row in grouped.iterrows()
+      }
+tests: |
+  import os
+
+
+  def test_payment_types_and_total_trips():
+      path = os.path.join(os.environ.get("DATA_DIR", "/data"), "nyc_yellow_taxi.parquet")
+      res = payment_type_summary(path)
+      assert set(res.keys()) == {0, 1, 2, 3, 4}
+      assert sum(v["trip_count"] for v in res.values()) == 39478
+      assert res[1]["trip_count"] == 31243
+
+  def test_card_trips_have_higher_avg_tip_than_cash():
+      path = os.path.join(os.environ.get("DATA_DIR", "/data"), "nyc_yellow_taxi.parquet")
+      res = payment_type_summary(path)
+      assert res[1]["avg_tip"] > res[2]["avg_tip"]
+      assert res[2]["avg_tip"] == 0.0
+explanation: Aggregating by payment_type reveals both volume distribution and the classic NYC TLC pattern where cash tips are unrecorded (mean 0.0) while card tips are captured by the meter.
+---
+
+Implement `payment_type_summary(parquet_path: str) -> dict[int, dict[str, float | int]]` using `pandas`.
+
+Read `/data/nyc_yellow_taxi.parquet` and return a dictionary keyed by integer `payment_type`, where each value contains:
+
+- `trip_count`: integer number of trips
+- `total_revenue`: sum of `total_amount`, rounded to 2 decimal places
+- `avg_tip`: mean of `tip_amount`, rounded to 2 decimal places

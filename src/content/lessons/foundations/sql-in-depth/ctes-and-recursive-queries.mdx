@@ -1,0 +1,262 @@
+---
+title: CTEs and Recursive Queries
+description: Structure multi-stage transformations cleanly with WITH clauses and generate calendar spines or band hierarchies using WITH RECURSIVE.
+track: foundations
+module: sql-in-depth
+moduleNumber: 4
+order: 3
+difficulty: intermediate
+estimatedMinutes: 20
+prerequisites:
+  - aggregations-case-and-grouping-sets
+tags:
+  - sql
+  - cte
+  - recursive-cte
+  - date-spine
+lastReviewed: '2026-11-28'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Deeply nested subqueries turn a 40-line analytical model into an inside-out puzzle where readers have to scroll to the innermost parentheses just to find the source table. Worse, sparse event logs create invisible holes in time-series charts: if Newark Airport had only one sampled pickup in January 2024, a `GROUP BY CAST(pickup_at AS DATE)` returns a single row and silently drops the other 30 calendar days. Common Table Expressions (`WITH`) decompose multi-grain transformations top-to-bottom, and `WITH RECURSIVE` builds complete date spines, numeric sequences, and tree walks inside pure SQL without relying on external helper tables.
+
+## Core idea
+
+A Common Table Expression (CTE) defines a named, temporary result set scoped to one SQL statement. Chaining CTEs lets you separate distinct grains cleanly: stage one aggregates events to daily totals, stage two joins dimensions or computes ratios, and the final `SELECT` orders the deliverable. In modern analytical engines such as DuckDB and PostgreSQL 12+, non-recursive CTEs are inlined by default unless referenced multiple times or explicitly annotated with `AS MATERIALIZED`, meaning readable CTE pipelines incur little or no unnecessary materialization overhead. When a single large scan feeds three downstream branches, `AS MATERIALIZED` forces the engine to cache that intermediate result once in memory rather than re-reading Parquet files three times.
+
+`WITH RECURSIVE` extends this mechanism so a CTE can reference itself iteratively. Every recursive CTE has two parts separated by `UNION ALL` (or `UNION` when deduplicating cyclic graph edges):
+
+1. **Anchor member:** a non-recursive `SELECT` that seeds the working table at iteration zero.
+2. **Recursive member:** a `SELECT` referencing the CTE name itself to derive the next batch of rows from the previous batch.
+
+Execution repeats until the recursive step returns zero rows. Missing or broken termination conditions create an infinite loop (capped by engine recursion limits, such as DuckDB's `max_expression_depth` or PostgreSQL `statement_timeout`). Always test recursive anchor bounds on small ranges before scaling up across multi-year calendars.
+
+```mermaid
+flowchart TD
+  Anchor["1. Anchor SELECT: DATE '2024-01-01'"] --> Working["Working Table (current row)"]
+  Working -->|"2. Recursive SELECT: trip_date + INTERVAL '1 day'"| Guard{"Before DATE '2024-01-31'?"}
+  Guard -->|"True: emit next date"| Working
+  Guard -->|"False: 0 rows returned"| Done["Complete 31-day spine ready for LEFT JOIN"]
+```
+
+For numeric or calendar spines in DuckDB, `GENERATE_SERIES` or `RANGE` also work, yet `WITH RECURSIVE` remains essential across ANSI SQL dialects (Postgres, Snowflake, BigQuery, SQLite, Trino) and handles graph traversals, org-chart trees, and bill-of-materials hierarchies that simple range functions cannot express.
+
+## Worked example
+
+Suppose an operations dashboard tracks daily Newark Airport (`pu_location_id = 1`) yellow-taxi pickups across January 2024. Sampling produced only one EWR pickup in the dataset, so a plain `GROUP BY` loses 30 days. Pairing a recursive calendar spine (`jan_dates`) with a pre-aggregated fact CTE (`daily_ewr_pickups`) guarantees one row per calendar day:
+
+```sql
+WITH RECURSIVE jan_dates AS (
+  SELECT DATE '2024-01-01' AS trip_date
+  UNION ALL
+  SELECT trip_date + INTERVAL '1 day'
+  FROM jan_dates
+  WHERE DATE '2024-01-31' > trip_date
+),
+daily_ewr_pickups AS (
+  SELECT
+    CAST(pickup_at AS DATE) AS trip_date,
+    COUNT(*) AS trips,
+    ROUND(SUM(total_amount), 2) AS revenue
+  FROM nyc_yellow_taxi
+  WHERE pu_location_id = 1
+    AND pickup_at >= TIMESTAMP '2024-01-01'
+    AND TIMESTAMP '2024-02-01' > pickup_at
+  GROUP BY 1
+)
+SELECT
+  d.trip_date,
+  COALESCE(p.trips, 0) AS ewr_trips,
+  COALESCE(p.revenue, 0.00) AS ewr_revenue
+FROM jan_dates d
+LEFT JOIN daily_ewr_pickups p
+  ON d.trip_date = p.trip_date
+WHERE d.trip_date BETWEEN DATE '2024-01-05' AND DATE '2024-01-10'
+ORDER BY d.trip_date;
+```
+
+Running this query in DuckDB yields:
+
+```text
+trip_date  | ewr_trips | ewr_revenue
+-----------+-----------+------------
+2024-01-05 |         0 |        0.00
+2024-01-06 |         0 |        0.00
+2024-01-07 |         1 |       44.28
+2024-01-08 |         0 |        0.00
+2024-01-09 |         0 |        0.00
+2024-01-10 |         0 |        0.00
+```
+
+Key lines explained:
+
+- `WITH RECURSIVE jan_dates AS (...)`: notice the `RECURSIVE` keyword appears once at the top of the `WITH` block, even though `daily_ewr_pickups` is non-recursive.
+- `WHERE DATE '2024-01-31' > trip_date`: strict inequality (equivalently `trip_date` strictly before `2024-01-31`) stops the loop right after generating `2024-01-31`. Checking `DATE '2024-01-31' >= trip_date` instead would produce an extra `2024-02-01` row because `+ INTERVAL '1 day'` runs once more when `trip_date` equals `'2024-01-31'`.
+- `daily_ewr_pickups`: aggregates trips to daily grain _before_ the `LEFT JOIN`, preventing row multiplication and keeping the spine join one-to-one.
+- `COALESCE(p.trips, 0)`: fills empty spine days cleanly so downstream 7-day moving averages never skip quiet days.
+
+## Common mistakes
+
+- **Off-by-one stop conditions in `WITH RECURSIVE`:** Symptom: a January spine outputs 32 days ending on `2024-02-01`. Fix: remember the `WHERE` predicate checks the _previous_ row before adding `1 day`; stop strictly before `end_date` (`DATE '2024-01-31' > trip_date`) instead of using an inclusive boundary.
+- **Joining raw events directly to a spine and filtering in `WHERE`:** Symptom: putting `WHERE t.pu_location_id = 1` on the outer query drops all zero-trip dates. Fix: pre-filter and pre-aggregate events inside an upstream CTE (or in the `ON` clause) before `LEFT JOIN`ing onto the spine.
+- **Using `UNION` instead of `UNION ALL` in non-cyclic spines:** Symptom: unnecessary deduplication sort/hash overhead on every iteration slows down large sequence generation. Fix: use `UNION ALL` for date spines and trees, reserving `UNION` strictly for graphs that might contain cycles.
+- **Forgetting `RECURSIVE` keyword when any CTE is recursive:** Symptom: syntax or binding error saying the CTE does not exist when `jan_dates` references itself. Fix: declare `WITH RECURSIVE` at the start of the `WITH` list whenever at least one CTE inside it is recursive.
+
+## Practice
+
+Build staged CTE pipelines and recursive generators in the interactive SQL workspace:
+
+- <a href={withBase('/problems/sql-17-cte-above-average-fare/')}>sql-17-cte-above-average-fare</a>: stage fleet baselines in a CTE to isolate high-fare trips.
+- <a href={withBase('/problems/sql-20-recursive-january-date-spine/')}>sql-20-recursive-january-date-spine</a>: generate a full 31-day January spine with `WITH RECURSIVE`.
+- <a href={withBase('/problems/sql-22-recursive-quake-depth-bands/')}>sql-22-recursive-quake-depth-bands</a>: generate recursive depth bucket boundaries and classify `usgs_earthquakes`.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="sql-ctes-and-recursive-queries"
+  questions={[
+    {
+      id: 'q1-recursive-bound',
+      prompt: "In SELECT DATE '2024-01-01' AS d UNION ALL SELECT d + INTERVAL '1 day' FROM dates WHERE d <= DATE '2024-01-31', what is the last date emitted?",
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: '2024-01-30',
+          explanation: 'When d is 2024-01-30, d + 1 day produces 2024-01-31, and the loop still runs one more step.',
+        },
+        {
+          label: 'B',
+          text: '2024-01-31',
+          explanation: 'Because the condition uses <=, the row d = 2024-01-31 passes the WHERE check and emits 2024-02-01.',
+        },
+        {
+          label: 'C',
+          text: '2024-02-01',
+          explanation: "Strict inequality (WHERE d < DATE '2024-01-31') is required to stop at 2024-01-31.",
+        },
+        {
+          label: 'D',
+          text: 'The query fails with an infinite recursion error.',
+          explanation: 'The sequence terminates once d reaches 2024-02-01 because 2024-02-01 <= 2024-01-31 is false.',
+        },
+      ],
+    },
+    {
+      id: 'q2-union-vs-union-all',
+      prompt: 'Why should a recursive tree or date spine prefer UNION ALL over UNION?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Dates and strict tree paths never repeat, so UNION ALL avoids wasted deduplication overhead per iteration.',
+          explanation: 'UNION forces duplicate tracking across iterations; reserve UNION for cyclic graphs where revisiting a node would loop forever.',
+        },
+        {
+          label: 'B',
+          text: 'SQL forbids UNION inside WITH RECURSIVE.',
+          explanation: 'Both UNION and UNION ALL are valid between the anchor and recursive member.',
+        },
+        {
+          label: 'C',
+          text: 'UNION reverses the output sort order.',
+          explanation: 'Set operators do not guarantee any output order without an explicit outer ORDER BY.',
+        },
+        {
+          label: 'D',
+          text: 'UNION ALL automatically skips NULL columns.',
+          explanation: 'Neither UNION nor UNION ALL drops NULLs automatically.',
+        },
+      ],
+    },
+    {
+      id: 'q3-cte-materialization',
+      prompt: 'In DuckDB and PostgreSQL 12+, how does the optimizer usually execute a non-recursive CTE referenced once?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'It always writes the CTE to a temporary Parquet file on disk.',
+          explanation: 'Single-use non-recursive CTEs are generally inlined directly into the query plan without writing temporary files.',
+        },
+        {
+          label: 'B',
+          text: 'It inlines the CTE like a view so outer WHERE filters can push down into the underlying scan.',
+          explanation: 'Inlining preserves readability while allowing predicate pushdown and column pruning.',
+        },
+        {
+          label: 'C',
+          text: 'It executes the CTE in a separate background transaction.',
+          explanation: 'CTEs run inside the exact same query snapshot and transaction as the outer SELECT.',
+        },
+        {
+          label: 'D',
+          text: 'It disables all join reordering across CTE boundaries.',
+          explanation: 'Inlined CTEs participate normally in join planning unless explicitly marked AS MATERIALIZED.',
+        },
+      ],
+    },
+    {
+      id: 'q4-recursive-keyword-placement',
+      prompt: 'If your query defines three CTEs where only the second one is recursive, how must the WITH clause start?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Write RECURSIVE right before the second CTE name only.',
+          explanation: 'SQL grammar places RECURSIVE once immediately after WITH, not on individual CTE entries.',
+        },
+        {
+          label: 'B',
+          text: 'Put the recursive CTE first without the RECURSIVE keyword.',
+          explanation: 'Omitting RECURSIVE prevents self-referencing in standard SQL engines like DuckDB and Postgres.',
+        },
+        {
+          label: 'C',
+          text: 'Nest the recursive CTE inside a scalar subquery.',
+          explanation: 'A CTE block can hold both recursive and non-recursive CTEs cleanly at top level.',
+        },
+        {
+          label: 'D',
+          text: 'Start the block with WITH RECURSIVE at the very top.',
+          explanation: 'WITH RECURSIVE enables self-reference within the entire WITH list while allowing normal non-recursive CTEs alongside it.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-C (&lt;= emits 2024-02-01), 2-A (UNION ALL avoids redundant deduplication on acyclic spines), 3-B (single-use CTEs
+    inline for pushdown), 4-D (WITH RECURSIVE sits at top of the WITH block).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'DuckDB Documentation: WITH Clause and Recursive CTEs',
+      url: 'https://duckdb.org/docs/sql/query_syntax/with.html',
+      note: 'Details on recursive evaluation, USING KEY, and MATERIALIZED hints in DuckDB.',
+    },
+    {
+      title: 'PostgreSQL Manual: WITH Queries (Common Table Expressions)',
+      url: 'https://www.postgresql.org/docs/current/queries-with.html',
+      note: 'Authoritative walkthrough of anchor/recursive working tables and cycle detection.',
+    },
+    {
+      title: 'dbt Labs: How We Structure Our SQL Style and CTEs',
+      url: 'https://docs.getdbt.com/best-practices/how-we-style/1-how-we-style-our-sql',
+      note: 'Production conventions for staging import CTEs and logical transformation CTEs.',
+    },
+  ]}
+/>
