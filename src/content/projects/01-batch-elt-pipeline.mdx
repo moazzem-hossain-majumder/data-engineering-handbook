@@ -1,0 +1,79 @@
+---
+title: 'Capstone 01: Multi-Source Batch ELT Pipeline'
+capstoneNumber: 1
+difficulty: intermediate
+estimatedHours: 14
+prerequisites:
+  - python-for-data
+  - sql-in-depth
+  - ingestion
+  - transformation-with-dbt
+  - orchestration
+stack:
+  - Python 3.11
+  - DuckDB / BigQuery
+  - dbt Core
+  - Apache Airflow or Dagster
+  - MinIO / S3 Parquet
+  - pytest & Soda
+summary: Build an idempotent batch ELT platform that ingests weather APIs, macroeconomic indicators, and NYC taxi Parquet feeds into partitioned object storage, models Gold analytics marts with dbt, and enforces data quality and SLA gates.
+milestones:
+  - Build a retry-capable Python extractor reading paginated REST JSON (Open-Meteo / World Bank) and writing date-partitioned ZSTD Parquet files to Bronze object storage.
+  - Provision an idempotent staging loader into DuckDB or BigQuery using partition overwrite (`DELETE + INSERT`) or keyed `MERGE` so backfills never duplicate facts.
+  - Structure dbt staging, intermediate, and Gold mart models including an SCD Type 2 zone/country dimension snapshot and star-schema fact tables.
+  - Add dbt generic tests (`unique`, `not_null`, `relationships`), singular source-to-target reconciliation tests, and partition-scoped freshness gates.
+  - Wire an Airflow or Dagster DAG with exponential retry backoff, chunked backfill parameters, and post-build alert hooks.
+  - Publish automated schema documentation and a benchmark report comparing full-scan vs partition-pruned cost and execution runtime.
+rubric:
+  - criterion: Idempotent Extraction & Bronze Partitioning
+    weight: 20
+    details: Re-running any date partition yields identical Parquet row counts, valid schemas, and zero duplicate records.
+  - criterion: Dimensional Warehouse & SCD2 Modeling
+    weight: 20
+    details: Gold layer cleanly separates grain-verified fact tables (`fct_taxi_trips`, `fct_daily_weather`) from SCD2 dimensions via surrogate keys.
+  - criterion: Automated Quality & Reconciliation Gates
+    weight: 20
+    details: CI runs SQL unit tests plus live dbt/Soda assertions blocking corrupted upstream slices before Gold table swap.
+  - criterion: Orchestration, Retries & Chunked Backfill
+    weight: 15
+    details: DAG executes in deterministic waves with capped backfill concurrency (`max_active_runs`) and zero inline XCom bloat.
+  - criterion: Observability & Failure Recovery
+    weight: 15
+    details: Structured JSON logs record batch watermark state, row counts, and clean rollback on mid-run failure tests.
+  - criterion: Cost Benchmarking & Documentation
+    weight: 10
+    details: README documents setup commands, lineage diagram, and measured scan-byte savings from partition pruning.
+lastReviewed: '2026-12-03'
+---
+
+import { withBase } from '../../lib/paths';
+
+## Architecture Blueprint
+
+```mermaid
+flowchart LR
+  API["Public APIs (Open-Meteo & World Bank)"] -->|"Python Retries & Pagination"| Bronze["Object Storage Bronze (ZSTD Parquet by dt)"]
+  Taxi["NYC Yellow Taxi Parquet Drops"] -->|"Schema Gate & Partition Copy"| Bronze
+  Bronze -->|"Idempotent Partition Load"| Silver["DuckDB / BigQuery Silver Tables"]
+  Silver -->|"dbt Build (Models + Snapshots + Tests)"| Gold["Gold Star Schema Marts"]
+  Orch["Airflow / Dagster Scheduler"] -->|"Triggers & SLA Checks"| Bronze
+  Orch -->|"Triggers & DQ Gate"| Gold
+```
+
+## Functional Requirements
+
+1. **Incremental Watermark State:** Store the last safely loaded `obs_date` or `pickup_at` watermark inside a durable metadata table and apply a configurable lookback window (for example, 48 hours) to capture late station revisions without scanning history.
+2. **Columnar Bronze Storage:** Persist immutable raw batches under `bronze/<dataset>/dt=YYYY-MM-DD/part-*.parquet` using ZSTD compression, targeting 64 MB to 256 MB target files rather than tiny per-request JSON files.
+3. **Layered dbt Project:** Enforce clear source declarations, views for `staging`, ephemeral/table models for `intermediate`, incremental `merge` or `delete+insert` models for `marts`, and at least one SCD Type 2 `snapshot`.
+4. **Source-to-Target Parity:** Include an automated Python/SQL reconciliation test checking `SUM(total_amount)` and `COUNT(*)` between Bronze Parquet inputs and Gold warehouse facts within exact tolerance.
+
+## Suggested Verification Deliverables
+
+- Running `pytest -q tests/` verifies pagination retry behavior, idempotent double-ingestion of the same date window, and negative/null quarantine handling.
+- Running `dbt build --select +mart_city_mobility_weather` passes all schema, relationship, and singular reconciliation tests.
+- Running a 7-day backfill with `--start-date 2024-01-01 --end-date 2024-01-07` writes exactly 7 partitions without dropping unrelated dates.
+
+## Connected Handbook References
+
+- Practice idempotent ingestion and dbt design in <a href={withBase('/labs/01-postgres-python-ingestion/')}>Lab 01: Postgres Ingestion</a> and <a href={withBase('/labs/03-dbt-duckdb-warehouse/')}>Lab 03: dbt + DuckDB Warehouse</a>.
+- Review partitioning and reconciliation patterns in <a href={withBase('/tracks/pipelines/ingestion/idempotency-and-backfills/')}>Idempotency and Backfills</a> and <a href={withBase('/tracks/production/data-quality-and-testing/source-to-target-reconciliation/')}>Source-to-Target Reconciliation</a>.

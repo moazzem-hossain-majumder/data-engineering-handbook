@@ -65,6 +65,8 @@ jobs:
         uses: actions/configure-pages@v5
 
       - name: Build static site
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
         run: pnpm build
 
       - name: Upload GitHub Pages artifact

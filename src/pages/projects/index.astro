@@ -1,28 +1,100 @@
 ---
+import { getCollection } from 'astro:content';
 import HandbookLayout from '../../layouts/HandbookLayout.astro';
+import { withBase } from '../../lib/paths';
+
+const projects = (await getCollection('projects')).sort(
+  (a, b) => a.data.capstoneNumber - b.data.capstoneNumber
+);
 ---
 
 <HandbookLayout title="Capstone Projects | Data Engineering Handbook">
-  <article class="prose" data-pagefind-body>
+  <article class="prose" data-pagefind-body data-pagefind-filter="type:project">
     <h1>Capstone Projects</h1>
     <p>
       Three end-to-end capstone projects tie together ingestion, modeling, transformation,
-      orchestration, streaming, testing, and cost control. Full specifications, architecture
-      diagrams, and grading rubrics arrive in Milestone 8.
+      orchestration, streaming, testing, governance, and cost control. Each project includes
+      architecture blueprints, milestone checklists, acceptance tests, and a 100-point grading
+      rubric.
     </p>
-    <ol>
-      <li>
-        <strong>Batch ELT Platform:</strong> public API ingestion to object storage and DuckDB or
-        BigQuery, dbt models, automated tests, orchestration, and reporting.
-      </li>
-      <li>
-        <strong>Streaming Lakehouse:</strong> Kafka event stream with windowed aggregates, watermark
-        late-data handling, and sink to a lakehouse table.
-      </li>
-      <li>
-        <strong>Full Data Platform:</strong> CDC plus batch and streaming pipelines, data contracts,
-        lineage tracking, CI/CD, and documented cost tradeoffs.
-      </li>
-    </ol>
+
+    <div class="project-grid">
+      {projects.map((project) => {
+        const slug = project.id.replace(/\.mdx?$/, '');
+        return (
+          <article class="project-card">
+            <div class="project-card__top">
+              <span class="project-card__num">
+                Capstone {String(project.data.capstoneNumber).padStart(2, '0')}
+              </span>
+              <span class="project-card__diff">
+                {project.data.difficulty} · {project.data.estimatedHours} hrs
+              </span>
+            </div>
+            <h2>
+              <a href={withBase(`/projects/${slug}/`)}>{project.data.title}</a>
+            </h2>
+            <p>{project.data.summary}</p>
+            <ul class="project-card__stack" aria-label={`Stack for ${project.data.title}`}>
+              {project.data.stack.map((tech) => (
+                <li>{tech}</li>
+              ))}
+            </ul>
+          </article>
+        );
+      })}
+    </div>
   </article>
 </HandbookLayout>
+
+<style>
+  .project-grid {
+    display: grid;
+    gap: var(--space-4);
+    margin: var(--space-5) 0;
+  }
+
+  .project-card {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    padding: var(--space-5);
+  }
+
+  .project-card__top {
+    display: flex;
+    justify-content: space-between;
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+    margin-bottom: var(--space-2);
+  }
+
+  .project-card__num {
+    font-family: var(--font-mono);
+    font-weight: 600;
+    color: var(--accent);
+  }
+
+  .project-card h2 {
+    margin: 0 0 var(--space-2);
+    font-size: var(--text-lg);
+  }
+
+  .project-card__stack {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+    list-style: none;
+    padding: 0;
+    margin: var(--space-3) 0 0;
+  }
+
+  .project-card__stack li {
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    padding: 0.15rem 0.5rem;
+  }
+</style>

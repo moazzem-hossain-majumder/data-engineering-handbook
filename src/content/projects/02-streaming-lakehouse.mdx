@@ -1,0 +1,76 @@
+---
+title: 'Capstone 02: Real-Time Streaming Lakehouse'
+capstoneNumber: 2
+difficulty: intermediate
+estimatedHours: 18
+prerequisites:
+  - streaming
+  - warehouses-and-lakehouses
+  - data-quality-and-testing
+stack:
+  - Kafka / Redpanda
+  - Python & Flink / Spark Structured Streaming
+  - Schema Registry
+  - Delta Lake or Apache Iceberg
+  - DuckDB
+  - Docker Compose
+summary: Build a real-time event streaming lakehouse ingesting seismic and pageview streams through partitioned Kafka topics, computing bounded-watermark window aggregates, routing late stragglers to a dead-letter topic, and compacting Iceberg/Delta tables for sub-second OLAP queries.
+milestones:
+  - Deploy a local Redpanda / Kafka cluster alongside Schema Registry via Docker Compose with keyed topic partitioning and dead-letter topics.
+  - Implement producers publishing real USGS Earthquake and Wikimedia Pageview feeds keyed by region or project with schema validation enabled.
+  - Build a stateful stream processor computing 5-minute tumbling and 15-minute sliding windows with a calibrated event-time watermark and idleness timeout.
+  - Route expired late arrivals past allowed lateness into a structured dead-letter sink (`dlq`) while preserving an hourly batch reconciliation backfill hook.
+  - Commit micro-batch windows transactionally to a local Delta Lake or Iceberg table (`MERGE INTO`) with checkpointed consumer offsets.
+  - Schedule small-file compaction (`OPTIMIZE`) and run `VACUUM` retention sweeps safely while benchmarking OLAP scan latency in DuckDB.
+rubric:
+  - criterion: Partition Keying & Ordering Semantics
+    weight: 20
+    details: Producers key messages deterministically so per-entity ordering holds across partition restarts without hot-partition bottlenecks.
+  - criterion: Event-Time Watermarks & Late Data Handling
+    weight: 25
+    details: Bounded watermarks emit windows on time, tolerate bounded jitter, and quarantine past-cutoff records cleanly to DLQ.
+  - criterion: End-to-End Idempotency & Checkpointing
+    weight: 20
+    details: Crash-restart tests replay uncommitted offsets into transactional Iceberg/Delta `MERGE` without duplicating aggregate totals.
+  - criterion: Compaction & Small-File Hygiene
+    weight: 15
+    details: Streaming commits trigger table compaction coalescing fragmented 1-minute commits into right-sized Parquet data files.
+  - criterion: Lakehouse Serving & Reconciliation
+    weight: 10
+    details: DuckDB analytical queries read Gold lakehouse snapshots and match exact Kafka batch replay totals.
+  - criterion: Integration Tests & Documentation
+    weight: 10
+    details: Automated pytest suite verifies out-of-order watermark drops, DLQ output, and exact lakehouse state parity.
+lastReviewed: '2026-12-03'
+---
+
+import { withBase } from '../../lib/paths';
+
+## Architecture Blueprint
+
+```mermaid
+flowchart LR
+  Feed["Event Producers (USGS Earthquakes & Wikimedia)"] -->|"Keyed Events + Schema Check"| Kafka["Kafka / Redpanda Topics"]
+  Kafka -->|"Consume + Watermark (T_max - Slack)"| Engine["Streaming Processor (Tumbling & Sliding Windows)"]
+  Engine -->|"Past Allowed Lateness"| DLQ["Dead-Letter Topic & S3 Recovery Archive"]
+  Engine -->|"Transactional Upsert (MERGE)"| Lake["Iceberg / Delta Lakehouse (_delta_log + Parquet)"]
+  Compactor["Periodic Compaction Job"] -->|"Coalesce Small Files & Vacuum"| Lake
+  Lake -->|"Zero-Copy Scan"| OLAP["DuckDB / Trino Analytics"]
+```
+
+## Functional Requirements
+
+1. **Dual Latency Paths:** Emit low-latency window metrics to an operational alert stream while committing durable 1-minute micro-batches into the Iceberg or Delta table without blocking alerts.
+2. **Idleness Handling:** Ensure low-volume partitions do not pin the global event-time watermark forever by configuring explicit partition idleness timeouts.
+3. **Dead-Letter Replayability:** Persist DLQ payloads with `(source_topic, partition, offset, failure_reason, raw_payload)` so operators can patch late-arriving partitions offline.
+4. **Controlled Vacuum Retention:** Retain snapshots long enough (for example, 24 to 168 hours) so concurrent DuckDB queries never hit missing-file errors during compaction cleanup.
+
+## Suggested Verification Deliverables
+
+- Integration test injects 300 ordered events plus a synthetic event lagging 2 hours behind the current watermark, asserting 1 DLQ message and exact window totals.
+- Compaction verification demonstrates file count drops at least 5x while preserving identical row counts across `Iceberg`/`Delta` table snapshots.
+
+## Connected Handbook References
+
+- Build directly on <a href={withBase('/labs/05-kafka-windowed-aggregation/')}>Lab 05: Kafka Windowed Aggregation</a> and <a href={withBase('/tracks/pipelines/streaming/watermarks-and-late-data-handling/')}>Watermarks and Late-Data Handling</a>.
+- Review compaction safety in <a href={withBase('/tracks/storage-and-modeling/warehouses-and-lakehouses/time-travel-vacuum-and-compaction/')}>Time Travel, Vacuum, and Compaction</a>.

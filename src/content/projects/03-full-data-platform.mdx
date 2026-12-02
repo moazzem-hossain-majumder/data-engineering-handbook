@@ -1,0 +1,92 @@
+---
+title: 'Capstone 03: Production Multi-Modal Data Platform'
+capstoneNumber: 3
+difficulty: advanced
+estimatedHours: 28
+prerequisites:
+  - ingestion
+  - transformation-with-dbt
+  - streaming
+  - data-quality-and-testing
+  - infrastructure-and-cloud
+  - dataops
+  - governance-and-security
+  - serving-and-analytics-engineering
+stack:
+  - PostgreSQL 16 (Logical CDC)
+  - Debezium & Kafka
+  - Apache Iceberg / Delta Lake
+  - dbt Core & Feature Store
+  - OpenLineage / Marquez
+  - Terraform (IaC) & GitHub Actions CI/CD
+  - DuckDB / PySpark
+summary: Architect and assemble a full production data platform unifying Postgres Debezium CDC, batch ingestion, and real-time streams under enforced YAML data contracts, OpenLineage column provenance, PII masking and GDPR erasure, Terraform IAM/S3 provisioning, Slim CI, and documented cloud cost modeling.
+milestones:
+  - Provision local + IaC storage and least-privilege access layers using Docker Compose for runtime services and plan-only Terraform for encrypted versioned S3 buckets and scoped IAM roles.
+  - Wire Debezium logical Postgres CDC alongside batch API ingestion and Kafka streaming topics into a shared Bronze/Silver Delta or Iceberg lakehouse.
+  - Enforce producer-owned YAML data contracts at ingestion time, routing breaking or malformed batches into quarantine storage with circuit-breaker alerts.
+  - Build dbt Gold marts, a point-in-time feature table avoiding training/serving leakage, and a reverse ETL sync payload for high-churn-risk customers.
+  - Instrument pipelines with OpenLineage run/dataset events and build impact-analysis tooling answering which downstream marts break when an upstream column changes.
+  - Implement deterministic SHA-256 PII tokenization, row/column access views by region, and an auditable GDPR erasure workflow purging customer identifiers while preserving financial totals.
+  - Configure GitHub Actions Slim CI running SQL unit tests, Terraform fmt/validate/plan, and publish a comprehensive cost and failure-recovery runbook.
+rubric:
+  - criterion: Multi-Modal CDC + Batch + Streaming Integration
+    weight: 15
+    details: Postgres WAL updates/deletes, batch Parquet loads, and Kafka streams converge cleanly without duplicate keys or orphaned deletes.
+  - criterion: Data Contracts & Circuit-Breaker Quarantine
+    weight: 20
+    details: Breaking schema changes fail CI or trigger quarantine routing cleanly while non-breaking additive fields evolve automatically.
+  - criterion: Governance, PII Masking & GDPR Erasure
+    weight: 15
+    details: Analytical marts hash direct identifiers deterministically, enforce country row-level filtering, and erase target keys across historical lakehouse partitions.
+  - criterion: Lineage, Catalog & Incident Runbooks
+    weight: 15
+    details: OpenLineage graphs map column provenance end-to-end, and triage runbooks specify exact replay and rollback commands.
+  - criterion: Serving Marts & Point-in-Time Features
+    weight: 15
+    details: Gold marts power governed metrics cleanly, and ML training joins enforce `feature_ts <= label_ts` with zero leakage.
+  - criterion: Infrastructure as Code & Slim CI
+    weight: 10
+    details: Terraform plans validate cleanly with public access blocked and KMS rotation enabled; CI verifies tests and formatting on every commit.
+  - criterion: Cloud FinOps & Cost Tradeoff Analysis
+    weight: 10
+    details: Architecture doc quantifies monthly storage, compute, NAT egress, and compaction trade-offs with sensitivity estimates at 10x scale.
+lastReviewed: '2026-12-03'
+---
+
+import { withBase } from '../../lib/paths';
+
+## Architecture Blueprint
+
+```mermaid
+flowchart TB
+  PG["PostgreSQL OLTP (Orders & Customers)"] -->|"Debezium Logical CDC"| Bus["Kafka / Redpanda Event Bus"]
+  API["Batch Partner Feeds & Clicks"] -->|"Contract Validator + Quarantine"| Bus
+  Bus -->|"LSN Merge & Streaming Windows"| Silver["Lakehouse Silver (Delta / Iceberg + KMS Encryption)"]
+  Silver -->|"dbt Build + PII Masking Views"| Gold["Gold Serving Marts & Point-in-Time Feature Store"]
+  Gold -->|"Reverse ETL Sync"| CRM["Operational CRM Actions"]
+  Gold -->|"Governed Metrics"| BI["Executive Dashboards"]
+  Lineage["OpenLineage + Metadata Catalog"] -.->|"Tracks Provenance"| Silver
+  Lineage -.->|"Impact Analysis"| Gold
+  CI["GitHub Actions Slim CI + Terraform Plan"] -.->|"Gates Deploys"| Gold
+```
+
+## Functional Requirements
+
+1. **Zero-Leakage Serving Layer:** Construct both a governed BI metric cube (by country, contract type, and cohort month) and a point-in-time ML churn/dispatch training table ensuring only prior observations join onto target events.
+2. **Defense-in-Depth Governance:** Store raw PII strictly inside encrypted restricted schemas, expose salted SHA-256 surrogate keys and redacted emails/cities to general analytics roles, and support end-to-end GDPR deletion across Delta/Iceberg history followed by bounded `VACUUM`.
+3. **DataOps & On-Call Readiness:** Emit structured logs containing `run_id`, `batch_window`, `rows_in`, `rows_quarantined`, and `watermark_lag_seconds`, paired with a tested incident playbook covering upstream schema breaks and backfill throttling.
+4. **FinOps Budget Appendix:** Estimate monthly cost across 1 TB/month ingestion comparing:
+   - Public NAT Gateway transfer vs S3 VPC Gateway Endpoint routing.
+   - Always-on cluster vs ephemeral spot + serverless query compute.
+   - Uncompacted 1-minute streaming Parquet files (`LIST`/`GET` API charges) vs compacted 128 MB files in `STANDARD_IA` / `GLACIER_IR`.
+
+## Suggested Verification Deliverables
+
+- Running the unified local test suite verifies Debezium `UPDATE`/`DELETE` propagation, data contract rejection of missing required columns, GDPR erasure completeness, and Terraform plan security invariants.
+- Architecture review memo benchmarks at least two design tradeoffs (e.g., Copy-on-Write vs Merge-on-Read Iceberg/Delta under heavy CDC mutation rates) backed by sizing calculations.
+
+## Connected Handbook References
+
+- Combine hands-on workflows from <a href={withBase('/labs/06-debezium-postgres-cdc-lake/')}>Lab 06: Debezium Postgres CDC</a> and <a href={withBase('/labs/07-terraform-s3-iam-plan/')}>Lab 07: Terraform S3 & IAM Plan</a>.
+- Deep-dive reference guides: <a href={withBase('/tracks/production/dataops/openlineage-and-impact-analysis/')}>OpenLineage and Impact Analysis</a>, <a href={withBase('/tracks/production/governance-and-security/gdpr-erasure-and-right-to-be-forgotten/')}>GDPR Erasure</a>, and <a href={withBase('/tracks/career/data-engineering-system-design/cost-modeling-and-architecture-reviews/')}>Cost Modeling and Architecture Reviews</a>.

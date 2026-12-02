@@ -48,6 +48,20 @@ export default defineConfig({
     assets: '_assets',
   },
   vite: {
+    plugins: [
+      {
+        name: 'fontsource-display-optional',
+        transform(code, id) {
+          if (id.includes('@fontsource') && id.endsWith('.css')) {
+            return {
+              code: code.replaceAll('font-display: swap', 'font-display: optional'),
+              map: null,
+            };
+          }
+          return null;
+        },
+      },
+    ],
     optimizeDeps: {
       exclude: ['@duckdb/duckdb-wasm'],
     },

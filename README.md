@@ -1,28 +1,61 @@
 # Data Engineering Handbook
 
-An open-source, self-contained learning platform for data engineering, taking learners from shell, Git, and SQL foundations to production batch, streaming, modeling, orchestration, cloud infrastructure, and system design.
+An open-source, self-contained learning platform for data engineering covering Unix shell, Git, Python, analytical SQL, databases, storage formats, dimensional modeling, batch and streaming pipelines, orchestration, data quality, cloud infrastructure, DataOps, governance, serving, system design, and interview preparation.
 
-Live site (GitHub Pages): https://moazzem-hossain-majumder.github.io/data-engineering-handbook/
+**Live site (GitHub Pages):** https://moazzem-hossain-majumder.github.io/data-engineering-handbook/
 
-## Stack
+## What Is Inside
 
-- **Site & Content**: Astro + MDX + Content Collections (Zod schemas)
-- **Interactive Islands**: React islands only for code runners, quizzes, modeling rubrics, and progress tracking
-- **In-Browser SQL**: DuckDB WASM querying real Parquet files under `/public/data`
-- **In-Browser Python**: Pyodide (`pandas` and `polars`) with CodeMirror 6 and automated assertions
-- **Search**: Pagefind static search index built at deploy time
-- **Progress**: Client-side `localStorage` with JSON export and import (no accounts, no backend)
-- **Local Labs**: Docker Compose setups in `/labs` for Postgres, Airflow, dbt + DuckDB, PySpark, Kafka, Debezium CDC, and Terraform
+- **5 Tracks & 20 Modules (`136` Lessons)**: Structured from foundations through production systems and career interviews, complete with build-time rendered Mermaid architecture diagrams, runnable DuckDB/Python worked examples, `<Quiz>` knowledge checks, and `<FurtherReading>` references.
+- **`276` Interactive Practice Problems**:
+  - `160` SQL problems executed and graded directly in-browser via **DuckDB WASM** (`@duckdb/duckdb-wasm@1.28.0`) over real Parquet datasets.
+  - `72` Python problems (`pandas`, `polars`, `pyarrow`, stdlib) executed and tested in-browser via **Pyodide**.
+  - `26` Dimensional & Schema Modeling prompts with DDL scratchpads and interactive self-grading rubrics.
+  - `18` System Design prompts with quantitative capacity/sizing templates and architecture tradeoffs.
+- **`12` Real Open Datasets (`public/data/`)**: NYC Yellow Taxi trips & zones, USGS Earthquakes, Open-Meteo historical weather, GitHub public archive events, Wikimedia hourly pageviews, World Bank development indicators, Telco customer churn, and Chinook/retail commerce tables (see [DATA_SOURCES.md](./public/data/DATA_SOURCES.md)).
+- **`7` Docker-Verified Local Labs (`labs/`)**:
+  1. `labs/01-postgres-python-ingestion` — Idempotent Postgres 16 upsert ingestion with watermarks
+  2. `labs/02-airflow-retries-backfill-dq` — Airflow DAG retries, chunked backfills, and data quality gates
+  3. `labs/03-dbt-duckdb-warehouse` — dbt Core staging, marts, SCD2 snapshots, and tests on DuckDB
+  4. `labs/04-pyspark-skewed-join` — PySpark skewed join diagnosis and key-salting fix
+  5. `labs/05-kafka-windowed-aggregation` — Redpanda (Kafka API) keyed producer, watermarks, DLQ, and tumbling windows
+  6. `labs/06-debezium-postgres-cdc-lake` — PostgreSQL 16 logical WAL + Debezium Connect CDC into a Delta Lake folder
+  7. `labs/07-terraform-s3-iam-plan` — Offline plan-only Terraform HCL for encrypted S3 data lakes and least-privilege IAM roles
+- **`3` End-to-End Capstone Projects (`src/content/projects/`)**: Batch ELT Pipeline, Real-Time Streaming Lakehouse, and Production Multi-Modal Data Platform, each with architecture diagrams, execution milestones, and 100-point grading rubrics.
 
-## Development
+## Screenshots
+
+![Curriculum Map Light Mode](docs/screenshots/home-desktop.png)
+
+![System Design Lesson Dark Mode](docs/screenshots/lesson-dark.png)
+
+![Capstone 03 Architecture and Rubric](docs/screenshots/capstone-desktop.png)
+
+## Tech Stack
+
+- **Site & Content**: Astro + MDX + Content Collections (Zod schemas) + build-time `rehype-mermaid`
+- **Interactive Islands**: React (`SqlRunner`, `PyRunner`, `ModelingExercise`, `SystemDesignExercise`, `Quiz`, `ProblemsCatalog`, `ProgressPanel`)
+- **In-Browser Engines**: `@duckdb/duckdb-wasm@1.28.0` + Pyodide `v0.27.7` + CodeMirror 6
+- **Search & Progress**: Pagefind static search + client-side `localStorage` with JSON export/import
+
+## Development & Verification
 
 ```bash
 pnpm install
-pnpm dev       # Start local dev server
-pnpm check     # Run astro check and TypeScript validation
-pnpm lint      # Run ESLint and Prettier checks
-pnpm test      # Run unit and grader tests
-pnpm build     # Build production static site into dist/
+pnpm dev              # Start local Astro dev server
+pnpm check            # Run astro check and tsc --noEmit
+pnpm lint             # Run ESLint and Prettier formatting checks
+pnpm verify:content   # Validate 136 lessons, editorial rules, word counts, and acyclic curriculum DAG
+pnpm verify:code      # Execute all 160 SQL problems, 72 Python problems, and runnable lesson examples
+pnpm test             # Run Vitest unit and grader suites
+pnpm build            # Build production static site into dist/ and generate Pagefind index
+```
+
+To regenerate the 12 Parquet datasets from upstream sources:
+
+```bash
+python -m pip install -r scripts/requirements.txt
+python scripts/fetch_data.py
 ```
 
 ## Repository Layout
@@ -30,17 +63,19 @@ pnpm build     # Build production static site into dist/
 ```text
 .
 ├── .github/workflows/   GitHub Pages build and deploy workflow
-├── labs/                Local Docker Compose hands-on labs
-├── public/data/         Permissively licensed real Parquet datasets + DATA_SOURCES.md
+├── docs/screenshots/    Verified desktop and dark-mode handbook screenshots
+├── labs/                7 self-contained Docker Compose labs (starter, solution, pytest)
+├── public/data/         12 permissively licensed Parquet datasets + DATA_SOURCES.md
 ├── scripts/             Dataset fetchers and content/code verification scripts
 ├── src/
 │   ├── components/      Interactive React islands and Astro UI components
-│   ├── content/         MDX lessons, practice problems, labs, and capstones
-│   ├── layouts/         Base and handbook column layouts
-│   ├── lib/             Path helpers, progress store, WASM clients, graders
-│   ├── pages/           Static routes and catalog views
-│   └── styles/          Custom CSS tokens and component styles
-└── tests/               Grader and UI verification suites
+│   ├── content/         lessons/ (136), problems/ (276), labs/ (7), projects/ (3)
+│   ├── data/            curriculum.ts (5 tracks, 20 modules) and datasets.ts metadata
+│   ├── layouts/         BaseLayout, HandbookLayout, and LessonLayout
+│   ├── lib/             Path helpers, progress store, DuckDB/Pyodide clients, graders
+│   ├── pages/           Static routes and catalog pages
+│   └── styles/          tokens.css, global.css, and runners.css
+└── tests/               Vitest unit and SQL grader suites
 ```
 
 ## Licensing

@@ -147,10 +147,18 @@ pre code {
 }
 
 /* Dual Shiki light/dark theme support */
+.astro-code span[style^='color:#6A737D'] {
+  color: #505762 !important;
+}
+
 :root[data-theme='dark'] .astro-code,
 :root[data-theme='dark'] .astro-code span {
   color: var(--shiki-dark) !important;
   background-color: var(--bg-code) !important;
+}
+
+:root[data-theme='dark'] .astro-code span[style*='--shiki-dark:#6A737D'] {
+  color: #9ba5b4 !important;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -158,6 +166,10 @@ pre code {
   :root:not([data-theme='light']) .astro-code span {
     color: var(--shiki-dark) !important;
     background-color: var(--bg-code) !important;
+  }
+
+  :root:not([data-theme='light']) .astro-code span[style*='--shiki-dark:#6A737D'] {
+    color: #9ba5b4 !important;
   }
 }
 

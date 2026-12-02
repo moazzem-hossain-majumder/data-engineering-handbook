@@ -1,0 +1,134 @@
+---
+import { getCollection, render, type CollectionEntry } from 'astro:content';
+import HandbookLayout from '../../layouts/HandbookLayout.astro';
+import MdxPre from '../../components/MdxPre.astro';
+import { withBase } from '../../lib/paths';
+
+export async function getStaticPaths() {
+  const projects = await getCollection('projects');
+  return projects.map((project) => ({
+    params: { slug: project.id.replace(/\.mdx?$/, '') },
+    props: { project },
+  }));
+}
+
+interface Props {
+  project: CollectionEntry<'projects'>;
+}
+
+const { project } = Astro.props;
+const { Content, headings } = await render(project);
+const totalWeight = project.data.rubric.reduce((sum, item) => sum + item.weight, 0);
+---
+
+<HandbookLayout
+  title={`${project.data.title} | Data Engineering Handbook`}
+  description={project.data.summary}
+  headings={headings}
+>
+  <article class="prose" data-pagefind-body data-pagefind-filter="type:project">
+    <nav class="breadcrumb" aria-label="Breadcrumb">
+      <a href={withBase('/projects/')}>Capstones</a>
+      <span aria-hidden="true">/</span>
+      <span>Capstone {String(project.data.capstoneNumber).padStart(2, '0')}</span>
+    </nav>
+
+    <h1>{project.data.title}</h1>
+    <p class="project-lead">{project.data.summary}</p>
+
+    <dl class="project-meta">
+      <div>
+        <dt>Difficulty</dt>
+        <dd>{project.data.difficulty}</dd>
+      </div>
+      <div>
+        <dt>Estimated Effort</dt>
+        <dd>{project.data.estimatedHours} hours</dd>
+      </div>
+      <div>
+        <dt>Prerequisites</dt>
+        <dd>{project.data.prerequisites.join(', ')}</dd>
+      </div>
+      <div>
+        <dt>Stack</dt>
+        <dd>{project.data.stack.join(' · ')}</dd>
+      </div>
+    </dl>
+
+    <section aria-label="Capstone milestones">
+      <h2>Execution Milestones</h2>
+      <ol>
+        {project.data.milestones.map((step) => (
+          <li>{step}</li>
+        ))}
+      </ol>
+    </section>
+
+    <Content components={{ pre: MdxPre }} />
+
+    <section aria-label="Grading rubric">
+      <h2>Grading Rubric ({totalWeight} Points)</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Criterion</th>
+            <th>Weight</th>
+            <th>Passing Standard</th>
+          </tr>
+        </thead>
+        <tbody>
+          {project.data.rubric.map((item) => (
+            <tr>
+              <td>
+                <strong>{item.criterion}</strong>
+              </td>
+              <td>{item.weight}%</td>
+              <td>{item.details}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </section>
+  </article>
+</HandbookLayout>
+
+<style>
+  .breadcrumb {
+    display: flex;
+    gap: 0.45rem;
+    font-size: var(--text-sm);
+    color: var(--text-muted);
+    margin-bottom: var(--space-3);
+  }
+
+  .project-lead {
+    font-size: var(--text-lg);
+    color: var(--text-secondary);
+  }
+
+  .project-meta {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr));
+    gap: var(--space-3);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    padding: var(--space-4);
+    margin: var(--space-5) 0;
+  }
+
+  .project-meta dt {
+    font-size: var(--text-xs);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-muted);
+    margin-bottom: 0.2rem;
+  }
+
+  .project-meta dd {
+    margin: 0;
+    font-size: var(--text-sm);
+    font-weight: 500;
+    color: var(--text-primary);
+  }
+</style>

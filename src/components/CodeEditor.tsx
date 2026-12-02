@@ -1,9 +1,36 @@
 import { useEffect, useRef } from 'react';
 import { EditorState, Compartment } from '@codemirror/state';
 import { EditorView, keymap } from '@codemirror/view';
+import { HighlightStyle, defaultHighlightStyle, syntaxHighlighting } from '@codemirror/language';
 import { basicSetup } from 'codemirror';
 import { sql } from '@codemirror/lang-sql';
 import { python } from '@codemirror/lang-python';
+
+const TOKEN_COLOR_MAP: Record<string, string> = {
+  '#404740': 'var(--cm-meta)',
+  '#708': 'var(--cm-kw)',
+  '#219': 'var(--cm-atom)',
+  '#164': 'var(--cm-num)',
+  '#a11': 'var(--cm-str)',
+  '#e40': 'var(--cm-str)',
+  '#00f': 'var(--cm-var)',
+  '#30a': 'var(--cm-type)',
+  '#085': 'var(--cm-type)',
+  '#167': 'var(--cm-type)',
+  '#256': 'var(--cm-type)',
+  '#00c': 'var(--cm-fn)',
+  '#940': 'var(--cm-comment)',
+  '#f00': 'var(--cm-err)',
+};
+
+const accessibleHighlightStyle = HighlightStyle.define(
+  defaultHighlightStyle.specs.map((spec) => ({
+    ...spec,
+    ...(typeof spec.color === 'string' && TOKEN_COLOR_MAP[spec.color]
+      ? { color: TOKEN_COLOR_MAP[spec.color] }
+      : {}),
+  }))
+);
 
 interface CodeEditorProps {
   mode: 'sql' | 'python';
@@ -75,6 +102,7 @@ export function CodeEditor({
     const state = EditorState.create({
       doc: value,
       extensions: [
+        syntaxHighlighting(accessibleHighlightStyle),
         basicSetup,
         langCompartmentRef.current.of(langExt),
         editorTheme,
