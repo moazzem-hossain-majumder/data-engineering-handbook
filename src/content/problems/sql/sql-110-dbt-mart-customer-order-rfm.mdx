@@ -1,0 +1,112 @@
+---
+id: sql-110-dbt-mart-customer-order-rfm
+title: dbt Customer RFM Segmentation Mart
+type: sql
+difficulty: intermediate
+module: transformation-with-dbt
+tags:
+  - dbt
+  - marts
+  - rfm
+  - retail
+datasets:
+  - retail_customers
+  - retail_orders
+prompt: "Build a dbt customer RFM mart by joining retail_customers c to retail_orders o on c.customer_id = o.customer_id. Using snapshot date DATE '2026-01-01', compute per customer: full_name (c.first_name || ' ' || c.last_name), country, recency_days (DATE_DIFF('day', CAST(MAX(o.invoice_at) AS DATE), DATE '2026-01-01')), frequency_orders (COUNT(o.invoice_id)), monetary_total (ROUND(SUM(o.total), 2)), and rfm_segment ('Champion' when recency_days <= 180 AND frequency_orders = 7 AND monetary_total >= 40.0, 'Loyal' when frequency_orders = 7 AND monetary_total >= 38.0, otherwise 'Developing'). Return customer_id, full_name, country, recency_days, frequency_orders, monetary_total, and rfm_segment, ordered by monetary_total DESC, recency_days ASC, customer_id ASC."
+starterCode: |
+  WITH customer_rfm AS (
+    SELECT
+      c.customer_id,
+      c.first_name || ' ' || c.last_name AS full_name,
+      c.country,
+      COUNT(o.invoice_id) AS frequency_orders,
+      ROUND(SUM(o.total), 2) AS monetary_total
+    FROM retail_customers c
+    JOIN retail_orders o
+      ON c.customer_id = o.customer_id
+    GROUP BY c.customer_id, full_name, c.country
+  )
+  SELECT
+    customer_id,
+    full_name,
+    country,
+    frequency_orders,
+    monetary_total
+  FROM customer_rfm
+  -- Add recency_days relative to DATE '2026-01-01' and rfm_segment CASE classification
+  ORDER BY monetary_total DESC, customer_id ASC;
+hints:
+  - "Compute recency_days = DATE_DIFF('day', CAST(MAX(o.invoice_at) AS DATE), DATE '2026-01-01') inside customer_rfm."
+  - "Classify rfm_segment using CASE WHEN recency_days <= 180 AND frequency_orders = 7 AND monetary_total >= 40.0 THEN 'Champion' WHEN frequency_orders = 7 AND monetary_total >= 38.0 THEN 'Loyal' ELSE 'Developing' END."
+  - 'Order by monetary_total DESC, recency_days ASC, customer_id ASC.'
+expectedQuery: |
+  WITH customer_rfm AS (
+    SELECT
+      c.customer_id,
+      c.first_name || ' ' || c.last_name AS full_name,
+      c.country,
+      DATE_DIFF('day', CAST(MAX(o.invoice_at) AS DATE), DATE '2026-01-01') AS recency_days,
+      COUNT(o.invoice_id) AS frequency_orders,
+      ROUND(SUM(o.total), 2) AS monetary_total
+    FROM retail_customers c
+    JOIN retail_orders o
+      ON c.customer_id = o.customer_id
+    GROUP BY c.customer_id, full_name, c.country
+  )
+  SELECT
+    customer_id,
+    full_name,
+    country,
+    recency_days,
+    frequency_orders,
+    monetary_total,
+    CASE
+      WHEN recency_days <= 180 AND frequency_orders = 7 AND monetary_total >= 40.0 THEN 'Champion'
+      WHEN frequency_orders = 7 AND monetary_total >= 38.0 THEN 'Loyal'
+      ELSE 'Developing'
+    END AS rfm_segment
+  FROM customer_rfm
+  ORDER BY monetary_total DESC, recency_days ASC, customer_id ASC;
+orderByMatters: true
+solution: |
+  WITH customer_rfm AS (
+    SELECT
+      c.customer_id,
+      c.first_name || ' ' || c.last_name AS full_name,
+      c.country,
+      DATE_DIFF('day', CAST(MAX(o.invoice_at) AS DATE), DATE '2026-01-01') AS recency_days,
+      COUNT(o.invoice_id) AS frequency_orders,
+      ROUND(SUM(o.total), 2) AS monetary_total
+    FROM retail_customers c
+    JOIN retail_orders o
+      ON c.customer_id = o.customer_id
+    GROUP BY c.customer_id, full_name, c.country
+  )
+  SELECT
+    customer_id,
+    full_name,
+    country,
+    recency_days,
+    frequency_orders,
+    monetary_total,
+    CASE
+      WHEN recency_days <= 180 AND frequency_orders = 7 AND monetary_total >= 40.0 THEN 'Champion'
+      WHEN frequency_orders = 7 AND monetary_total >= 38.0 THEN 'Loyal'
+      ELSE 'Developing'
+    END AS rfm_segment
+  FROM customer_rfm
+  ORDER BY monetary_total DESC, recency_days ASC, customer_id ASC;
+explanation: Customer-grain dbt marts fold Recency, Frequency, and Monetary metrics into deterministic lifecycle segments so CRM and reverse-ETL syncs consume business logic directly from the warehouse.
+---
+
+Customer marts (`mart_customer_rfm`) combine dimensional attributes (`retail_customers`) with summarized order facts (`retail_orders`) to classify accounts by **Recency, Frequency, and Monetary** value.
+
+Join `retail_customers` and `retail_orders` on `customer_id`, anchoring recency at `DATE '2026-01-01'`:
+
+- `customer_id`, `full_name` (`c.first_name || ' ' || c.last_name`), `country`
+- `recency_days`: `DATE_DIFF('day', CAST(MAX(o.invoice_at) AS DATE), DATE '2026-01-01')`
+- `frequency_orders`: `COUNT(o.invoice_id)`
+- `monetary_total`: `ROUND(SUM(o.total), 2)`
+- `rfm_segment`: `'Champion'` when `recency_days <= 180 AND frequency_orders = 7 AND monetary_total >= 40.0`, `'Loyal'` when `frequency_orders = 7 AND monetary_total >= 38.0`, else `'Developing'`
+
+Order by `monetary_total DESC, recency_days ASC, customer_id ASC`.

@@ -1,0 +1,215 @@
+---
+id: py-43-dbt-jinja-manifest-stale-models
+title: Compute dbt Slim CI state:modified+ Stale Model Impact
+type: python
+difficulty: advanced
+module: transformation-with-dbt
+tags:
+  - dbt
+  - jinja
+  - slim-ci
+  - transformation-with-dbt
+prompt: Implement compute_stale_models(prod_manifest, pr_manifest) to compare SHA-256 compiled SQL hashes, dependencies, and materializations between production and PR manifests and return the state:modified+ execution plan.
+starterCode: |
+  import hashlib
+  import heapq
+
+
+  def compute_stale_models(
+      prod_manifest: dict[str, dict[str, object]],
+      pr_manifest: dict[str, dict[str, object]],
+  ) -> dict[str, object]:
+      # Hash compiled_sql, detect modified/new models, propagate downstream impact in PR DAG, and sort topologically
+      raise NotImplementedError
+hints:
+  - 'Compute sha256_hash = hashlib.sha256(str(node["compiled_sql"]).strip().encode("utf-8")).hexdigest() for every model in prod and PR manifests.'
+  - 'Mark a PR model modified if it is absent from prod_manifest or differs in compiled_sql hash, sorted(depends_on), or materialized config.'
+  - 'Propagate downstream impact across PR depends_on edges (after validating acyclicity and missing parents) and return modified_models, downstream_models, run_order, removed_models, and pr_hashes.'
+solution: |
+  import hashlib
+  import heapq
+
+
+  def _sql_hash(compiled_sql: object) -> str:
+      if not isinstance(compiled_sql, str):
+          raise ValueError(f"compiled_sql must be a string, got {compiled_sql!r}")
+      return hashlib.sha256(compiled_sql.strip().encode("utf-8")).hexdigest()
+
+
+  def _node_signature(node: dict[str, object]) -> tuple[str, tuple[str, ...], str]:
+      sql_digest = _sql_hash(node.get("compiled_sql"))
+      raw_deps = node.get("depends_on") or []
+      if not isinstance(raw_deps, list):
+          raise ValueError(f"depends_on must be a list, got {raw_deps!r}")
+      deps = tuple(sorted(str(d) for d in raw_deps))
+      materialized = str(node.get("materialized", "view"))
+      return (sql_digest, deps, materialized)
+
+
+  def compute_stale_models(
+      prod_manifest: dict[str, dict[str, object]],
+      pr_manifest: dict[str, dict[str, object]],
+  ) -> dict[str, object]:
+      prod_sigs = {name: _node_signature(node) for name, node in prod_manifest.items()}
+      pr_sigs = {name: _node_signature(node) for name, node in pr_manifest.items()}
+
+      children: dict[str, set[str]] = {name: set() for name in pr_manifest}
+      in_degree: dict[str, int] = {name: 0 for name in pr_manifest}
+
+      for name, (_, deps, _) in pr_sigs.items():
+          unique_deps = set(deps)
+          for dep in unique_deps:
+              if dep not in pr_manifest:
+                  raise ValueError(f"PR model {name!r} depends on unknown model {dep!r}")
+              children[dep].add(name)
+              in_degree[name] += 1
+
+      heap = [name for name, deg in in_degree.items() if deg == 0]
+      heapq.heapify(heap)
+      topo_order: list[str] = []
+      while heap:
+          curr = heapq.heappop(heap)
+          topo_order.append(curr)
+          for child in children[curr]:
+              in_degree[child] -= 1
+              if in_degree[child] == 0:
+                  heapq.heappush(heap, child)
+
+      if len(topo_order) != len(pr_manifest):
+          raise ValueError("Cycle detected in PR manifest dependency graph")
+
+      modified_set: set[str] = set()
+      for name, pr_sig in pr_sigs.items():
+          if name not in prod_sigs or prod_sigs[name] != pr_sig:
+              modified_set.add(name)
+
+      impacted_set: set[str] = set(modified_set)
+      stack = list(modified_set)
+      while stack:
+          curr = stack.pop()
+          for child in children[curr]:
+              if child not in impacted_set:
+                  impacted_set.add(child)
+                  stack.append(child)
+
+      downstream_only = sorted(impacted_set - modified_set)
+      run_order = [name for name in topo_order if name in impacted_set]
+      removed_models = sorted(name for name in prod_manifest if name not in pr_manifest)
+      pr_hashes = {name: sig[0] for name, sig in pr_sigs.items()}
+
+      return {
+          "modified_models": sorted(modified_set),
+          "downstream_models": downstream_only,
+          "run_order": run_order,
+          "removed_models": removed_models,
+          "pr_hashes": pr_hashes,
+      }
+tests: |
+  import hashlib
+
+
+  def test_slim_ci_ignores_jinja_comment_only_edits_and_propagates_macro_changes():
+      prod = {
+          "stg_orders": {
+              "raw_sql": "SELECT id, {{ cents_to_usd('amt') }} AS usd FROM raw.orders",
+              "compiled_sql": "SELECT id, amt / 100.0 AS usd FROM raw.orders",
+              "depends_on": [],
+              "materialized": "view",
+          },
+          "stg_users": {
+              "raw_sql": "SELECT id, email FROM raw.users",
+              "compiled_sql": "SELECT id, email FROM raw.users",
+              "depends_on": [],
+              "materialized": "view",
+          },
+          "fct_orders": {
+              "raw_sql": "SELECT * FROM {{ ref('stg_orders') }}",
+              "compiled_sql": "SELECT * FROM analytics.stg_orders",
+              "depends_on": ["stg_orders"],
+              "materialized": "table",
+          },
+          "mart_kpis": {
+              "raw_sql": "SELECT COUNT(*) FROM {{ ref('fct_orders') }}",
+              "compiled_sql": "SELECT COUNT(*) FROM analytics.fct_orders",
+              "depends_on": ["fct_orders"],
+              "materialized": "table",
+          },
+          "legacy_model": {
+              "raw_sql": "SELECT 1",
+              "compiled_sql": "SELECT 1",
+              "depends_on": [],
+              "materialized": "view",
+          },
+      }
+      pr = {
+          "stg_orders": {
+              "raw_sql": "SELECT id, {{ cents_to_usd('amt') }} AS usd FROM raw.orders",
+              "compiled_sql": "SELECT id, ROUND(amt / 100.0, 2) AS usd FROM raw.orders",
+              "depends_on": [],
+              "materialized": "view",
+          },
+          "stg_users": {
+              "raw_sql": "{# formatting comment #}\nSELECT id, email FROM raw.users",
+              "compiled_sql": "  SELECT id, email FROM raw.users\n",
+              "depends_on": [],
+              "materialized": "view",
+          },
+          "fct_orders": dict(prod["fct_orders"]),
+          "mart_kpis": dict(prod["mart_kpis"]),
+          "new_cohort": {
+              "raw_sql": "SELECT id FROM {{ ref('stg_users') }}",
+              "compiled_sql": "SELECT id FROM analytics.stg_users",
+              "depends_on": ["stg_users"],
+              "materialized": "table",
+          },
+      }
+
+      res = compute_stale_models(prod, pr)
+      assert res["modified_models"] == ["new_cohort", "stg_orders"]
+      assert res["downstream_models"] == ["fct_orders", "mart_kpis"]
+      assert res["run_order"] == ["stg_orders", "fct_orders", "mart_kpis", "new_cohort"]
+      assert res["removed_models"] == ["legacy_model"]
+      assert res["pr_hashes"]["stg_users"] == hashlib.sha256(
+          b"SELECT id, email FROM raw.users"
+      ).hexdigest()
+
+
+  def test_detects_materialization_change_and_rejects_cycles():
+      prod = {
+          "m1": {"compiled_sql": "SELECT 1", "depends_on": [], "materialized": "view"},
+      }
+      pr = {
+          "m1": {"compiled_sql": "SELECT 1", "depends_on": [], "materialized": "incremental"},
+      }
+      res = compute_stale_models(prod, pr)
+      assert res["modified_models"] == ["m1"]
+      assert res["run_order"] == ["m1"]
+
+      for bad_pr in [
+          {"a": {"compiled_sql": "SELECT 1", "depends_on": ["b"]}, "b": {"compiled_sql": "SELECT 1", "depends_on": ["a"]}},
+          {"a": {"compiled_sql": "SELECT 1", "depends_on": ["missing"]}},
+      ]:
+          raised = False
+          try:
+              compute_stale_models(prod, bad_pr)
+          except ValueError:
+              raised = True
+          assert raised
+explanation: Comparing rendered compiled_sql digests plus dependency and materialization metadata lets dbt Slim CI catch macro-driven SQL diffs while ignoring comment-only Jinja edits and rebuilding only state:modified+ descendants.
+---
+
+Implement `compute_stale_models(prod_manifest: dict[str, dict[str, object]], pr_manifest: dict[str, dict[str, object]]) -> dict[str, object]`.
+
+Requirements:
+
+- Each manifest maps `model_name -> node_dict` containing `"compiled_sql"` (`str`), `"depends_on"` (`list[str]`, optional default `[]`), and `"materialized"` (`str`, optional default `"view"`).
+- Compute each node's SQL hash as `hashlib.sha256(compiled_sql.strip().encode("utf-8")).hexdigest()`.
+- Validate `pr_manifest` dependencies: raise `ValueError` if any model references an unknown parent in `"depends_on"` or if `pr_manifest` contains a cycle.
+- A model in `pr_manifest` belongs to `"modified_models"` if it is absent from `prod_manifest` or differs in SQL hash, `sorted(depends_on)`, or `"materialized"`.
+- Propagate downstream across `pr_manifest` dependencies (`state:modified+`) to find `"downstream_models"` (sorted models impacted downstream excluding `"modified_models"`).
+- Return:
+  - `"modified_models"`: sorted `list[str]`
+  - `"downstream_models"`: sorted `list[str]`
+  - `"run_order"`: impacted (`modified_models + downstream_models`) sorted in deterministic lexicographic Kahn topological order
+  - `"removed_models"`: sorted `list[str]` present in `prod_manifest` but absent from `pr_manifest`
+  - `"pr_hashes"`: `dict[str, str]` mapping each model in `pr_manifest` to its SHA-256 hex digest

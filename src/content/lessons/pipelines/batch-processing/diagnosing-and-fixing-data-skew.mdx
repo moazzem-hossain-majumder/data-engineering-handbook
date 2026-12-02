@@ -1,0 +1,308 @@
+---
+title: Diagnosing and Fixing Data Skew
+description: Spot 99th-percentile straggler tasks in Spark UI and eliminate hot-key shuffle bottlenecks using key salting, isolated skewed joins, and pre-aggregation.
+track: pipelines
+module: batch-processing
+moduleNumber: 11
+order: 4
+difficulty: advanced
+estimatedMinutes: 25
+prerequisites:
+  - joins-and-broadcast-strategy
+tags:
+  - data-skew
+  - salting
+  - stragglers
+  - spark-ui
+  - joins
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Your 200-task Spark join finishes 199 tasks in 6 seconds, then stalls at `199/200` for 48 minutes before executor #7 fails with `FetchFailedException` or `OOMKilled` (exit code 137). Adding 50 more executors does not help because **every record sharing one hot key hashes onto the exact same reducer partition**. Diagnosing skewed keys (`pu_location_id`, `repo_id`, `Main_Page`, or `NULL` sentinels) and breaking them apart with salting or split joins turns 1-hour stragglers into sub-minute runs.
+
+## Core idea
+
+Hash partitioning routes every row with key `k` to `hash(k) % num_partitions`. When keys follow a power law (airport pickups at JFK `pu_location_id = 132`, viral Wikipedia hits on `Main_Page`, bot traffic on a single GitHub `repo_id`, or `NULL` guest IDs), one partition absorbs millions of rows while sibling tasks sit empty.
+
+**Step 1: Confirm skew in Spark UI and histograms.** In Spark UI Stage Summary Metrics, if `Median` Shuffle Read is `18 MB` (`4s`) while `Max` is `14.2 GB` (`42m`), a straggler partition is the bottleneck. Run `SELECT key, COUNT(*) FROM tbl GROUP BY key ORDER BY COUNT(*) DESC LIMIT 20` to identify hot keys or `NULL` sentinels.
+
+**Step 2: Apply the right structural fix:**
+
+1. **Two-Phase Deterministic Salting:** Append integer `salt` in `[0, num_salts - 1]` to spread hot keys across `num_salts` buckets on `(key, salt)`. For `groupBy`, compute partial aggregates on `(key, salt)` and collapse by `key` in Stage 2. For **joins**, replicate every dimension row across `0..num_salts - 1` via `F.explode(F.sequence(...))` so every salted fact bucket finds its match.
+2. **Isolated Skew-Key Split Join:** When only a few keys skew two large tables, replicating an entire dimension wastes RAM. Split `fact_hot` (broadcast or salt only those keys) from `fact_normal` (standard Sort-Merge Join), then `UNION ALL`.
+3. **Isolate `NULL` Keys:** Filter `WHERE key IS NOT NULL` before `INNER JOIN`. For `LEFT OUTER JOIN`, route `NULL` rows around the join and reattach them via `UNION ALL`.
+
+```mermaid
+flowchart LR
+  Hot["Skewed Fact (99% rows on key=132)"] -->|"Naive hash(key)"| Straggler["1 Straggler Task (OOM / 45m)"]
+  Hot -->|"Append salt 0..N-1"| Salted["N Balanced Join Partitions"]
+  Dim["Dimension Lookup"] -->|"Explode salt 0..N-1"| Salted
+  Salted -->|"Stage 2 Drop Salt"| Exact["Exact Global Totals (1m)"]
+```
+
+```python
+# Illustrative PySpark code (do not run in local system Python without Spark)
+from pyspark.sql import functions as F
+
+num_salts = 8
+salted_trips = trips_df.withColumn("salt", (F.monotonically_increasing_id() % F.lit(num_salts)).cast("int"))
+salted_zones = zones_df.withColumn("salt", F.explode(F.sequence(F.lit(0), F.lit(num_salts - 1))))
+
+joined = salted_trips.join(
+    salted_zones,
+    (salted_trips["pu_location_id"] == salted_zones["location_id"]) & (salted_trips["salt"] == salted_zones["salt"]),
+    "inner",
+)
+```
+
+## Worked example
+
+First, expose real pickup-zone skew in `nyc_yellow_taxi` using DuckDB and execute a two-phase salted aggregation (`salt = ROW_NUMBER() % 4`) on the hottest pickup zones (`237` and `132`), verifying exact parity against the zone totals:
+
+```sql
+WITH key_counts AS (
+  SELECT pu_location_id, COUNT(*) AS trips, SUM(total_amount) AS revenue
+  FROM nyc_yellow_taxi
+  GROUP BY pu_location_id
+),
+salted_partial AS (
+  SELECT
+    pu_location_id,
+    (ROW_NUMBER() OVER () % 4) AS salt,
+    total_amount
+  FROM nyc_yellow_taxi
+  WHERE pu_location_id IN (237, 132)
+),
+salted_agg AS (
+  SELECT pu_location_id, salt, COUNT(*) AS part_trips, SUM(total_amount) AS part_rev
+  FROM salted_partial
+  GROUP BY pu_location_id, salt
+)
+SELECT
+  s.pu_location_id,
+  z.zone,
+  SUM(s.part_trips) AS salted_total_trips,
+  ROUND(SUM(s.part_rev), 2) AS salted_total_rev,
+  (SELECT ROUND(PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY trips), 1) FROM key_counts) AS median_zone_trips
+FROM salted_agg s
+JOIN nyc_taxi_zones z ON s.pu_location_id = z.location_id
+GROUP BY s.pu_location_id, z.zone
+ORDER BY salted_total_trips DESC;
+```
+
+DuckDB output:
+
+```text
+pu_location_id | zone                  | salted_total_trips | salted_total_rev | median_zone_trips
+---------------+-----------------------+--------------------+------------------+------------------
+           237 | Upper East Side South |               1949 |         39141.31 |               6.0
+           132 | JFK Airport           |               1933 |        155181.82 |               6.0
+```
+
+Look at that gap: the median pickup zone in `nyc_yellow_taxi` has only `6.0` trips, while Upper East Side South (`237`) carries `1,949` trips and JFK Airport (`132`) carries `1,933` trips (`322x` the median!) totaling `$155,181.82`. Next, simulate 8-partition shuffle balance before vs. after salting hot keys (`>= 1,000` trips) in Python on `nyc_yellow_taxi.parquet`, and also check `github_events.parquet` (`repo_id`) and `wikimedia_pageviews.parquet` (`page_title`) for real hot keys:
+
+```python
+import os
+from collections import Counter
+import pyarrow.parquet as pq
+
+data_dir = os.environ.get("DATA_DIR", "public/data")
+taxi_tbl = pq.read_table(os.path.join(data_dir, "nyc_yellow_taxi.parquet"), columns=["pu_location_id"])
+pu_list = [int(x) for x in taxi_tbl["pu_location_id"].to_pylist() if x is not None]
+
+naive = [0] * 8
+for k in pu_list:
+    naive[k % 8] += 1
+
+freq = Counter(pu_list)
+hot = {k for k, cnt in freq.items() if cnt >= 1000}
+salted = [0] * 8
+for idx, k in enumerate(pu_list):
+    bucket = (k * 31 + (idx % 8)) % 8 if k in hot else k % 8
+    salted[bucket] += 1
+
+gh_repos = pq.read_table(os.path.join(data_dir, "github_events.parquet"), columns=["repo_id"])["repo_id"].to_pylist()
+top_repo, top_repo_cnt = Counter(gh_repos).most_common(1)[0]
+
+print("Hot taxi zones (>=1000 trips):", sorted(hot))
+print(f"Naive 8-part:  {naive} | max/min={max(naive) / min(naive):.2f}x")
+print(f"Salted 8-part: {salted} | max/min={max(salted) / min(salted):.2f}x")
+print(f"GitHub top repo_id={top_repo} has {top_repo_cnt} events in 20k sample")
+```
+
+Python output:
+
+```text
+Hot taxi zones (>=1000 trips): [68, 132, 138, 142, 161, 162, 163, 170, 186, 230, 234, 236, 237, 239]
+Naive 8-part:  [1861, 4404, 7791, 3206, 7719, 4257, 5760, 4480] | max/min=4.19x
+Salted 8-part: [4329, 5110, 4153, 4542, 5387, 4815, 5361, 5781] | max/min=1.39x
+GitHub top repo_id=735914036 has 223 events in 20k sample
+```
+
+Salting only the 14 hot taxi keys compresses the partition imbalance from `4.19x` (`7,791` vs. `1,861`) down to `1.39x`, without touching the remaining 200+ normal zones!
+
+## Common mistakes
+
+- **Salting the fact table without replicating the dimension table in a join:** Symptom: joining on `(key, salt)` drops `(N-1)/N` of matched rows or breaks completely when random salts do not match across tables. Fix: replicate every qualifying dimension key across `0..num_salts - 1` using `F.explode(F.sequence(...))`.
+- **Leaving `NULL` or `""` sentinel join keys inside a `LEFT OUTER JOIN`:** Symptom: millions of unauthenticated guest events (`user_id IS NULL`) route to partition `0` even after salting non-null keys. Fix: split `user_id IS NULL` rows into a separate branch before joining, assign `NULL` dimension columns, and `UNION ALL` afterward.
+- **Scaling up executor count instead of fixing partition skew:** Symptom: adding 4x more nodes multiplies cloud spend 4x while the exact same single straggler task still runs for 45 minutes. Fix: inspect Spark UI task quantiles (`Max / Median`) first and rebalance hot keys.
+- **Replicating a huge 500 GB dimension table 20x for salting:** Symptom: dimension replication explodes shuffle write volume by 10 TB. Fix: isolate ONLY the skewed keys (`fact_hot`) and broadcast or salt that tiny key subset separately from `fact_normal`.
+
+## Practice
+
+Diagnose hot-key distributions and implement deterministic two-phase salting across SQL, Python, and Dockerized PySpark:
+
+- <a href={withBase('/problems/sql-116-spark-skewed-pickup-zone-histogram/')}>Measure Skewed Pickup Zone Ratios in NYC Taxi Data</a>: compute key-frequency quantiles and max-to-median skew ratios in
+  SQL.
+- <a href={withBase('/problems/sql-117-salted-key-repartition-agg/')}>Aggregate Skewed Keys with Two-Phase Salting in SQL</a>: split hot partitions across deterministic buckets and collapse exact
+  totals.
+- <a href={withBase('/problems/py-45-spark-skew-salting-simulator/')}>Implement Two-Phase Salted Join Aggregation in Python</a>: build deterministic salted event joins and dimension replication in
+  Python.
+- <a href={withBase('/labs/04-pyspark-skewed-join/')}>Lab 04: PySpark Batch Job with a Skewed Join Fix</a>: reproduce a Spark straggler partition and verify your salted fix in `pytest`.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="batch-data-skew"
+  questions={[
+    {
+      id: 'q1-spark-ui-skew',
+      prompt: 'In Spark UI Stage Summary Metrics, which signature proves data skew rather than general cluster under-sizing?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'All 200 tasks take roughly 12 minutes each and read 1 GB each.',
+          explanation: 'Uniform long durations indicate a large balanced workload where adding executors helps.',
+        },
+        {
+          label: 'B',
+          text: '199 tasks finish in 5 seconds reading 20 MB each, while 1 task runs 40 minutes reading 15 GB.',
+          explanation: 'Extreme Max-to-Median task duration and shuffle-read divergence confirm one or more hot keys landed in a single partition.',
+        },
+        {
+          label: 'C',
+          text: 'Stage 0 finishes in 2 seconds with zero shuffle bytes.',
+          explanation: 'That indicates a fast narrow scan stage without skew.',
+        },
+        {
+          label: 'D',
+          text: 'Driver logs show zero warnings.',
+          explanation: 'Silent driver logs do not diagnose executor partition distribution.',
+        },
+      ],
+    },
+    {
+      id: 'q2-salted-join-dim',
+      prompt: 'When salting a fact table with integer salt values 0..7 to fix a skewed inner join, what MUST you do to the dimension table?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Assign each dimension row a single random salt between 0 and 7.',
+          explanation: 'A single random salt misses 7/8 of matching fact rows.',
+        },
+        {
+          label: 'B',
+          text: 'Leave the dimension table unsalted and drop the salt before joining.',
+          explanation: 'Dropping the salt before the join restores the original hot-key skew.',
+        },
+        {
+          label: 'C',
+          text: 'Explode every dimension row across all 8 salt values (0..7) and join on both key and salt.',
+          explanation: 'Replicating dimension keys across all salt buckets guarantees every salted fact slice finds its exact match.',
+        },
+        {
+          label: 'D',
+          text: 'Convert the inner join into a CROSS JOIN without predicates.',
+          explanation: 'CROSS JOIN produces a Cartesian explosion instead of matching keys.',
+        },
+      ],
+    },
+    {
+      id: 'q3-null-key-skew',
+      prompt: 'How should you handle 20 million rows with join_key = NULL in a LEFT OUTER JOIN that is causing partition skew?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Filter NULL keys out of the shuffle join path, attach NULL dimension columns directly, and UNION ALL back with the joined non-null rows.',
+          explanation: 'Isolating NULL keys skips shuffling them completely while preserving exact LEFT OUTER JOIN semantics.',
+        },
+        {
+          label: 'B',
+          text: 'Replace NULL with -1 so Spark hashes it cleanly.',
+          explanation: 'Replacing NULL with a single sentinel -1 still concentrates all 20 million rows onto one partition.',
+        },
+        {
+          label: 'C',
+          text: 'Increase spark.sql.shuffle.partitions to 10,000.',
+          explanation: 'Every NULL still hashes to the exact same partition regardless of partition count.',
+        },
+        {
+          label: 'D',
+          text: 'Drop NULL rows permanently in a LEFT JOIN.',
+          explanation: 'Dropping NULL left rows alters query results and loses unattributed events.',
+        },
+      ],
+    },
+    {
+      id: 'q4-isolated-split',
+      prompt: 'When is an isolated skewed-key split join better than salting the entire join?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'When every single key has identical row counts.',
+          explanation: 'Balanced keys need neither splitting nor salting.',
+        },
+        {
+          label: 'B',
+          text: 'When the dimension table has 5 rows.',
+          explanation: 'A 5-row dimension can simply use Broadcast Hash Join with zero skew.',
+        },
+        {
+          label: 'C',
+          text: 'When using Python UDFs.',
+          explanation: 'UDFs are unrelated to key replication overhead.',
+        },
+        {
+          label: 'D',
+          text: 'When both tables are large (non-broadcastable) and only 2-5 known keys are heavily skewed, avoiding N-times replication of the entire dimension table.',
+          explanation: 'Splitting hot keys allows targeted broadcast/salting on the hot slice while keeping normal keys un-replicated.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (extreme Max-to-Median divergence indicates skew), 2-C (replicate dimension across all salt buckets), 3-A (isolate
+    NULL rows before LEFT JOIN and UNION ALL back), 4-D (split join avoids replicating a large dimension for a few hot keys).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Apache Spark SQL Tuning: Adaptive Skew Join Handling',
+      url: 'https://spark.apache.org/docs/latest/sql-performance-tuning.html#optimizing-skew-joins',
+      note: 'How Spark detects skewed partitions and when manual salting or split joins are still needed.',
+    },
+    {
+      title: 'Databricks: Skew Join Optimization Patterns',
+      url: 'https://docs.databricks.com/en/optimizations/skew-join.html',
+      note: 'Diagnostic metrics in Spark UI and practical guidance on skew hints and salting.',
+    },
+  ]}
+/>

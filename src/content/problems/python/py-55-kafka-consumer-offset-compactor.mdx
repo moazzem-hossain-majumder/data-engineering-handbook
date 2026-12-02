@@ -1,0 +1,97 @@
+---
+id: py-55-kafka-consumer-offset-compactor
+title: Compact Topic Partitions and Materialize Offsets
+type: python
+difficulty: advanced
+module: streaming
+tags:
+  - kafka
+  - compaction
+  - streaming
+  - offsets
+prompt: Implement compact_partition(records, from_offset=0) to simulate Kafka log compaction over (offset, key, value) messages, retaining only the highest offset per key and dropping tombstone (None value) keys cleanly.
+starterCode: |
+  def compact_partition(
+      records: list[tuple[int, str, dict[str, object] | None]],
+      from_offset: int = 0,
+  ) -> dict[str, object]:
+      # Process records with offset >= from_offset in ascending offset order, retain latest non-None values per key, drop tombstones
+      raise NotImplementedError
+hints:
+  - 'Filter records with offset >= from_offset and sort by offset ascending before compacting.'
+  - 'Track latest[key] = (offset, value); when value is None (tombstone), overwrite earlier state or remove the key from active materialized entries.'
+  - 'Return {"records": [{"offset": off, "key": k, "value": v} ... sorted by offset], "active_keys": len(...), "tombstones_applied": count, "high_watermark": max_offset_or_None}.'
+solution: |
+  def compact_partition(
+      records: list[tuple[int, str, dict[str, object] | None]],
+      from_offset: int = 0,
+  ) -> dict[str, object]:
+      eligible = sorted((r for r in records if r[0] >= from_offset), key=lambda r: r[0])
+      if not eligible:
+          return {
+              "records": [],
+              "active_keys": 0,
+              "tombstones_applied": 0,
+              "high_watermark": None,
+          }
+
+      state: dict[str, tuple[int, dict[str, object] | None]] = {}
+      tombstones_applied = 0
+      high_watermark = eligible[-1][0]
+
+      for offset, key, value in eligible:
+          state[key] = (offset, value)
+          if value is None:
+              tombstones_applied += 1
+
+      compacted = [
+          {"offset": off, "key": key, "value": val}
+          for key, (off, val) in state.items()
+          if val is not None
+      ]
+      compacted.sort(key=lambda item: int(item["offset"]))
+      return {
+          "records": compacted,
+          "active_keys": len(compacted),
+          "tombstones_applied": tombstones_applied,
+          "high_watermark": high_watermark,
+      }
+tests: |
+  def test_compacts_duplicate_keys_and_drops_tombstones():
+      log = [
+          (10, "k1", {"tier": "bronze"}),
+          (11, "k2", {"tier": "silver"}),
+          (12, "k1", {"tier": "gold"}),
+          (13, "k2", None),
+          (14, "k3", {"tier": "platinum"}),
+      ]
+      res = compact_partition(log, from_offset=0)
+      assert res["records"] == [
+          {"offset": 12, "key": "k1", "value": {"tier": "gold"}},
+          {"offset": 14, "key": "k3", "value": {"tier": "platinum"}},
+      ]
+      assert res["active_keys"] == 2
+      assert res["tombstones_applied"] == 1
+      assert res["high_watermark"] == 14
+
+
+  def test_respects_from_offset_and_recreation_after_tombstone():
+      log = [
+          (5, "old", {"v": 1}),
+          (6, "k1", None),
+          (7, "k1", {"v": 2}),
+      ]
+      res = compact_partition(log, from_offset=6)
+      assert res["records"] == [{"offset": 7, "key": "k1", "value": {"v": 2}}]
+      assert res["tombstones_applied"] == 1
+      assert res["high_watermark"] == 7
+explanation: Log compaction keeps the latest offset for every active key while treating null payloads as delete tombstones so downstream consumers rebuild compact state tables quickly.
+---
+
+Implement `compact_partition(records: list[tuple[int, str, dict[str, object] | None]], from_offset: int = 0) -> dict[str, object]`.
+
+Requirements:
+
+- Filter to records with `offset >= from_offset` and process in ascending `offset` order.
+- Keep only the latest offset per `key`, removing keys whose final retained payload is `None` (tombstone).
+- Return `{"records": sorted by offset, "active_keys": int, "tombstones_applied": int, "high_watermark": int | None}`.

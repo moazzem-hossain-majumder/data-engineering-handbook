@@ -1,0 +1,59 @@
+---
+title: 'Lab 02: Airflow DAG with Retries, Backfill, and Data Quality Checks'
+labNumber: 2
+module: orchestration
+difficulty: intermediate
+estimatedMinutes: 60
+prerequisites:
+  - ingestion
+  - airflow-taskflow-and-xcoms
+  - retries-backfills-and-catchup
+folder: labs/02-airflow-retries-backfill-dq
+stack:
+  - Apache Airflow 2.9
+  - Python 3.11
+  - TaskFlow API
+  - pytest
+  - Docker Compose
+summary: Author an idempotent TaskFlow Airflow DAG with exponential retry backoff, data-interval parameterization for safe backfills, URI-only XCom handoffs, and fail-fast data quality checks.
+lastReviewed: '2026-12-02'
+---
+
+## Goal
+
+Build a containerized Airflow TaskFlow DAG (`pipeline_daily_ingestion_dq`) that processes a single deterministic data interval (`logical_date`), exchanges storage URIs rather than raw payloads via XCom, retries transient failures cleanly, and blocks bad batches with a downstream data quality gate.
+
+## Architecture Overview
+
+1. `extract_slice` pulls records scoped strictly to `[data_interval_start, data_interval_end)` and writes a partition file under `/tmp/airflow_lake/dt={{ ds }}/raw.json`, returning only the file URI metadata dict (`uri`, `row_count`, `ds`) via XCom.
+2. `transform_partition` reads the staged URI, computes clean fare metrics idempotently using atomic temp-file replacement, and passes the curated output URI downstream.
+3. `check_data_quality` validates non-empty counts, zero null primary fields, and zero duplicate keys, raising `ValueError` so failed runs trigger exponential retry backoff without marking the partition clean.
+
+## Workspace Layout
+
+```text
+labs/02-airflow-retries-backfill-dq/
+  README.md
+  docker-compose.yml
+  Dockerfile
+  starter/
+    dags/taxi_pipeline_dag.py
+  solution/
+    dags/taxi_pipeline_dag.py
+  tests/
+    test_dag.py
+```
+
+## Quick Start Commands
+
+```bash
+cd labs/02-airflow-retries-backfill-dq
+docker compose run --rm airflow bash -lc "airflow db migrate && pytest -q /opt/airflow/lab/tests/test_dag.py && airflow dags test pipeline_daily_ingestion_dq 2024-01-15"
+docker compose down -v
+```
+
+## Acceptance Criteria
+
+- DAG configures `catchup=False`, `max_active_runs=1`, `retries >= 2`, and `retry_exponential_backoff=True`.
+- Tasks pass small metadata URIs (`< 1 KB`) through XCom rather than full record lists.
+- Re-running `airflow dags test` for the same `logical_date` overwrites the partition deterministically with identical output.

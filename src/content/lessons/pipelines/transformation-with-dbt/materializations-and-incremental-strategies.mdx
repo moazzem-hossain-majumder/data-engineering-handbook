@@ -1,0 +1,317 @@
+---
+title: Materializations and Incremental Strategies
+description: Compare dbt view, table, ephemeral, and incremental materializations (append, delete+insert, merge, insert_overwrite) with safe is_incremental() lookback windows.
+track: pipelines
+module: transformation-with-dbt
+moduleNumber: 10
+order: 3
+difficulty: intermediate
+estimatedMinutes: 25
+prerequisites:
+  - sources-refs-and-exposures
+tags:
+  - dbt
+  - materializations
+  - incremental
+  - delete-insert
+  - merge
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+An executive daily revenue table starts as a clean `table` materialization scanning 30 million taxi rides in 8 seconds. Two years later, raw trips cross 4 billion rows: rebuilding the entire table from scratch every hour burns $400/day in warehouse compute and delays morning dashboards past SLAs. Switching to `materialized='incremental'` fixes runtime until a forgotten `unique_key` or an aggressive strict `>` cutoff turns re-runs into duplicated dates and dropped late arrivals. Mastering dbt's four core materializations and four incremental strategies keeps builds fast, affordable, and strictly idempotent.
+
+## Core idea
+
+dbt supports four built-in **materializations** balancing query latency against build cost:
+
+1. **`view`:** Stores only the SQL query (`CREATE OR REPLACE VIEW`). Zero storage overhead and zero stale data, yet every downstream read pays the query's compute cost. Ideal for `staging` models.
+2. **`table`:** Rebuilds the full dataset (`CREATE OR REPLACE TABLE`) on every run. Fast for BI readers and clean on deletes/edits, yet runtime scales linearly with full historical volume.
+3. **`ephemeral`:** Never creates a warehouse relation; dbt compiles the SQL as an inline CTE wherever `ref()` appears. Keeps schemas tidy for small `intermediate` helpers, though difficult to debug directly in warehouse consoles or reuse across multiple heavy downstream joins.
+4. **`incremental`:** Rebuilds the full table on initial run (or `--full-refresh`), and on subsequent runs executes only the `{% if is_incremental() %}` branch to process new or recent rows:
+
+```jinja
+{{
+  config(
+    materialized='incremental',
+    unique_key='trip_day',
+    incremental_strategy='delete+insert'
+  )
+}}
+
+SELECT
+  DATE_TRUNC('day', pickup_at)::DATE AS trip_day,
+  COUNT(*) AS trips,
+  ROUND(SUM(total_amount), 2) AS revenue
+FROM {{ ref('stg_taxi_trips') }}
+{% if is_incremental() %}
+  WHERE pickup_at >= (
+    SELECT MAX(trip_day) - INTERVAL '2 days' FROM {{ this }}
+  )
+{% endif %}
+GROUP BY 1
+```
+
+Choose your `incremental_strategy` based on warehouse support and mutation behavior:
+
+- **`append`:** Inserts new rows blindly without touching existing partitions. Fastest option, safe _only_ for strictly immutable event streams without overlapping lookbacks.
+- **`delete+insert`:** Deletes rows matching `unique_key` (or explicit partition predicates) inside the incremental batch, then inserts the recomputed rows atomically in one transaction. Ideal when updating recent date slices on DuckDB, Postgres, or Snowflake.
+- **`merge`:** Executes a SQL `MERGE INTO` statement keyed on `unique_key` (updating matched keys, inserting new keys). Best when sparse random primary keys mutate across old historical dates.
+- **`insert_overwrite`:** Replaces whole physical partitions (`DATE_TRUNC('day', ...)` in BigQuery/Spark/Iceberg) touched by the incremental output. Very fast on partitioned cloud warehouses, though dangerous if an incomplete batch omits half a day's rows inside a touched partition!
+
+```mermaid
+flowchart TD
+  Inc{"is_incremental()?"} -->|"No (First run or --full-refresh)"| Full["Build Complete Historical Table"]
+  Inc -->|"Yes (Subsequent runs)"| Slice["Filter >= MAX(date) - 2 days lookback"]
+  Slice -->|"Immutable events"| App["append (INSERT only)"]
+  Slice -->|"Recent partition slices"| DI["delete+insert (Atomic slice replace)"]
+  Slice -->|"Random historical key updates"| Mrg["merge (Keyed upsert)"]
+```
+
+## Worked example
+
+First, simulate dbt's `delete+insert` strategy with a 2-day lookback window in DuckDB over `nyc_yellow_taxi`. Suppose `existing_mart` holds daily aggregates up through `2024-01-30`, and the next incremental run recomputes the 3-day slice `2024-01-29` through `2024-01-31`, deleting overlapping dates (`>= 2024-01-29`) before inserting fresh totals:
+
+```sql
+WITH existing_mart AS (
+  SELECT
+    DATE_TRUNC('day', pickup_at)::DATE AS trip_day,
+    COUNT(*) AS trips,
+    ROUND(SUM(total_amount), 2) AS revenue
+  FROM nyc_yellow_taxi
+  WHERE pickup_at >= TIMESTAMP '2024-01-25 00:00:00'
+    AND pickup_at < TIMESTAMP '2024-01-31 00:00:00'
+  GROUP BY 1
+),
+recomputed_lookback_slice AS (
+  SELECT
+    DATE_TRUNC('day', pickup_at)::DATE AS trip_day,
+    COUNT(*) AS trips,
+    ROUND(SUM(total_amount), 2) AS revenue
+  FROM nyc_yellow_taxi
+  WHERE pickup_at >= TIMESTAMP '2024-01-29 00:00:00'
+    AND pickup_at < TIMESTAMP '2024-02-01 00:00:00'
+  GROUP BY 1
+),
+after_delete_insert AS (
+  SELECT * FROM existing_mart
+  WHERE trip_day < DATE '2024-01-29'
+  UNION ALL
+  SELECT * FROM recomputed_lookback_slice
+)
+SELECT trip_day, trips, revenue
+FROM after_delete_insert
+ORDER BY trip_day;
+```
+
+DuckDB output:
+
+```text
+trip_day   | trips | revenue
+-----------+-------+---------
+2024-01-25 |  1438 | 39667.56
+2024-01-26 |  1425 | 39169.90
+2024-01-27 |  1421 | 35786.17
+2024-01-28 |  1250 | 32858.87
+2024-01-29 |  1098 | 30949.58
+2024-01-30 |  1329 | 35825.46
+2024-01-31 |  1449 | 38350.90
+```
+
+Notice `2024-01-29` (`1,098` trips) and `2024-01-30` (`1,329` trips) appear **once** with fresh numbers alongside the newly arrived `2024-01-31` partition (`1,449` trips), while `Jan 25..28` stay untouched.
+
+Second, compare `append` against `merge` in Python when an incremental batch delivers both an updated record (`inv_2` flipping from `paid` to `refunded`) and a new record (`inv_3`):
+
+```python
+existing = {"inv_1": "pending", "inv_2": "paid"}
+batch = [{"id": "inv_2", "status": "refunded"}, {"id": "inv_3", "status": "paid"}]
+
+append_rows = [(k, v) for k, v in existing.items()] + [(r["id"], r["status"]) for r in batch]
+
+merged = dict(existing)
+for r in batch:
+    merged[r["id"]] = r["status"]
+
+print("append_row_count:", len(append_rows), "append_inv_2:", [s for k, s in append_rows if k == "inv_2"])
+print("merge_row_count:", len(merged), "merge_state:", merged)
+```
+
+Python output:
+
+```text
+append_row_count: 4 append_inv_2: ['paid', 'refunded']
+merge_row_count: 3 merge_state: {'inv_1': 'pending', 'inv_2': 'refunded', 'inv_3': 'paid'}
+```
+
+Without a `unique_key` and `delete+insert` or `merge`, `append` leaves both `'paid'` and `'refunded'` rows for `inv_2` in the table!
+
+**Handling schema evolution (`on_schema_change`):** When an engineer adds a new column to an incremental SQL model, dbt's default `on_schema_change='ignore'` silently omits the new column from existing tables until a full refresh runs. Setting `on_schema_change='append_new_columns'` (or `'sync_all_columns'`) instructs dbt to issue `ALTER TABLE` automatically during incremental runs, while `'fail'` halts unexpected schema drift loudly in CI. Remember that newly added columns remain `NULL` on older rows until you backfill historical partitions or run `--full-refresh`.
+
+**Selecting clustering, partitioning, and full-refresh boundaries:** On large cloud warehouses such as BigQuery, Snowflake, or DuckDB-backed lakehouses, pair `incremental` materializations with `partition_by` (matching your `is_incremental()` date predicate) and `cluster_by` on high-cardinality filter keys like `customer_id` or `pu_location_id`. Pruning partitions inside `WHERE pickup_at >= ...` keeps hourly runs scanning megabytes rather than terabytes, and setting `full_refresh: false` inside model config prevents accidental multi-billion-row `--full-refresh` wipes on critical append-only event archives during routine deploys. When late data regularly arrives past your 2-day lookback window, schedule a periodic wider backfill job covering the last 30 days cleanly.
+
+## Common mistakes
+
+- **Using `WHERE ts > (SELECT MAX(ts) FROM {{ this }})` inside an aggregated daily model without a lookback buffer:** Symptom: an hourly run at `2024-01-29 14:00` records `MAX(trip_day) = 2024-01-29`; when `15:00` runs with `>`, `2024-01-29` is skipped or replaced with only afternoon trips (`14:00..15:00`), erasing all morning trips! Fix: align the `WHERE` predicate to whole partition boundaries (`pickup_at >= (SELECT MAX(trip_day) - INTERVAL '2 days' FROM {{ this }})`) so every touched date recomputes its full day.
+- **Omitting `unique_key` when adding an overlap lookback window:** Symptom: dbt falls back to `append`, duplicating rows across every overlapping day on every scheduled run. Fix: specify `unique_key` paired with `delete+insert` or `merge`.
+- **Applying `insert_overwrite` when incremental filters read only partial partition rows:** Symptom: filtering `WHERE updated_at >= NOW() - 1 hour` on a table partitioned by `created_date` overwrites an entire day's historical partition with only the 50 orders modified in the past hour! Fix: match `insert_overwrite` strictly to complete recomputed partitions, or use `merge` for sparse cross-day updates.
+- **Forgetting `--full-refresh` after adding a new column or changing aggregation logic in an incremental model:** Symptom: newly processed days populate the new column while historical rows carry `NULL` (or fail `INSERT` column-count checks). Fix: run `dbt run --full-refresh -s my_incremental_model` (or configure `on_schema_change='sync_all_columns'` paired with a controlled backfill).
+
+## Practice
+
+Implement an incremental `delete+insert` partition slice query in DuckDB and practice full dbt incremental lifecycles locally:
+
+- <a href={withBase('/problems/sql-111-dbt-incremental-delete-insert-slice/')}>Simulate a dbt Incremental delete+insert Lookback Slice</a>: replace an overlapping lookback window cleanly without
+  duplicating existing days.
+- <a href={withBase('/labs/03-dbt-duckdb-warehouse/')}>Lab 03: End-to-End dbt Core and DuckDB Warehouse</a>: run incremental models, inspect compiled target SQL, and test `--full-refresh` behavior
+  locally.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="dbt-materializations-incremental"
+  questions={[
+    {
+      id: 'q1-partial-day-bug',
+      prompt: 'Why is filtering WHERE pickup_at > (SELECT MAX(pickup_at) FROM {{ this }}) dangerous inside a daily GROUP BY model using delete+insert on trip_day?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'dbt prohibits subqueries inside is_incremental().',
+          explanation: 'Querying {{ this }} inside is_incremental() is standard dbt practice.',
+        },
+        {
+          label: 'B',
+          text: 'Filtering past mid-day timestamps feeds only afternoon trips into GROUP BY trip_day, causing delete+insert to overwrite the full day with a partial count.',
+          explanation: 'Always expand the incremental filter back to the full partition boundary (plus lookback days) when aggregating by day.',
+        },
+        {
+          label: 'C',
+          text: 'DuckDB converts GROUP BY into ephemeral CTEs automatically.',
+          explanation: 'Materialization stays incremental as configured.',
+        },
+        {
+          label: 'D',
+          text: 'unique_key disables MAX() calculations.',
+          explanation: 'unique_key governs merge/delete matching, not SQL aggregate syntax.',
+        },
+      ],
+    },
+    {
+      id: 'q2-append-vs-merge',
+      prompt: 'When does incremental_strategy="append" create duplicate primary keys?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Only during --full-refresh.',
+          explanation: '--full-refresh replaces the full target table from scratch.',
+        },
+        {
+          label: 'B',
+          text: 'Only when the model is materialized as a view.',
+          explanation: 'Views do not store physical appended rows.',
+        },
+        {
+          label: 'C',
+          text: 'Whenever an overlap lookback window or upstream row update re-emits an already-loaded primary key.',
+          explanation: 'append never deletes or updates prior rows; pair lookbacks or mutable keys with delete+insert or merge.',
+        },
+        {
+          label: 'D',
+          text: 'Whenever the source table is empty.',
+          explanation: 'Zero incoming rows append zero duplicates.',
+        },
+      ],
+    },
+    {
+      id: 'q3-insert-overwrite-trap',
+      prompt: 'What catastrophic bug happens with insert_overwrite on a created_date partition if your incremental query filters WHERE updated_at >= NOW() - 1 hour?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Touching one modified order from last month causes insert_overwrite to wipe that entire historical day partition and replace it with just that single row.',
+          explanation: 'insert_overwrite replaces whole partitions touched by the output; use merge for sparse updates across old partitions.',
+        },
+        {
+          label: 'B',
+          text: 'The warehouse automatically queries missing rows from staging.',
+          explanation: 'Warehouses replace partitions literally with the query output.',
+        },
+        {
+          label: 'C',
+          text: 'dbt converts insert_overwrite into an ephemeral view.',
+          explanation: 'Materialization stays incremental.',
+        },
+        {
+          label: 'D',
+          text: 'Older partitions become read-only views.',
+          explanation: 'Existing partitions are physically replaced.',
+        },
+      ],
+    },
+    {
+      id: 'q4-ephemeral-tradeoff',
+      prompt: 'What is the main operational limitation of materializing a heavy 5-way join model as ephemeral?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Ephemeral models cannot reference staging views.',
+          explanation: 'Ephemeral models support ref() chains cleanly.',
+        },
+        {
+          label: 'B',
+          text: 'Ephemeral models double S3 storage fees.',
+          explanation: 'Ephemeral models consume zero warehouse storage.',
+        },
+        {
+          label: 'C',
+          text: 'Ephemeral models break dbt docs DAG rendering.',
+          explanation: 'They appear in dbt Docs lineage normally.',
+        },
+        {
+          label: 'D',
+          text: 'You cannot inspect or query the table directly in SQL, and referencing it in multiple downstream models duplicates its expensive join work in each query.',
+          explanation: 'Switch reused or expensive intermediate models from ephemeral to view or table.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (align lookbacks to full partition boundaries when aggregating), 2-C (append duplicates re-fetched or updated keys),
+    3-A (insert_overwrite wipes entire touched partitions if input is sparse), 4-D (ephemeral cannot be queried directly and re-computes per downstream ref).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'dbt Labs: Incremental Models & Strategies',
+      url: 'https://docs.getdbt.com/docs/build/incremental-models',
+      note: 'Detailed breakdown of is_incremental(), unique_key, on_schema_change, and full-refresh behavior.',
+    },
+    {
+      title: 'dbt Labs: Incremental Strategy Comparison',
+      url: 'https://docs.getdbt.com/docs/build/incremental-strategy',
+      note: 'Adapter-by-adapter behavior of append, delete+insert, merge, and insert_overwrite.',
+    },
+    {
+      title: 'dbt Labs: Materializations Overview',
+      url: 'https://docs.getdbt.com/docs/build/materializations',
+      note: 'Choosing between view, table, ephemeral, and incremental across DAG layers.',
+    },
+  ]}
+/>

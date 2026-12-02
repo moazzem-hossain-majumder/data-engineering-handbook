@@ -1,0 +1,125 @@
+---
+id: sql-124-sliding-5m-step-quake-alert-window
+title: Sliding 15-Minute Earthquake Alert Windows (5m Step)
+type: sql
+difficulty: intermediate
+module: streaming
+tags:
+  - streaming
+  - sliding-window
+  - alerting
+  - earthquakes
+datasets:
+  - usgs_earthquakes
+prompt: "Build a 15-minute sliding window with a 5-minute slide step over usgs_earthquakes (WHERE event_type = 'earthquake'). First bucket events into 5-minute base steps step_start = TIME_BUCKET(INTERVAL '5 minutes', occurred_at) computing step_quakes, step_max_mag, and step_sum_depth (SUM(depth_km)). Then apply window frames RANGE BETWEEN INTERVAL '10 minutes' PRECEDING AND CURRENT ROW ordered by step_start ASC to evaluate each 15-minute window [step_start - INTERVAL '10 minutes', step_start + INTERVAL '5 minutes'). Keep alert windows with quakes_15m >= 5 AND max_magnitude >= 4.5, returning window_start, window_end, quakes_15m, max_magnitude, and avg_depth_km (ROUND(sum_depth_15m / quakes_15m, 1)), ordered by window_start ASC."
+starterCode: |
+  WITH step_buckets AS (
+    SELECT
+      TIME_BUCKET(INTERVAL '5 minutes', occurred_at) AS step_start,
+      COUNT(*) AS step_quakes,
+      MAX(magnitude) AS step_max_mag,
+      SUM(depth_km) AS step_sum_depth
+    FROM usgs_earthquakes
+    WHERE event_type = 'earthquake'
+    GROUP BY step_start
+  )
+  SELECT
+    step_start - INTERVAL '10 minutes' AS window_start,
+    step_start + INTERVAL '5 minutes' AS window_end,
+    step_quakes
+  FROM step_buckets
+  -- Add 15-minute RANGE BETWEEN INTERVAL '10 minutes' PRECEDING AND CURRENT ROW windows, filter quakes_15m >= 5 AND max_magnitude >= 4.5, and compute avg_depth_km
+  ORDER BY window_start ASC;
+hints:
+  - "Because each step_bucket spans 5 minutes, ORDER BY step_start ASC RANGE BETWEEN INTERVAL '10 minutes' PRECEDING AND CURRENT ROW spans 15 full minutes up to step_start + INTERVAL '5 minutes'."
+  - 'Carry SUM(depth_km) AS step_sum_depth from the 5-minute pre-aggregation and divide SUM(step_sum_depth) OVER (...) by quakes_15m before ROUND(..., 1) for exact weighted avg_depth_km.'
+  - 'Filter WHERE quakes_15m >= 5 AND max_magnitude >= 4.5 and order by window_start ASC.'
+expectedQuery: |
+  WITH step_buckets AS (
+    SELECT
+      TIME_BUCKET(INTERVAL '5 minutes', occurred_at) AS step_start,
+      COUNT(*) AS step_quakes,
+      MAX(magnitude) AS step_max_mag,
+      SUM(depth_km) AS step_sum_depth
+    FROM usgs_earthquakes
+    WHERE event_type = 'earthquake'
+    GROUP BY step_start
+  ),
+  sliding_15m AS (
+    SELECT
+      step_start - INTERVAL '10 minutes' AS window_start,
+      step_start + INTERVAL '5 minutes' AS window_end,
+      SUM(step_quakes) OVER (
+        ORDER BY step_start ASC
+        RANGE BETWEEN INTERVAL '10 minutes' PRECEDING AND CURRENT ROW
+      ) AS quakes_15m,
+      MAX(step_max_mag) OVER (
+        ORDER BY step_start ASC
+        RANGE BETWEEN INTERVAL '10 minutes' PRECEDING AND CURRENT ROW
+      ) AS max_magnitude,
+      SUM(step_sum_depth) OVER (
+        ORDER BY step_start ASC
+        RANGE BETWEEN INTERVAL '10 minutes' PRECEDING AND CURRENT ROW
+      ) AS sum_depth_15m
+    FROM step_buckets
+  )
+  SELECT
+    window_start,
+    window_end,
+    quakes_15m,
+    max_magnitude,
+    ROUND(sum_depth_15m / quakes_15m, 1) AS avg_depth_km
+  FROM sliding_15m
+  WHERE quakes_15m >= 5
+    AND max_magnitude >= 4.5
+  ORDER BY window_start ASC;
+orderByMatters: true
+solution: |
+  WITH step_buckets AS (
+    SELECT
+      TIME_BUCKET(INTERVAL '5 minutes', occurred_at) AS step_start,
+      COUNT(*) AS step_quakes,
+      MAX(magnitude) AS step_max_mag,
+      SUM(depth_km) AS step_sum_depth
+    FROM usgs_earthquakes
+    WHERE event_type = 'earthquake'
+    GROUP BY step_start
+  ),
+  sliding_15m AS (
+    SELECT
+      step_start - INTERVAL '10 minutes' AS window_start,
+      step_start + INTERVAL '5 minutes' AS window_end,
+      SUM(step_quakes) OVER (
+        ORDER BY step_start ASC
+        RANGE BETWEEN INTERVAL '10 minutes' PRECEDING AND CURRENT ROW
+      ) AS quakes_15m,
+      MAX(step_max_mag) OVER (
+        ORDER BY step_start ASC
+        RANGE BETWEEN INTERVAL '10 minutes' PRECEDING AND CURRENT ROW
+      ) AS max_magnitude,
+      SUM(step_sum_depth) OVER (
+        ORDER BY step_start ASC
+        RANGE BETWEEN INTERVAL '10 minutes' PRECEDING AND CURRENT ROW
+      ) AS sum_depth_15m
+    FROM step_buckets
+  )
+  SELECT
+    window_start,
+    window_end,
+    quakes_15m,
+    max_magnitude,
+    ROUND(sum_depth_15m / quakes_15m, 1) AS avg_depth_km
+  FROM sliding_15m
+  WHERE quakes_15m >= 5
+    AND max_magnitude >= 4.5
+  ORDER BY window_start ASC;
+explanation: Pre-aggregating events into 5-minute slide panes and combining 3 consecutive panes via RANGE BETWEEN INTERVAL '10 minutes' PRECEDING computes exact 15-minute hopping alert windows efficiently.
+---
+
+Stream processors like Flink implement **hopping (sliding) windows** (`size = 15m`, `slide = 5m`) by maintaining 5-minute sub-panes and combining consecutive panes.
+
+1. Filter `usgs_earthquakes` to `event_type = 'earthquake'` and aggregate into 5-minute panes (`step_start = TIME_BUCKET(INTERVAL '5 minutes', occurred_at)`) with `step_quakes`, `step_max_mag`, and `step_sum_depth`.
+2. Over `ORDER BY step_start ASC RANGE BETWEEN INTERVAL '10 minutes' PRECEDING AND CURRENT ROW`, compute `quakes_15m`, `max_magnitude`, and `sum_depth_15m` for window `[step_start - 10m, step_start + 5m)`.
+3. Keep alert windows with `quakes_15m >= 5 AND max_magnitude >= 4.5` and return `window_start`, `window_end`, `quakes_15m`, `max_magnitude`, and `avg_depth_km` (`ROUND(sum_depth_15m / quakes_15m, 1)`).
+
+Order by `window_start ASC`.

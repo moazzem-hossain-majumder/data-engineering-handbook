@@ -1,0 +1,135 @@
+---
+id: sql-111-dbt-incremental-delete-insert-slice
+title: dbt Incremental Delete+Insert Partition Slice
+type: sql
+difficulty: intermediate
+module: transformation-with-dbt
+tags:
+  - dbt
+  - incremental
+  - delete-insert
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+prompt: "Simulate dbt's incremental_strategy='delete+insert' over daily nyc_yellow_taxi rollups (filtering fare_amount > 0 AND trip_distance > 0). Define existing_mart for pickup_at < TIMESTAMP '2024-01-29 00:00:00' grouped by pickup_date (CAST(pickup_at AS DATE)) and vendor_id (labeled load_source = 'existing_mart'), and incremental_slice for the 5-day lookback pickup_at >= TIMESTAMP '2024-01-27 00:00:00' (labeled load_source = 'incremental_run'). Delete overlapping partitions from existing_mart (WHERE pickup_date < DATE '2024-01-27'), UNION ALL with incremental_slice, and return rows with pickup_date >= DATE '2024-01-25': pickup_date, vendor_id, trip_count, total_revenue (ROUND(SUM(total_amount), 2)), and load_source, ordered by pickup_date ASC, vendor_id ASC."
+starterCode: |
+  WITH existing_mart AS (
+    SELECT
+      CAST(pickup_at AS DATE) AS pickup_date,
+      vendor_id,
+      COUNT(*) AS trip_count,
+      ROUND(SUM(total_amount), 2) AS total_revenue,
+      'existing_mart' AS load_source
+    FROM nyc_yellow_taxi
+    WHERE pickup_at < TIMESTAMP '2024-01-29 00:00:00'
+      AND fare_amount > 0
+      AND trip_distance > 0
+    GROUP BY pickup_date, vendor_id
+  )
+  -- Define incremental_slice (>= TIMESTAMP '2024-01-27 00:00:00'), delete >= 2024-01-27 from existing_mart, UNION ALL, and filter pickup_date >= DATE '2024-01-25'
+  SELECT * FROM existing_mart WHERE pickup_date >= DATE '2024-01-25' ORDER BY pickup_date ASC, vendor_id ASC;
+hints:
+  - "Build incremental_slice with pickup_at >= TIMESTAMP '2024-01-27 00:00:00' AND fare_amount > 0 AND trip_distance > 0 labeled 'incremental_run'."
+  - "Keep existing_mart rows WHERE pickup_date < DATE '2024-01-27' and UNION ALL incremental_slice so Jan 27-28 are cleanly replaced without duplicates."
+  - "Filter the merged mart to pickup_date >= DATE '2024-01-25' and order by pickup_date ASC, vendor_id ASC."
+expectedQuery: |
+  WITH existing_mart AS (
+    SELECT
+      CAST(pickup_at AS DATE) AS pickup_date,
+      vendor_id,
+      COUNT(*) AS trip_count,
+      ROUND(SUM(total_amount), 2) AS total_revenue,
+      'existing_mart' AS load_source
+    FROM nyc_yellow_taxi
+    WHERE pickup_at < TIMESTAMP '2024-01-29 00:00:00'
+      AND fare_amount > 0
+      AND trip_distance > 0
+    GROUP BY pickup_date, vendor_id
+  ),
+  incremental_slice AS (
+    SELECT
+      CAST(pickup_at AS DATE) AS pickup_date,
+      vendor_id,
+      COUNT(*) AS trip_count,
+      ROUND(SUM(total_amount), 2) AS total_revenue,
+      'incremental_run' AS load_source
+    FROM nyc_yellow_taxi
+    WHERE pickup_at >= TIMESTAMP '2024-01-27 00:00:00'
+      AND fare_amount > 0
+      AND trip_distance > 0
+    GROUP BY pickup_date, vendor_id
+  ),
+  merged_mart AS (
+    SELECT pickup_date, vendor_id, trip_count, total_revenue, load_source
+    FROM existing_mart
+    WHERE pickup_date < DATE '2024-01-27'
+    UNION ALL
+    SELECT pickup_date, vendor_id, trip_count, total_revenue, load_source
+    FROM incremental_slice
+  )
+  SELECT
+    pickup_date,
+    vendor_id,
+    trip_count,
+    total_revenue,
+    load_source
+  FROM merged_mart
+  WHERE pickup_date >= DATE '2024-01-25'
+  ORDER BY pickup_date ASC, vendor_id ASC;
+orderByMatters: true
+solution: |
+  WITH existing_mart AS (
+    SELECT
+      CAST(pickup_at AS DATE) AS pickup_date,
+      vendor_id,
+      COUNT(*) AS trip_count,
+      ROUND(SUM(total_amount), 2) AS total_revenue,
+      'existing_mart' AS load_source
+    FROM nyc_yellow_taxi
+    WHERE pickup_at < TIMESTAMP '2024-01-29 00:00:00'
+      AND fare_amount > 0
+      AND trip_distance > 0
+    GROUP BY pickup_date, vendor_id
+  ),
+  incremental_slice AS (
+    SELECT
+      CAST(pickup_at AS DATE) AS pickup_date,
+      vendor_id,
+      COUNT(*) AS trip_count,
+      ROUND(SUM(total_amount), 2) AS total_revenue,
+      'incremental_run' AS load_source
+    FROM nyc_yellow_taxi
+    WHERE pickup_at >= TIMESTAMP '2024-01-27 00:00:00'
+      AND fare_amount > 0
+      AND trip_distance > 0
+    GROUP BY pickup_date, vendor_id
+  ),
+  merged_mart AS (
+    SELECT pickup_date, vendor_id, trip_count, total_revenue, load_source
+    FROM existing_mart
+    WHERE pickup_date < DATE '2024-01-27'
+    UNION ALL
+    SELECT pickup_date, vendor_id, trip_count, total_revenue, load_source
+    FROM incremental_slice
+  )
+  SELECT
+    pickup_date,
+    vendor_id,
+    trip_count,
+    total_revenue,
+    load_source
+  FROM merged_mart
+  WHERE pickup_date >= DATE '2024-01-25'
+  ORDER BY pickup_date ASC, vendor_id ASC;
+explanation: dbt's delete+insert incremental strategy deletes only the partition keys covered by the new lookback slice before inserting freshly computed rows, avoiding full-table rebuilds and duplicate partitions.
+---
+
+When rebuilding an entire multi-terabyte model daily is too expensive, dbt `incremental_strategy='delete+insert'` purges only the target `unique_key` or `partition_by` dates covered by the incremental run and inserts the newly recomputed slice.
+
+Simulate a `delete+insert` update at `(pickup_date, vendor_id)` grain over `nyc_yellow_taxi` (`fare_amount > 0 AND trip_distance > 0`):
+
+1. `existing_mart`: daily totals for `pickup_at < TIMESTAMP '2024-01-29 00:00:00'`, tagged `load_source = 'existing_mart'`.
+2. `incremental_slice`: recomputed daily totals for `pickup_at >= TIMESTAMP '2024-01-27 00:00:00'`, tagged `load_source = 'incremental_run'`.
+3. Exclude `pickup_date >= DATE '2024-01-27'` from `existing_mart`, `UNION ALL` with `incremental_slice`, and inspect `pickup_date >= DATE '2024-01-25'`.
+
+Return `pickup_date`, `vendor_id`, `trip_count`, `total_revenue`, and `load_source`, ordered by `pickup_date ASC, vendor_id ASC`.

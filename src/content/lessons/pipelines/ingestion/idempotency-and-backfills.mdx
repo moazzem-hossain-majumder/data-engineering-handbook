@@ -1,0 +1,293 @@
+---
+title: Idempotency and Backfills
+description: Build deterministic ingestion replays using partition overwrite (DELETE+INSERT and MERGE) and bounded date-chunked backfills that protect source databases.
+track: pipelines
+module: ingestion
+moduleNumber: 9
+order: 4
+difficulty: intermediate
+estimatedMinutes: 25
+prerequisites:
+  - batch-vs-incremental-loads
+tags:
+  - idempotency
+  - backfills
+  - delete-insert
+  - merge
+  - determinism
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+An orchestrator task retries a failed hourly ingestion run at 03:12 AM after a brief network blip. If the script uses blind `INSERT INTO raw_weather`, every row extracted before the crash lands a second time, doubling precipitation totals for `2024-01-11`. Next month, when product fixes a tracking bug and asks you to backfill 18 months of daily history, triggering 540 concurrent backfill tasks knocks over the production database with connection exhaustion and OOM kills. Production pipelines treat **idempotency** (running the same interval twice yields identical state) and **bounded chunked backfills** as core safety gates.
+
+## Core idea
+
+An ingestion operation `f` is **idempotent** when applying it multiple times to the same logical window produces the exact same target state as applying it once: `f(f(partition)) = f(partition)`.
+
+Three write patterns enforce idempotency cleanly across warehouses and lakehouses:
+
+1. **Partition Overwrite (`DELETE + INSERT` inside a transaction, or `INSERT OVERWRITE`):** Scope every write strictly to an explicit partition key (`WHERE obs_date BETWEEN start_date AND end_date`). Delete existing rows inside that exact target slice, then insert the recomputed slice within one atomic transaction (or Iceberg/Delta snapshot commit). Even if a job crashes halfway and runs three times, the partition ends cleanly with zero duplicates and zero missing rows. Because partition overwrites operate on contiguous date slices without row-by-row key matching, they stay fast on columnar engines even for tens of millions of daily events.
+2. **Keyed `MERGE` (Upsert):** Match incoming batch keys against target primary keys (`ON target.id = source.id`). Update matched rows when attributes changed, and insert unmatched keys. Prefer `MERGE` when records mutate across arbitrary past dates rather than falling neatly into one replaceable daily partition, remembering to deduplicate staging inputs on the join key first so `MERGE` never throws an ambiguous cardinality error.
+3. **Immutable Staging + Deterministic Deduplication:** Land append-only batches with `_batch_id` and `_ingested_at`, and guarantee idempotency in the Silver view or table using `ROW_NUMBER() OVER (PARTITION BY natural_key ORDER BY _ingested_at DESC) = 1`. This pattern shines when upstream schemas evolve rapidly or when you want raw audit history preserved alongside deduplicated serving views.
+
+```mermaid
+flowchart LR
+  Backfill["18-Month Backfill Request"] -->|"Split into 7-day chunks"| Chunk["Chunk (2024-01-08 to 2024-01-14)"]
+  Chunk -->|"Throttle concurrency (max_active=2)"| Extract["Extract Slice"]
+  Extract -->|"Atomic Transaction"| Delete["DELETE target WHERE date IN slice"]
+  Delete --> Insert["INSERT fresh slice rows"]
+```
+
+**Safe backfill engineering:** Never execute a multi-year backfill as one giant unchunked query or 500 parallel workers. Large unchunked queries blow memory buffers, hit query timeouts, and force full re-runs on 99%-complete failures. Unthrottled parallel workers overwhelm OLTP read replicas and exhaust API rate limits. Instead:
+
+- **Chunk by bounded time slices** (1 day or 7 days per run) with explicit `start_date` / `end_date` parameters rather than relying on `CURRENT_DATE`. If slice 14 out of 25 fails due to a transient timeout, you replay only slice 14 without wasting work on slices 1 through 13.
+- **Cap backfill concurrency** (`max_active_runs = 2`) and route heavy historical reads to a dedicated read replica so historical catch-up never starves today's live SLA schedules or locks application checkout queries.
+- **Isolate backfill writes into staging partitions first** before swapping or merging into production tables, letting automated row-count checks catch empty or truncated slices early.
+- **Audit partition coverage** after backfills (`COUNT(DISTINCT city)` per `obs_date`) to catch partially failed slices before declaring victory.
+
+## Worked example
+
+First, simulate an atomic `DELETE + INSERT` partition replay in DuckDB on `open_meteo_weather`. Suppose `2024-01-01` through `2024-01-15` is already loaded, and an engineer replays the 3-day window `2024-01-10` through `2024-01-12` cleanly without duplicating any city-date rows:
+
+```sql
+WITH existing_target AS (
+  SELECT obs_date, city, temp_max_c, precip_mm
+  FROM open_meteo_weather
+  WHERE obs_date BETWEEN DATE '2024-01-01' AND DATE '2024-01-15'
+),
+backfill_slice AS (
+  SELECT obs_date, city, temp_max_c, precip_mm
+  FROM open_meteo_weather
+  WHERE obs_date BETWEEN DATE '2024-01-10' AND DATE '2024-01-12'
+),
+after_delete_insert AS (
+  SELECT * FROM existing_target
+  WHERE obs_date NOT BETWEEN DATE '2024-01-10' AND DATE '2024-01-12'
+  UNION ALL
+  SELECT * FROM backfill_slice
+)
+SELECT
+  COUNT(*) AS total_rows,
+  COUNT(DISTINCT obs_date) AS distinct_days,
+  MIN(obs_date) AS min_date,
+  MAX(obs_date) AS max_date,
+  ROUND(SUM(precip_mm), 2) AS total_precip_mm
+FROM after_delete_insert;
+```
+
+DuckDB output:
+
+```text
+total_rows | distinct_days | min_date   | max_date   | total_precip_mm
+-----------+---------------+------------+------------+----------------
+        60 |            15 | 2024-01-01 | 2024-01-15 |          204.80
+```
+
+Because `after_delete_insert` deletes the exact `2024-01-10..2024-01-12` range before inserting `backfill_slice`, total rows remain strictly `60` (`15` days times `4` cities) and `total_precip_mm` remains `204.80` no matter how many times the backfill re-executes.
+
+Second, build a deterministic backfill chunk planner in Python that slices any arbitrary date span into bounded 7-day idempotent intervals:
+
+```python
+from datetime import date, timedelta
+
+
+def plan_backfill_chunks(start_day: date, end_day: date, chunk_days: int = 7) -> list[tuple[str, str]]:
+    if start_day > end_day or chunk_days < 1:
+        raise ValueError("Invalid backfill range or chunk size")
+    chunks = []
+    cur = start_day
+    while cur <= end_day:
+        chunk_end = min(cur + timedelta(days=chunk_days - 1), end_day)
+        chunks.append((cur.isoformat(), chunk_end.isoformat()))
+        cur = chunk_end + timedelta(days=1)
+    return chunks
+
+
+for s, e in plan_backfill_chunks(date(2024, 1, 1), date(2024, 1, 18), chunk_days=7):
+    print(f"chunk_start={s} chunk_end={e}")
+```
+
+Python output:
+
+```text
+chunk_start=2024-01-01 chunk_end=2024-01-07
+chunk_start=2024-01-08 chunk_end=2024-01-14
+chunk_start=2024-01-15 chunk_end=2024-01-18
+```
+
+Notice the final slice clamps cleanly to `2024-01-18` rather than overshooting into future dates (`2024-01-21`).
+
+Key backfill and replay guarantees shown:
+
+- **Exact slice alignment:** Both the `WHERE obs_date NOT BETWEEN ...` delete filter and `backfill_slice` insert filter share identical `[2024-01-10, 2024-01-12]` boundaries inside one atomic step, preventing accidental gaps or duplicate days.
+- **Bounded failure blast radius:** Breaking an 18-day load into three independent 7-day intervals limits memory usage per worker and enables clean per-chunk retries.
+- **Deterministic replay:** Running the same `after_delete_insert` query twice or five times yields `60` rows and `204.80` total precipitation every time.
+
+## Common mistakes
+
+- **Hardcoding `CURRENT_DATE` or `NOW()` inside SQL ingestion filters:** Symptom: re-running last Tuesday's failed job today queries _today's_ rows instead of Tuesday's data, silently corrupting Tuesday's partition. Fix: parameterize every ingestion job with explicit logical window arguments (`run_start`, `run_end`) passed by the scheduler.
+- **Deleting partitions outside a transaction (`DELETE`, crash, then `INSERT`):** Symptom: if the worker crashes after `DELETE` commits and before `INSERT` starts, downstream dashboards observe missing days until a manual fix runs. Fix: wrap `DELETE` and `INSERT` inside a single database transaction or use lakehouse atomic snapshot overwrites.
+- **Running `DELETE` on a wider filter than `INSERT` (or vice versa):** Symptom: deleting `WHERE date >= '2024-01-10'` when the batch only contains `2024-01-10` wipes out `Jan 11..31`; deleting only `Jan 10` when the batch carries `Jan 10..11` creates duplicates on `Jan 11`. Fix: enforce identical parameterized predicate bounds (`[slice_start, slice_end]`) on both `DELETE` and `INSERT`.
+- **Launching unbounded parallel backfill workers against OLTP primaries:** Symptom: kicking off 365 daily tasks simultaneously saturates Postgres connection pools and triggers production timeouts. Fix: batch into multi-day chunks, cap `max_active_runs`, and route historical queries to read replicas or cold snapshots.
+
+## Practice
+
+Implement partition replay boundaries, weather coverage audits, and containerized ingestion idempotency in these exercises:
+
+- <a href={withBase('/problems/sql-104-idempotent-partition-replay-window/')}>Replay Idempotent Date Partitions Without Duplicates</a>: verify deterministic `DELETE + INSERT` state across repeated
+  slice loads.
+- <a href={withBase('/problems/sql-107-backfill-daily-weather-coverage/')}>Audit Daily Weather Partition Coverage for Backfill Gaps</a>: detect incomplete city coverage and missing days across a
+  backfill interval.
+- <a href={withBase('/labs/01-postgres-python-ingestion/')}>Lab 01: Postgres to Warehouse Python Ingestion</a>: test re-running parameterized ingestion batches idempotently in Docker Compose.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="ingestion-idempotency-backfills"
+  questions={[
+    {
+      id: 'q1-idempotency-definition',
+      prompt: 'What makes a daily ingestion pipeline strictly idempotent?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'It runs only once per week.',
+          explanation: 'Schedule frequency has nothing to do with replay determinism.',
+        },
+        {
+          label: 'B',
+          text: 'Running the job once or five times for the same logical date window produces identical row counts and values in the destination.',
+          explanation: 'Idempotency guarantees safe retries and deterministic backfills without duplicating or losing rows.',
+        },
+        {
+          label: 'C',
+          text: 'It skips error handling when rows fail validation.',
+          explanation: 'Suppressing errors breaks data completeness.',
+        },
+        {
+          label: 'D',
+          text: 'It deletes the entire table history on every hourly run.',
+          explanation: 'Wiping unrelated partitions destroys historical data.',
+        },
+      ],
+    },
+    {
+      id: 'q2-current-date-bug',
+      prompt: 'Why does using WHERE order_date = CURRENT_DATE - 1 break backfill determinism?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'SQL prohibits arithmetic on CURRENT_DATE.',
+          explanation: 'Date arithmetic is valid SQL, though non-deterministic across replay dates.',
+        },
+        {
+          label: 'B',
+          text: 'CURRENT_DATE uses integer storage.',
+          explanation: 'CURRENT_DATE returns a standard DATE type.',
+        },
+        {
+          label: 'C',
+          text: 'Re-running a failed job from two weeks ago uses today as CURRENT_DATE instead of the original logical target window.',
+          explanation: 'Parameterizing explicit [slice_start, slice_end] boundaries ensures any replay loads the exact historical slice.',
+        },
+        {
+          label: 'D',
+          text: 'CURRENT_DATE ignores indexes.',
+          explanation: 'Index pruning still works on date literals; the bug is temporal ambiguity during replays.',
+        },
+      ],
+    },
+    {
+      id: 'q3-delete-insert-scope',
+      prompt: 'What happens in a DELETE + INSERT backfill if DELETE removes 7 days while INSERT only loads 3 days?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Four days of historical data are permanently wiped out from the target table.',
+          explanation: 'Always align DELETE bounds and INSERT bounds to the exact same slice parameters inside one transaction.',
+        },
+        {
+          label: 'B',
+          text: 'The warehouse automatically restores the remaining 4 days.',
+          explanation: 'Databases execute explicit DELETE statements literally unless rolled back.',
+        },
+        {
+          label: 'C',
+          text: 'Row counts double across all 7 days.',
+          explanation: 'Deleting more than you insert causes missing rows, not duplicates.',
+        },
+        {
+          label: 'D',
+          text: 'INSERT fails with a syntax error.',
+          explanation: 'SQL executes both statements syntactically without checking domain symmetry.',
+        },
+      ],
+    },
+    {
+      id: 'q4-backfill-chunking',
+      prompt: 'Why should an 18-month historical backfill be divided into bounded 7-day chunks with capped concurrency?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Parquet files only store 7 days of timestamps.',
+          explanation: 'Parquet stores arbitrary date spans.',
+        },
+        {
+          label: 'B',
+          text: 'SQL WHERE clauses reject intervals longer than 7 days.',
+          explanation: 'SQL engines accept arbitrary ranges, though memory and source load degrade.',
+        },
+        {
+          label: 'C',
+          text: 'Chunking disables transactions.',
+          explanation: 'Each chunk executes cleanly inside its own atomic transaction.',
+        },
+        {
+          label: 'D',
+          text: 'Bounded chunks prevent OOM/timeout failures, allow resuming from failed slices, and avoid overloading production databases.',
+          explanation: 'Small throttled slices isolate blast radius and protect live ingestion SLAs.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (retries and replays produce identical destination state), 2-C (parameterize logical dates instead of CURRENT_DATE),
+    3-A (mismatched DELETE/INSERT bounds lose data), 4-D (chunking and concurrency caps protect memory and OLTP stability).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Maxime Beauchemin: Functional Data Engineering',
+      url: 'https://maximebeauchemin.medium.com/functional-data-engineering-a-modern-paradigm-for-batch-data-processing-2327ec32c42a',
+      note: 'Seminal guide on idempotent, partition-pure batch transformations and deterministic backfills.',
+    },
+    {
+      title: 'Apache Iceberg: Overwrite and Dynamic Partition Replacement',
+      url: 'https://iceberg.apache.org/docs/latest/writes/',
+      note: 'How table formats make partition overwrite atomic across concurrent analytical readers.',
+    },
+    {
+      title: 'Dagster Documentation: Backfills and Partitions',
+      url: 'https://docs.dagster.io/concepts/partitions-schedules-sensors/backfills',
+      note: 'Chunked partition execution, concurrency limits, and backfill observability.',
+    },
+  ]}
+/>

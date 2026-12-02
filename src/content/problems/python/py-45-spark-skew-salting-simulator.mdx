@@ -1,0 +1,91 @@
+---
+id: py-45-spark-skew-salting-simulator
+title: Implement Two-Phase Salted Join Aggregation in Python
+type: python
+difficulty: intermediate
+module: batch-processing
+tags:
+  - spark
+  - skew
+  - salting
+  - batch-processing
+prompt: Implement salted_join_totals(events, dim_lookup, num_salts=4) to avoid hot-key skew by salting events, replicating dimension keys across 0..num_salts-1, aggregating partial sums, and collapsing back to un-salted exact totals per key.
+starterCode: |
+  import hashlib
+
+
+  def salted_join_totals(
+      events: list[tuple[str, float]],
+      dim_lookup: dict[str, str],
+      num_salts: int = 4,
+  ) -> dict[str, dict[str, object]]:
+      # Salt hot keys deterministically, replicate dim_lookup across salts, join, and reduce to global totals per key
+      raise NotImplementedError
+hints:
+  - 'Assign each event salt = int(hashlib.md5(f"{key}:{idx}".encode("utf-8")).hexdigest(), 16) % num_salts (or deterministic idx % num_salts).'
+  - 'Build salted_dim[(key, s)] = label for key, label in dim_lookup.items() for s in range(num_salts), discarding unmatched keys.'
+  - 'Reduce salted partial sums back to un-salted keys returning {key: {"label": label, "event_count": count, "total_amount": round(total, 2)}} sorted by key.'
+solution: |
+  def salted_join_totals(
+      events: list[tuple[str, float]],
+      dim_lookup: dict[str, str],
+      num_salts: int = 4,
+  ) -> dict[str, dict[str, object]]:
+      if isinstance(num_salts, bool) or not isinstance(num_salts, int) or num_salts < 1:
+          raise ValueError(f"num_salts must be a positive integer, got {num_salts!r}")
+
+      salted_dim: dict[tuple[str, int], str] = {}
+      for key, label in dim_lookup.items():
+          for salt in range(num_salts):
+              salted_dim[(key, salt)] = label
+
+      partial_sums: dict[tuple[str, int], list[float | int | str]] = {}
+      for idx, (key, amount) in enumerate(events):
+          salt = idx % num_salts
+          salted_key = (key, salt)
+          if salted_key not in salted_dim:
+              continue
+          if salted_key not in partial_sums:
+              partial_sums[salted_key] = [salted_dim[salted_key], 0, 0.0]
+          partial_sums[salted_key][1] = int(partial_sums[salted_key][1]) + 1
+          partial_sums[salted_key][2] = float(partial_sums[salted_key][2]) + float(amount)
+
+      totals: dict[str, dict[str, object]] = {}
+      for (key, _), (label, cnt, amt) in sorted(partial_sums.items()):
+          if key not in totals:
+              totals[key] = {"label": label, "event_count": 0, "total_amount": 0.0}
+          totals[key]["event_count"] = int(totals[key]["event_count"]) + int(cnt)
+          totals[key]["total_amount"] = round(float(totals[key]["total_amount"]) + float(amt), 2)
+      return dict(sorted(totals.items()))
+tests: |
+  def test_salted_join_matches_baseline_exact_totals():
+      events = [("zone_132", 12.5)] * 100 + [("zone_237", 8.0)] * 5 + [("unknown", 99.0)]
+      dim = {"zone_132": "JFK Airport", "zone_237": "Upper East Side", "zone_unused": "Staten Island"}
+      res = salted_join_totals(events, dim, num_salts=5)
+      assert res == {
+          "zone_132": {"label": "JFK Airport", "event_count": 100, "total_amount": 1250.0},
+          "zone_237": {"label": "Upper East Side", "event_count": 5, "total_amount": 40.0},
+      }
+
+
+  def test_salted_join_rejects_invalid_salts_and_preserves_invariance():
+      events = [("k1", 1.11), ("k1", 2.22), ("k2", 3.33)]
+      dim = {"k1": "Alpha", "k2": "Beta"}
+      assert salted_join_totals(events, dim, num_salts=1) == salted_join_totals(events, dim, num_salts=8)
+      raised = False
+      try:
+          salted_join_totals(events, dim, num_salts=0)
+      except ValueError:
+          raised = True
+      assert raised
+explanation: Replicating small dimension keys across N salt buckets splits hot-key shuffle pressure evenly across tasks before a lightweight second-stage collapse restores exact global sums.
+---
+
+Implement `salted_join_totals(events, dim_lookup, num_salts=4) -> dict[str, dict[str, object]]`.
+
+Requirements:
+
+- Validate `num_salts >= 1` (`ValueError` otherwise).
+- Replicate every key in `dim_lookup` across salt buckets `0..num_salts-1`.
+- Perform an inner join on `(key, salt)` and reduce partial counts/sums back to un-salted keys.
+- Return `{key: {"label": str, "event_count": int, "total_amount": round(float, 2)}}` sorted by `key`.

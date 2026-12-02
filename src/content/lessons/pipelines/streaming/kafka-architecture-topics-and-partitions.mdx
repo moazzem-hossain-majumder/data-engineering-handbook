@@ -1,0 +1,295 @@
+---
+title: Kafka Architecture, Topics, and Partitions
+description: Understand Kafka immutable partitioned commit logs, deterministic key-hash ordering guarantees, consumer-group scaling and rebalancing, committed offsets, and log compaction.
+track: pipelines
+module: streaming
+moduleNumber: 13
+order: 2
+difficulty: intermediate
+estimatedMinutes: 20
+prerequisites:
+  - event-time-vs-processing-time
+tags:
+  - kafka
+  - partitions
+  - consumer-groups
+  - offsets
+  - log-compaction
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+An engineer builds an `orders` Kafka topic with 6 partitions, launches 12 consumer instances in one consumer group expecting double throughput, and wonders why 6 consumers sit completely idle while `order_updated` occasionally processes before `order_created`. Without understanding how Kafka partitions map keys, enforce per-partition ordering, assign partitions inside consumer groups, and retain or compact offsets, every scaling change creates unexpected hot keys, consumer lag, or silent out-of-order bugs.
+
+## Core idea
+
+Apache Kafka is a distributed, durable, **append-only partitioned commit log** rather than a transient push-style message queue:
+
+1. **Topics, Partitions, and Ordering Invariants:** A logical **Topic** is split into $P$ ordered, immutable physical **Partitions** (`0` through $P-1$) spread across brokers for horizontal throughput. Each record appended to a partition receives a strictly monotonic integer **offset** (`0, 1, 2, ...`). Kafka guarantees strict ordering **only within a single partition**, never globally across a topic.
+2. **Key Hashing (`hash(key) % num_partitions`):** Producers supply a message key (such as `account_id` or `repo_id`). Hashing the key deterministically routes every event for the same entity to the _exact same partition_, preserving per-entity causal order (`created -> paid -> refunded`). Messages with `key = None` distribute across partitions via sticky batching or round-robin.
+3. **Consumer Groups and Scaling Ceiling:** Inside a **Consumer Group**, Kafka assigns each partition exclusively to **at most one consumer instance** at any moment. Consequently, maximum active consumer parallelism equals the topic's partition count $P$: launching 12 consumers on a 6-partition topic leaves 6 idle standbys! Whenever consumers join, crash, or time out (`max.poll.interval.ms`), a **rebalance** reassigns partitions (prefer **Cooperative Sticky Assignor** over eager stop-the-world rebalances so unaffected partitions keep reading smoothly). Multiple independent consumer groups (`analytics-sink`, `fraud-scorer`) read the same topic at their own speeds by committing independent offsets to `__consumer_offsets`.
+4. **Time/Size Retention vs. Log Compaction:** Standard topics expire old log segments after `retention.ms` (say 7 days). Compacted topics (`cleanup.policy=compact`) instead preserve at least the **latest record per unique key** indefinitely (ideal for changelog snapshots) and remove keys permanently only after emitting a **tombstone** record (`value = None`).
+
+```mermaid
+flowchart LR
+  Prod["Producer (key = acct-1 -> hash % 3 = P1)"] --> P0["Partition 0 [off 0..41]"]
+  Prod --> P1["Partition 1 [off 0..88]"]
+  Prod --> P2["Partition 2 [off 0..37]"]
+  P0 --> C1["Consumer Group A: Worker 1 (P0, P1)"]
+  P1 --> C1
+  P2 --> C2["Consumer Group A: Worker 2 (P2)"]
+```
+
+## Worked example
+
+First, simulate 6-partition key hashing (`ABS(HASH(repo_id)) % 6`) across `20,000` real events in `github_events` using DuckDB to inspect key-partition distribution and skew:
+
+```sql
+SELECT
+  ABS(HASH(repo_id)) % 6 AS partition_id,
+  COUNT(*) AS msg_count,
+  COUNT(DISTINCT repo_id) AS distinct_repos,
+  MAX(created_at) AS high_timestamp
+FROM github_events
+GROUP BY partition_id
+ORDER BY partition_id;
+```
+
+DuckDB output:
+
+```text
+partition_id | msg_count | distinct_repos | high_timestamp
+-------------+-----------+----------------+--------------------
+           0 |      3385 |           2044 | 2024-01-15 15:30:47
+           1 |      3153 |           2076 | 2024-01-15 15:30:47
+           2 |      2708 |           2002 | 2024-01-15 15:30:48
+           3 |      3353 |           1968 | 2024-01-15 15:30:47
+           4 |      4029 |           2112 | 2024-01-15 15:30:47
+           5 |      3372 |           1980 | 2024-01-15 15:30:48
+```
+
+Notice Partition 4 absorbs `4,029` messages while Partition 2 receives `2,708` (`1.49x` spread) because high-activity repositories route all of their commits onto their pinned partition to preserve per-repo ordering.
+
+Next, implement deterministic SHA-256 key partitioning, consumer-group partition assignment (exposing idle consumers), and log compaction with tombstone deletion in Python:
+
+```python
+import hashlib
+
+
+def route_partition(key: str | None, num_partitions: int, rr_idx: int) -> tuple[int, int]:
+    if key is None:
+        return rr_idx % num_partitions, rr_idx + 1
+    digest = int.from_bytes(hashlib.sha256(key.encode("utf-8")).digest()[:4], "big")
+    return digest % num_partitions, rr_idx
+
+
+def assign_group(num_partitions: int, consumers: list[str]) -> dict[str, list[int]]:
+    assignments = {c: [] for c in consumers}
+    for p in range(num_partitions):
+        assignments[consumers[p % len(consumers)]].append(p)
+    return assignments
+
+
+log = [
+    (0, "acct-1", "tier=Free"),
+    (1, "acct-2", "tier=Free"),
+    (2, "acct-1", "tier=Pro"),
+    (3, "acct-2", None),  # Tombstone deletes acct-2
+    (4, "acct-3", "tier=Team"),
+]
+
+compacted = {}
+rr = 0
+routed = []
+for offset, key, val in log:
+    part, rr = route_partition(key, 4, rr)
+    routed.append((offset, key, part))
+    if val is None:
+        compacted.pop(key, None)
+    else:
+        compacted[key] = (offset, val)
+
+print("Routed:", routed)
+print("Group (6 workers, 4 parts):", assign_group(4, [f"c{i}" for i in range(6)]))
+print("Compacted state:", compacted)
+```
+
+Python output:
+
+```text
+Routed: [(0, 'acct-1', 1), (1, 'acct-2', 2), (2, 'acct-1', 1), (3, 'acct-2', 2), (4, 'acct-3', 0)]
+Group (6 workers, 4 parts): {'c0': [0], 'c1': [1], 'c2': [2], 'c3': [3], 'c4': [], 'c5': []}
+Compacted state: {'acct-1': (2, 'tier=Pro'), 'acct-3': (4, 'tier=Team')}
+```
+
+Key mechanics illustrated:
+
+- **Per-key partition pinning:** Both `acct-1` records (`offset 0` and `offset 2`) land in Partition `1` so consumers observe `Free -> Pro` in strict order, while `c4` and `c5` receive `[]` empty lists because 6 workers exceed 4 partitions.
+- **Tombstone cleanup:** Offset `3` (`acct-2`, `None`) removes `acct-2` cleanly from the compacted snapshot instead of leaving stale `tier=Free` state forever.
+
+## Common mistakes
+
+- **Launching more consumer instances than topic partitions:** Symptom: scaling from 6 to 24 Kubernetes consumer pods on a 6-partition topic produces zero throughput gain while 18 pods sit completely idle. Fix: increase partition counts cautiously upfront (or keep `partitions >= consumers` and parallelize downstream I/O cleanly).
+- **Changing a topic's partition count after keyed data is already in flight:** Symptom: `hash(key) % 12` routes new events for `acct-1` to Partition 9 while older `acct-1` events still sit in Partition 3, breaking per-key ordering! Fix: plan partition counts thoughtfully ahead of production cutover, or migrate via a versioned topic (`orders.v2`).
+- **Choosing a low-cardinality or heavily skewed partition key (such as `country='US'`):** Symptom: 80% of traffic hammers a single broker partition while 11 other partitions sit near idle. Fix: partition on high-cardinality entity IDs (`order_id`, `user_id`, `device_id`) rather than coarse categorical attributes.
+- **Using Python's built-in `hash()` for cross-process partitioning:** Symptom: `PYTHONHASHSEED` randomizes `hash()` across restarts, sending the same key to different partitions on every deploy! Fix: use deterministic hashing (`hashlib.sha256`, Murmur2, or FNV-1a).
+
+## Practice
+
+Implement deterministic SHA-256 Kafka partitioning, simulate log compaction with tombstones, and aggregate Kafka events across tumbling windows in these exercises:
+
+- <a href={withBase('/problems/py-53-kafka-consistent-key-partitioner/')}>Partition Stream Messages by Deterministic Key Hashing</a>: assign keyed records deterministically and unkeyed records
+  round-robin.
+- <a href={withBase('/problems/py-55-kafka-consumer-offset-compactor/')}>Compact Topic Partitions and Materialize Offsets</a>: retain latest offsets per key and drop tombstones cleanly.
+- <a href={withBase('/problems/sql-123-kafka-tumbling-10m-event-counts/')}>Kafka 10-Minute Tumbling Window Event Counts</a>: aggregate partitioned GitHub stream activity in DuckDB.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="streaming-kafka-topics-partitions"
+  questions={[
+    {
+      id: 'q1-consumer-scaling-limit',
+      prompt: 'A Kafka topic has 8 partitions. You deploy 12 consumer instances sharing the same group.id. How many consumers actively read partitions?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'All 12 consumers share the 8 partitions concurrently.',
+          explanation: 'Within one consumer group, Kafka assigns each partition exclusively to one consumer to protect per-partition order.',
+        },
+        {
+          label: 'B',
+          text: 'At most 8 consumers read 1 partition each; the remaining 4 consumers stay idle standbys.',
+          explanation: 'Maximum active parallelism within a single consumer group equals the number of partitions.',
+        },
+        {
+          label: 'C',
+          text: 'Kafka automatically splits the 8 partitions into 12.',
+          explanation: 'Kafka never alters partition counts automatically based on consumer size.',
+        },
+        {
+          label: 'D',
+          text: 'Only 1 leader consumer reads all 8 partitions.',
+          explanation: 'All partitions spread across up to P group members.',
+        },
+      ],
+    },
+    {
+      id: 'q2-ordering-guarantee',
+      prompt: 'What ordering guarantee does Apache Kafka provide natively?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Global total ordering across every partition in a multi-partition topic.',
+          explanation: 'Global cross-partition ordering would serialize all traffic onto one broker.',
+        },
+        {
+          label: 'B',
+          text: 'Zero ordering guarantees even inside a single partition.',
+          explanation: 'Each partition is an immutable append-only log with strict offset order.',
+        },
+        {
+          label: 'C',
+          text: 'Strict offset ordering within each individual partition, preserving per-key order when keyed records hash consistently.',
+          explanation: 'Consistent key hashing pins all records for one entity onto one ordered partition.',
+        },
+        {
+          label: 'D',
+          text: 'Ordering strictly by client battery level.',
+          explanation: 'Partitions order strictly by broker append offset.',
+        },
+      ],
+    },
+    {
+      id: 'q3-log-compaction',
+      prompt: 'In a log-compacted Kafka topic (cleanup.policy=compact), how do producers delete a key permanently?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'By producing a tombstone message carrying the key and a null (None) payload value.',
+          explanation: 'Compaction drops older records for that key and later purges the tombstone after delete.retention.ms.',
+        },
+        {
+          label: 'B',
+          text: 'By executing SQL DELETE FROM topic WHERE key = ...',
+          explanation: 'Kafka topics are immutable append logs, not SQL row tables.',
+        },
+        {
+          label: 'C',
+          text: 'By resetting consumer offsets to -1.',
+          explanation: 'Consumer offsets affect reader position only, not broker storage.',
+        },
+        {
+          label: 'D',
+          text: 'By changing group.id.',
+          explanation: 'Consumer group IDs never mutate topic records.',
+        },
+      ],
+    },
+    {
+      id: 'q4-python-hash-trap',
+      prompt: 'Why should Python producers never use built-in hash(key) % num_partitions across separate processes or containers?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Built-in hash() only accepts integers.',
+          explanation: 'hash() accepts strings, bytes, and tuples.',
+        },
+        {
+          label: 'B',
+          text: 'Built-in hash() returns floating-point numbers.',
+          explanation: 'hash() returns integers.',
+        },
+        {
+          label: 'C',
+          text: 'Built-in hash() blocks the GIL for 5 seconds.',
+          explanation: 'hash() is fast; the flaw is non-determinism across restarts.',
+        },
+        {
+          label: 'D',
+          text: 'Python randomizes hash seeds (PYTHONHASHSEED) per process, routing the same key to different partitions across workers and breaking per-key ordering.',
+          explanation: 'Always use a deterministic cross-process hash such as Murmur2 or SHA-256.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (active group consumers are capped at partition count), 2-C (strict ordering holds per partition via consistent key
+    hashing), 3-A (tombstones with null payload trigger compacted key deletion), 4-D (PYTHONHASHSEED makes built-in hash non-deterministic across processes).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Apache Kafka Documentation: Introduction & Topics/Logs',
+      url: 'https://kafka.apache.org/documentation/#intro_topics',
+      note: 'Canonical architecture breakdown of partitioned logs, offsets, and consumer groups.',
+    },
+    {
+      title: 'Apache Kafka Documentation: Log Compaction',
+      url: 'https://kafka.apache.org/documentation/#compaction',
+      note: 'Mechanics of head/tail segments, tombstones, and snapshot reconstruction from compacted topics.',
+    },
+    {
+      title: 'Confluent Blog: Cooperative Rebalancing in Kafka',
+      url: 'https://www.confluent.io/blog/incremental-cooperative-rebalancing-in-kafka/',
+      note: 'How cooperative sticky assignment prevents stop-the-world pauses during consumer deployments.',
+    },
+  ]}
+/>

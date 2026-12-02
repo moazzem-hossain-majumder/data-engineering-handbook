@@ -1,0 +1,240 @@
+---
+id: py-39-singer-record-state-parser
+title: Parse Singer JSONL Schema, Record, and State Messages
+type: python
+difficulty: intermediate
+module: ingestion
+tags:
+  - singer
+  - jsonl
+  - schema-validation
+  - ingestion
+prompt: Implement parse_singer_stream(lines) to process Singer SCHEMA, RECORD, and STATE JSONL lines, coerce typed rows per stream schema, and track the latest committed STATE bookmark.
+starterCode: |
+  import json
+
+
+  def parse_singer_stream(lines: list[str]) -> dict[str, object]:
+      # Parse Singer JSONL lines, register schemas, coerce RECORD fields, and track latest STATE
+      raise NotImplementedError
+hints:
+  - 'Skip blank lines, parse each JSON line, and dispatch on msg["type"] in {"SCHEMA", "RECORD", "STATE"}.'
+  - 'For each property in schema["properties"], resolve union types like ["null", "integer"] to determine nullability and the target scalar type ("string", "integer", "number", "boolean").'
+  - 'Raise ValueError if a RECORD arrives before its stream SCHEMA, violates nullability/type coercion, or has an unsupported message type.'
+solution: |
+  import json
+
+
+  def _resolve_type(prop_spec: dict[str, object]) -> tuple[str, bool]:
+      raw_type = prop_spec.get("type")
+      if isinstance(raw_type, str):
+          if raw_type == "null":
+              return ("null", True)
+          return (raw_type, False)
+      if isinstance(raw_type, list):
+          nullable = "null" in raw_type
+          non_null = [t for t in raw_type if t != "null"]
+          if len(non_null) != 1 or not isinstance(non_null[0], str):
+              raise ValueError(f"Unsupported Singer union property type: {raw_type!r}")
+          return (non_null[0], nullable)
+      raise ValueError(f"Missing or invalid property type: {raw_type!r}")
+
+
+  def _coerce_value(val: object, target_type: str, nullable: bool, field_name: str) -> object:
+      if val is None:
+          if nullable:
+              return None
+          raise ValueError(f"Non-nullable field {field_name!r} received None")
+
+      if target_type == "string":
+          return str(val)
+      if target_type == "integer":
+          if isinstance(val, bool):
+              raise ValueError(f"Field {field_name!r} expected integer, got bool")
+          if isinstance(val, int):
+              return val
+          if isinstance(val, float):
+              if not val.is_integer():
+                  raise ValueError(f"Field {field_name!r} expected integer, got float {val!r}")
+              return int(val)
+          if isinstance(val, str):
+              return int(val.strip())
+          raise ValueError(f"Field {field_name!r} cannot coerce {val!r} to integer")
+      if target_type == "number":
+          if isinstance(val, bool):
+              raise ValueError(f"Field {field_name!r} expected number, got bool")
+          if isinstance(val, (int, float, str)):
+              return float(val)
+          raise ValueError(f"Field {field_name!r} cannot coerce {val!r} to number")
+      if target_type == "boolean":
+          if isinstance(val, bool):
+              return val
+          if isinstance(val, str):
+              lowered = val.strip().lower()
+              if lowered == "true":
+                  return True
+              if lowered == "false":
+                  return False
+          raise ValueError(f"Field {field_name!r} cannot coerce {val!r} to boolean")
+      if target_type == "null":
+          raise ValueError(f"Field {field_name!r} only allows null")
+
+      raise ValueError(f"Unsupported Singer JSON Schema type {target_type!r}")
+
+
+  def parse_singer_stream(lines: list[str]) -> dict[str, object]:
+      schemas: dict[str, dict[str, object]] = {}
+      key_properties: dict[str, list[str]] = {}
+      streams: dict[str, list[dict[str, object]]] = {}
+      last_state: dict[str, object] | None = None
+
+      for raw_line in lines:
+          stripped = raw_line.strip()
+          if not stripped:
+              continue
+          try:
+              msg = json.loads(stripped)
+          except json.JSONDecodeError as exc:
+              raise ValueError(f"Malformed Singer JSON line: {exc}") from exc
+
+          if not isinstance(msg, dict):
+              raise ValueError("Singer message must be a JSON object")
+
+          msg_type = msg.get("type")
+          if msg_type == "SCHEMA":
+              stream = msg.get("stream")
+              schema = msg.get("schema")
+              if not isinstance(stream, str) or not stream:
+                  raise ValueError(f"Invalid SCHEMA stream name: {stream!r}")
+              if not isinstance(schema, dict) or not isinstance(schema.get("properties"), dict):
+                  raise ValueError(f"SCHEMA for {stream!r} must include a 'properties' mapping")
+              raw_keys = msg.get("key_properties") or []
+              if not isinstance(raw_keys, list):
+                  raise ValueError(f"Invalid key_properties for stream {stream!r}")
+              schemas[stream] = schema["properties"]
+              key_properties[stream] = [str(k) for k in raw_keys]
+              streams.setdefault(stream, [])
+          elif msg_type == "RECORD":
+              stream = msg.get("stream")
+              record = msg.get("record")
+              if not isinstance(stream, str) or stream not in schemas:
+                  raise ValueError(f"RECORD received for stream without SCHEMA: {stream!r}")
+              if not isinstance(record, dict):
+                  raise ValueError(f"RECORD payload for {stream!r} must be a dict")
+
+              props = schemas[stream]
+              typed_row: dict[str, object] = {}
+              for field_name, prop_spec in props.items():
+                  if not isinstance(prop_spec, dict):
+                      raise ValueError(f"Invalid property spec for {field_name!r}")
+                  target_type, nullable = _resolve_type(prop_spec)
+                  raw_val = record.get(field_name)
+                  typed_row[field_name] = _coerce_value(raw_val, target_type, nullable, field_name)
+              streams[stream].append(typed_row)
+          elif msg_type == "STATE":
+              state_val = msg.get("value")
+              if not isinstance(state_val, dict):
+                  raise ValueError(f"STATE value must be a dict, got {state_val!r}")
+              last_state = dict(state_val)
+          else:
+              raise ValueError(f"Unsupported Singer message type: {msg_type!r}")
+
+      return {
+          "streams": streams,
+          "key_properties": key_properties,
+          "record_counts": {name: len(rows) for name, rows in streams.items()},
+          "last_state": last_state,
+      }
+tests: |
+  import json
+
+
+  def test_parses_schema_record_and_state_messages():
+      lines = [
+          "",
+          json.dumps(
+              {
+                  "type": "SCHEMA",
+                  "stream": "orders",
+                  "schema": {
+                      "properties": {
+                          "id": {"type": "integer"},
+                          "amount": {"type": ["null", "number"]},
+                          "paid": {"type": "boolean"},
+                          "note": {"type": ["null", "string"]},
+                      }
+                  },
+                  "key_properties": ["id"],
+              }
+          ),
+          json.dumps(
+              {
+                  "type": "RECORD",
+                  "stream": "orders",
+                  "record": {"id": "101", "amount": "49.5", "paid": "true", "extra": "ignored"},
+              }
+          ),
+          json.dumps({"type": "STATE", "value": {"bookmarks": {"orders": {"id": 101}}}}),
+          json.dumps(
+              {
+                  "type": "RECORD",
+                  "stream": "orders",
+                  "record": {"id": 102, "amount": None, "paid": False, "note": "vip"},
+              }
+          ),
+          json.dumps({"type": "STATE", "value": {"bookmarks": {"orders": {"id": 102}}}}),
+      ]
+      res = parse_singer_stream(lines)
+      assert res["key_properties"] == {"orders": ["id"]}
+      assert res["record_counts"] == {"orders": 2}
+      assert res["last_state"] == {"bookmarks": {"orders": {"id": 102}}}
+      assert res["streams"] == {
+          "orders": [
+              {"id": 101, "amount": 49.5, "paid": True, "note": None},
+              {"id": 102, "amount": None, "paid": False, "note": "vip"},
+          ]
+      }
+
+
+  def test_schema_evolution_and_invalid_messages_raise():
+      lines = [
+          json.dumps({"type": "SCHEMA", "stream": "users", "schema": {"properties": {"id": {"type": "integer"}}}, "key_properties": ["id"]}),
+          json.dumps({"type": "RECORD", "stream": "users", "record": {"id": 1}}),
+          json.dumps({"type": "SCHEMA", "stream": "users", "schema": {"properties": {"id": {"type": "integer"}, "tier": {"type": ["null", "string"]}}}, "key_properties": ["id"]}),
+          json.dumps({"type": "RECORD", "stream": "users", "record": {"id": 2, "tier": "pro"}}),
+      ]
+      res = parse_singer_stream(lines)
+      assert res["streams"]["users"] == [{"id": 1}, {"id": 2, "tier": "pro"}]
+      assert res["last_state"] is None
+
+      for bad_lines in [
+          [json.dumps({"type": "RECORD", "stream": "missing", "record": {"id": 1}})],
+          [
+              json.dumps({"type": "SCHEMA", "stream": "users", "schema": {"properties": {"id": {"type": "integer"}}}}),
+              json.dumps({"type": "RECORD", "stream": "users", "record": {"id": None}}),
+          ],
+          ["not valid json"],
+      ]:
+          raised = False
+          try:
+              parse_singer_stream(bad_lines)
+          except ValueError:
+              raised = True
+          assert raised
+explanation: Singer separates stream schemas, typed records, and checkpoint state into one line-oriented protocol, allowing downstream targets to coerce types safely and resume from the last emitted STATE.
+---
+
+Implement `parse_singer_stream(lines: list[str]) -> dict[str, object]`.
+
+Requirements:
+
+- Ignore blank/whitespace-only strings in `lines`. Raise `ValueError` on invalid JSON or unsupported `"type"` values (only `"SCHEMA"`, `"RECORD"`, `"STATE"` are supported).
+- On `"SCHEMA"`: validate non-empty `"stream"` and `"schema"` dict with `"properties"`, store the latest property definitions and `"key_properties"` (`list[str]`, default `[]`), and initialize the stream row list if absent.
+- On `"RECORD"`:
+  - Require a prior `"SCHEMA"` for `"stream"` (else raise `ValueError`).
+  - Project and coerce every property declared in `schema["properties"]` (omitting undeclared extra keys):
+    - Support `"type"` as a single type string or union list such as `["null", "integer"]`.
+    - Support `"string"`, `"integer"` (reject `bool` and non-integer floats), `"number"` (reject `bool`), and `"boolean"` (`bool` or `"true"`/`"false"` strings).
+    - Allow `None` (or omitted key) only if `"null"` is permitted by the property schema; otherwise raise `ValueError`.
+- On `"STATE"`: require `"value"` to be a `dict` and retain the latest state dictionary (or `None` if no `"STATE"` message appeared).
+- Return `{"streams": ..., "key_properties": ..., "record_counts": ..., "last_state": ...}`.

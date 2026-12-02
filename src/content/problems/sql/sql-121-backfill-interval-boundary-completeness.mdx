@@ -1,0 +1,86 @@
+---
+id: sql-121-backfill-interval-boundary-completeness
+title: DAG Data-Interval Boundary Completeness Check
+type: sql
+difficulty: beginner
+module: orchestration
+tags:
+  - orchestration
+  - backfill
+  - data-intervals
+  - weather
+datasets:
+  - open_meteo_weather
+prompt: "Verify monthly DAG backfill completeness across 2024 in open_meteo_weather using half-open data intervals [interval_start, interval_end). Generate the 12 monthly interval starts from DATE '2024-01-01' to DATE '2024-12-01' with GENERATE_SERIES(DATE '2024-01-01', DATE '2024-12-01', INTERVAL '1 month'), derive interval_start = CAST(gs AS DATE) and interval_end = CAST(gs + INTERVAL '1 month' AS DATE), and LEFT JOIN open_meteo_weather on w.obs_date >= i.interval_start AND w.obs_date < i.interval_end. Return interval_start, interval_end, expected_rows (DATE_DIFF('day', interval_start, interval_end) * 4), actual_rows (COUNT(w.obs_date)), missing_rows (expected_rows - actual_rows), and is_complete (actual_rows = expected_rows), ordered by interval_start ASC."
+starterCode: |
+  WITH intervals AS (
+    SELECT
+      CAST(gs AS DATE) AS interval_start,
+      CAST(gs + INTERVAL '1 month' AS DATE) AS interval_end
+    FROM GENERATE_SERIES(DATE '2024-01-01', DATE '2024-12-01', INTERVAL '1 month') AS t(gs)
+  )
+  SELECT
+    i.interval_start,
+    i.interval_end,
+    COUNT(w.obs_date) AS actual_rows
+  FROM intervals i
+  LEFT JOIN open_meteo_weather w
+    ON w.obs_date >= i.interval_start
+    AND w.obs_date < i.interval_end
+  -- Add expected_rows, missing_rows, and is_complete
+  GROUP BY i.interval_start, i.interval_end;
+hints:
+  - "Multiply DATE_DIFF('day', i.interval_start, i.interval_end) * 4 for expected_rows since open_meteo_weather covers 4 cities per day."
+  - 'Subtract COUNT(w.obs_date) from expected_rows for missing_rows, and compare equality for is_complete.'
+  - 'Order by i.interval_start ASC.'
+expectedQuery: |
+  WITH intervals AS (
+    SELECT
+      CAST(gs AS DATE) AS interval_start,
+      CAST(gs + INTERVAL '1 month' AS DATE) AS interval_end
+    FROM GENERATE_SERIES(DATE '2024-01-01', DATE '2024-12-01', INTERVAL '1 month') AS t(gs)
+  )
+  SELECT
+    i.interval_start,
+    i.interval_end,
+    DATE_DIFF('day', i.interval_start, i.interval_end) * 4 AS expected_rows,
+    COUNT(w.obs_date) AS actual_rows,
+    DATE_DIFF('day', i.interval_start, i.interval_end) * 4 - COUNT(w.obs_date) AS missing_rows,
+    COUNT(w.obs_date) = DATE_DIFF('day', i.interval_start, i.interval_end) * 4 AS is_complete
+  FROM intervals i
+  LEFT JOIN open_meteo_weather w
+    ON w.obs_date >= i.interval_start
+    AND w.obs_date < i.interval_end
+  GROUP BY i.interval_start, i.interval_end
+  ORDER BY i.interval_start ASC;
+orderByMatters: true
+solution: |
+  WITH intervals AS (
+    SELECT
+      CAST(gs AS DATE) AS interval_start,
+      CAST(gs + INTERVAL '1 month' AS DATE) AS interval_end
+    FROM GENERATE_SERIES(DATE '2024-01-01', DATE '2024-12-01', INTERVAL '1 month') AS t(gs)
+  )
+  SELECT
+    i.interval_start,
+    i.interval_end,
+    DATE_DIFF('day', i.interval_start, i.interval_end) * 4 AS expected_rows,
+    COUNT(w.obs_date) AS actual_rows,
+    DATE_DIFF('day', i.interval_start, i.interval_end) * 4 - COUNT(w.obs_date) AS missing_rows,
+    COUNT(w.obs_date) = DATE_DIFF('day', i.interval_start, i.interval_end) * 4 AS is_complete
+  FROM intervals i
+  LEFT JOIN open_meteo_weather w
+    ON w.obs_date >= i.interval_start
+    AND w.obs_date < i.interval_end
+  GROUP BY i.interval_start, i.interval_end
+  ORDER BY i.interval_start ASC;
+explanation: Orchestrators parameterize each backfill run with half-open [data_interval_start, data_interval_end) boundaries so variable-length months and leap years never drop or overlap boundary days.
+---
+
+Modern orchestrators (Airflow, Dagster, Kestra) schedule tasks over half-open logical intervals `[data_interval_start, data_interval_end)`. Post-backfill sensor checks verify that every interval landed the exact number of city-day rows expected.
+
+1. Generate 12 monthly `[interval_start, interval_end)` pairs across 2024 (`DATE '2024-01-01'` to `DATE '2024-12-01'`).
+2. `LEFT JOIN` `open_meteo_weather` where `obs_date >= interval_start AND obs_date < interval_end`.
+3. Return `interval_start`, `interval_end`, `expected_rows` (`DATE_DIFF('day', interval_start, interval_end) * 4`), `actual_rows` (`COUNT(w.obs_date)`), `missing_rows`, and `is_complete`.
+
+Order by `interval_start ASC`.

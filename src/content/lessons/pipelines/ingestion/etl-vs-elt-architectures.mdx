@@ -1,0 +1,299 @@
+---
+title: ETL vs ELT Architectures
+description: Separate extraction, raw staging zones, and warehouse SQL transformations in ELT pipelines while balancing compute cost, latency, and PII governance.
+track: pipelines
+module: ingestion
+moduleNumber: 9
+order: 1
+difficulty: beginner
+estimatedMinutes: 15
+prerequisites:
+  - python-for-data
+  - databases
+tags:
+  - etl
+  - elt
+  - staging
+  - raw-zone
+  - architecture
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+An engineer writes a Python script that pulls 40 million rows from a production Postgres replica, drops negative amounts, joins a lookup table in pandas, and loads only the cleaned monthly totals into the warehouse. Three weeks later, finance asks how many rows were rejected and discovers an off-by-one bug in the currency filter. Because the script discarded the raw records before writing to storage, recovering the missing month requires hammering the production OLTP replica all over again. Choosing between ETL (Extract, Transform, Load) and ELT (Extract, Load, Transform) determines whether transformation mistakes are cheap SQL re-runs or painful source re-extractions.
+
+## Core idea
+
+Both ETL and ELT move data from operational sources into analytical systems, yet they differ fundamentally in where compute runs and whether raw payloads are preserved first:
+
+1. **ETL (Extract, Transform, Load):** Transforms records in transit inside an external engine (Python worker, Spark cluster, or legacy ETL server) before writing cleaned, modeled rows to the target warehouse. ETL arose when warehouse storage and compute were tightly coupled and expensive. Today it still wins when strict compliance requires **redacting or hashing PII** before raw records ever enter a shared analytics warehouse, or when heavy unstructured parsing (audio, images, complex binary logs) belongs outside SQL.
+2. **ELT (Extract, Load, Transform):** Keeps extraction and loading thin and generic: copy raw source records plus minimal audit metadata (`_ingested_at`, `_batch_id`, `_source_table`) straight into an immutable **raw staging zone** (object storage or a `raw` warehouse schema). Downstream transformations then execute inside the columnar cloud warehouse or DuckDB/Spark engine using SQL.
+
+```mermaid
+flowchart LR
+  Src["OLTP / REST API Source"] -->|"Thin Extract"| Raw["Raw Staging Zone (Immutable + _ingested_at)"]
+  Raw -->|"Warehouse SQL Transform"| Clean["Staged & Modeled Marts"]
+  Src -->|"In-Flight Filter & Mask (ETL)"| Masked["Masked Warehouse Load (PII Stripped)"]
+```
+
+Separating extraction from transformation delivers four concrete engineering benefits:
+
+- **Deterministic replay without source load:** If a business definition changes (for instance, including airport surcharges in taxi revenue), analysts re-run SQL over the raw staging zone without re-querying operational APIs or production databases.
+- **Independent scaling and cost control:** Extractors stay memory-light and I/O-bound (streaming JSON/Parquet chunks), while columnar warehouses handle joins, sorts, and aggregations using vectorized MPP execution. Still, ELT is not free: dumping unpruned multi-terabyte JSON blobs and scanning full raw tables repeatedly drives warehouse compute bills up unless staging models filter incrementally.
+- **Clear failure isolation:** Network timeouts, API pagination tokens, and schema drift belong to the EL layer; business logic bugs belong to the T layer. Mixing both in one monolithic script turns every SQL tweak into an extraction outage risk.
+- **Auditability and quarantine:** Keeping raw rows in staging lets teams measure exact rejection rates (`trip_distance <= 0`) rather than silently dropping bad inputs in transit.
+
+## Worked example
+
+First, simulate the raw-to-staged ELT boundary in DuckDB using `nyc_yellow_taxi` and `nyc_taxi_zones`. The `raw_taxi` CTE mirrors an unmodified raw landing zone, while `staged_taxi` applies business validity rules and records exact rejection counts per borough without hiding dropped rows:
+
+```sql
+WITH raw_taxi AS (
+  SELECT
+    vendor_id,
+    pu_location_id,
+    trip_distance,
+    fare_amount,
+    total_amount,
+    pickup_at
+  FROM nyc_yellow_taxi
+),
+staged_taxi AS (
+  SELECT
+    z.borough,
+    COUNT(*) AS total_raw_trips,
+    COUNT(*) FILTER (WHERE r.trip_distance > 0 AND r.total_amount > 0) AS valid_trips,
+    COUNT(*) FILTER (WHERE r.trip_distance <= 0 OR r.total_amount <= 0) AS rejected_trips,
+    ROUND(SUM(r.total_amount) FILTER (WHERE r.trip_distance > 0 AND r.total_amount > 0), 2) AS valid_revenue
+  FROM raw_taxi r
+  JOIN nyc_taxi_zones z ON r.pu_location_id = z.location_id
+  GROUP BY z.borough
+)
+SELECT * FROM staged_taxi
+ORDER BY valid_revenue DESC
+LIMIT 5;
+```
+
+DuckDB output:
+
+```text
+borough   | total_raw_trips | valid_trips | rejected_trips | valid_revenue
+----------+-----------------+-------------+----------------+--------------
+Manhattan |           35288 |       34702 |            586 |     789704.50
+Queens    |            3613 |        3492 |            121 |     252070.39
+Brooklyn  |             320 |         295 |             25 |      10127.66
+Unknown   |             138 |         121 |             17 |       3667.13
+Bronx     |              91 |          73 |             18 |       2563.09
+```
+
+Notice Manhattan has `586` rejected trips (`trip_distance <= 0` or `total_amount <= 0`). Because `raw_taxi` kept all `35,288` rows intact, an analyst auditing disputed fares later can inspect those `586` rows directly in staging instead of re-extracting source files.
+
+Second, compare in-flight ETL filtering against ELT raw capture in pure Python:
+
+```python
+raw_events = [
+    {"order_id": "o1", "amount": "19.50", "status": "paid"},
+    {"order_id": "o2", "amount": "BAD", "status": "paid"},
+    {"order_id": "o3", "amount": "42.00", "status": "refunded"},
+]
+
+
+def run_etl_drop(rows: list[dict[str, str]]) -> list[dict[str, object]]:
+    loaded = []
+    for r in rows:
+        try:
+            amt = float(r["amount"])
+        except ValueError:
+            continue
+        if r["status"] == "paid":
+            loaded.append({"order_id": r["order_id"], "amount": amt})
+    return loaded
+
+
+def run_elt_capture(rows: list[dict[str, str]], batch_id: str) -> list[dict[str, object]]:
+    return [{"_batch_id": batch_id, "_raw_payload": dict(r)} for r in rows]
+
+
+print("ETL loaded:", run_etl_drop(raw_events))
+print("ELT raw rows:", len(run_elt_capture(raw_events, "b_20261202")))
+```
+
+Python output:
+
+```text
+ETL loaded: [{'order_id': 'o1', 'amount': 19.5}]
+ELT raw rows: 3
+```
+
+Key differences shown:
+
+- `run_etl_drop` silently discards both the malformed row (`o2`) and the `refunded` row (`o3`) before persistence, making downstream refund reporting impossible without a new extract.
+- `run_elt_capture` lands all 3 source rows tagged with `_batch_id`, deferring type coercion, quarantine routing, and status filtering to version-controlled SQL transforms.
+
+## Common mistakes
+
+- **Landing sensitive PII into raw ELT schemas without masking:** Symptom: raw customer emails, SSNs, or raw HTTP auth headers sit readable by every warehouse analyst under `raw.*`. Fix: apply lightweight in-flight ETL redaction or tokenization on restricted fields before writing to general staging zones, or isolate raw PII in locked-down schemas with tight IAM policies.
+- **Encoding business joins and metric formulas inside Python extraction scripts:** Symptom: every minor dashboard change forces engineers to modify extractor code, re-test API retries, and re-pull months of source data. Fix: restrict extractors to schema capture, transport retries, and metadata tagging, moving business rules into warehouse SQL.
+- **Scanning unpartitioned raw ELT tables in every hourly run:** Symptom: warehouse costs spike 10x because downstream SQL transforms scan the full append-only raw landing table on every schedule tick. Fix: partition raw staging tables by `_ingested_at` and process only recent slices incrementally.
+- **Dropping invalid records silently before staging:** Symptom: totals in BI trail the billing system by 2% with zero visibility into why rows vanished. Fix: land raw records as strings or JSON first, then route invalid casts to an explicit quarantine table or audit flag.
+
+## Practice
+
+Apply raw-to-staged separation, incremental watermark cutoffs, and local ingestion workflows across these exercises:
+
+- <a href={withBase('/problems/sql-103-watermark-incremental-taxi-cutoff/')}>Extract Incremental Taxi Trips Above a Watermark Cutoff</a>: slice staged taxi rows cleanly above a committed pickup
+  timestamp.
+- <a href={withBase('/problems/py-38-watermark-state-checkpoint/')}>Advance Incremental Watermark Checkpoints Across Batches</a>: track monotonic checkpoints in Python without regressing on empty
+  loads.
+- <a href={withBase('/labs/01-postgres-python-ingestion/')}>Lab 01: Postgres to Warehouse Python Ingestion</a>: run an end-to-end containerized extractor with staging tables and state checkpoints.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="ingestion-etl-vs-elt"
+  questions={[
+    {
+      id: 'q1-elt-replay-benefit',
+      prompt: 'What is the primary operational advantage of landing unmodified records in a raw ELT staging zone before applying SQL transformations?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Raw staging tables never require disk storage.',
+          explanation: 'Raw zones consume storage, though object storage and columnar compression keep raw retention cheap.',
+        },
+        {
+          label: 'B',
+          text: 'Analysts can fix transformation bugs and replay business logic in warehouse SQL without re-querying upstream OLTP databases or APIs.',
+          explanation: 'Decoupling transport from business logic turns downstream fixes into reproducible local warehouse runs.',
+        },
+        {
+          label: 'C',
+          text: 'ELT eliminates the need for data quality checks.',
+          explanation: 'Quality checks remain essential at the staging-to-mart boundary.',
+        },
+        {
+          label: 'D',
+          text: 'Raw staging automatically removes all duplicate primary keys.',
+          explanation: 'Raw zones typically land append-only batches; deduplication happens in downstream SQL models.',
+        },
+      ],
+    },
+    {
+      id: 'q2-when-etl-wins',
+      prompt: 'When is in-flight transformation (ETL) strictly preferable before writing to a general analytics warehouse?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Whenever calculating simple GROUP BY revenue rollups.',
+          explanation: 'Columnar warehouses excel at SQL aggregations inside ELT.',
+        },
+        {
+          label: 'B',
+          text: 'Whenever source tables have fewer than 1,000 rows.',
+          explanation: 'Row count alone does not mandate pre-load transformation.',
+        },
+        {
+          label: 'C',
+          text: 'When legal or compliance rules forbid storing raw unmasked PII (such as SSNs or payment tokens) inside the warehouse.',
+          explanation: 'Masking, tokenizing, or dropping prohibited fields in transit keeps raw secrets out of analytical storage.',
+        },
+        {
+          label: 'D',
+          text: 'When upstream APIs return ISO-8601 timestamps.',
+          explanation: 'Warehouses parse ISO-8601 timestamps natively during SQL staging.',
+        },
+      ],
+    },
+    {
+      id: 'q3-raw-metadata',
+      prompt: 'Which metadata columns belong on every record landed into an ELT raw staging zone?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Ingestion audit columns such as _ingested_at and _batch_id alongside the unmodified source payload.',
+          explanation: 'Audit metadata makes batch debugging, incremental slicing, and lineage tracing straightforward.',
+        },
+        {
+          label: 'B',
+          text: 'Pre-aggregated quarterly BI ratios.',
+          explanation: 'Aggregated business metrics belong in downstream marts, not raw staging.',
+        },
+        {
+          label: 'C',
+          text: 'Only primary keys with all non-key columns removed.',
+          explanation: 'Dropping non-key columns destroys the ability to replay downstream logic.',
+        },
+        {
+          label: 'D',
+          text: 'Random UUIDs replacing natural business identifiers.',
+          explanation: 'Replacing natural keys breaks upstream traceability and deduplication.',
+        },
+      ],
+    },
+    {
+      id: 'q4-elt-cost-trap',
+      prompt: 'How can an ELT pipeline unexpectedly inflate cloud warehouse compute bills?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'By compressing Parquet files with Zstd.',
+          explanation: 'Zstd compression reduces storage and I/O costs.',
+        },
+        {
+          label: 'B',
+          text: 'By keeping Python extractors stateless.',
+          explanation: 'Extractor state management runs outside warehouse query compute.',
+        },
+        {
+          label: 'C',
+          text: 'By joining dimension lookup tables in SQL.',
+          explanation: 'Standard dimension joins are lightweight when properly filtered.',
+        },
+        {
+          label: 'D',
+          text: 'By re-scanning entire unpartitioned raw landing tables and re-parsing wide JSON blobs on every scheduled transformation run.',
+          explanation: 'Partitioning raw zones by _ingested_at and reading incremental slices keeps ELT transform compute bounded.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (raw staging enables source-free replay), 2-C (mask prohibited PII in transit before landing), 3-A (attach
+    _ingested_at and _batch_id metadata), 4-D (avoid full unpartitioned raw table scans every run).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'dlt Documentation: Why Extract and Load Matters',
+      url: 'https://dlthub.com/docs/intro',
+      note: 'Modern Python-first perspective on separating lightweight raw loading from SQL transformation.',
+    },
+    {
+      title: 'dbt Labs: Staging Layer Best Practices',
+      url: 'https://docs.getdbt.com/best-practices/how-we-structure/2-staging',
+      note: 'How raw ELT zones feed clean 1:1 staging models before intermediate and mart layers.',
+    },
+    {
+      title: 'Martin Fowler: Patterns for Data Pipelines',
+      url: 'https://martinfowler.com/articles/data-monolith-to-mesh.html',
+      note: 'Architectural context on separating operational systems, raw ingestion, and domain analytical products.',
+    },
+  ]}
+/>

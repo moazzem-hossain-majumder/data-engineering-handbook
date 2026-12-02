@@ -1,0 +1,301 @@
+---
+title: Polars LazyFrames and Cluster Sizing
+description: Optimize single-node Python pipelines with Polars LazyFrame query planning and streaming, and decide objectively between DuckDB, Polars, and distributed Spark.
+track: pipelines
+module: batch-processing
+moduleNumber: 11
+order: 8
+difficulty: intermediate
+estimatedMinutes: 20
+prerequisites:
+  - duckdb-for-single-node-analytics
+  - spark-architecture-and-execution
+tags:
+  - polars
+  - lazyframe
+  - streaming
+  - cluster-sizing
+  - batch-processing
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Choosing the wrong compute engine wastes both engineering weeks and cloud budget. Running a 10-node Spark cluster for a `12 GB` daily Parquet job pays idle cluster overhead for work a single Python container running **Polars** or **DuckDB** completes in seconds. Conversely, trying to load an unpruned `2 TB` many-to-many join into eager Pandas or an undersized container crashes with `OOMKilled`. Understanding Polars `LazyFrame` query optimization, streaming execution, and quantitative cluster sizing gives you an objective rulebook for picking the simplest engine that handles your workload comfortably.
+
+## Core idea
+
+**Polars** is a multi-threaded Rust DataFrame library backed by Apache Arrow columnar memory that bypasses Python's Global Interpreter Lock (GIL) across all local CPU cores. Just like Spark DataFrames, Polars separates eager execution from lazy optimization:
+
+- **Eager (`pl.read_parquet(...)` -> `DataFrame`):** Loads data and executes every step immediately in code order, holding all columns in memory even if `.select()` drops half of them three lines later.
+- **Lazy (`pl.scan_parquet(...)` or `.lazy()` -> `LazyFrame`):** Records an expression graph without touching disk until `.collect()` executes. The Polars optimizer rewrites the graph automatically using **projection pushdown** (reading only referenced Parquet columns), **predicate pushdown** (pushing `.filter()` inside Parquet scans and below joins), and **common subplan elimination**.
+- **Streaming Execution (`collect(engine="streaming")`):** Instead of materializing an entire 80 GB table in memory at once, Polars processes data chunk by chunk in a streaming pipeline, letting single-node containers process working sets larger than RAM. (Note: inside browser WebAssembly Pyodide environments lacking Rust native filesystem scanners, load via `pl.from_arrow(pq.read_table(path)).lazy()` to keep full lazy expression optimization.)
+
+```mermaid
+flowchart TD
+  Start{"Active working set fits single 128-256 GB node (<= ~100 GB compressed Parquet)?"}
+  Start -->|"Yes"| Choice{"SQL / dbt / multi-CTE heavy?"}
+  Choice -->|"Yes"| Duck["Use DuckDB (In-Process Vectorized SQL + Spill)"]
+  Choice -->|"No (Python transforms / typed expressions)"| Polars["Use Polars LazyFrame (Rust + Streaming Engine)"]
+  Start -->|"No (Multi-TB unprunable shuffle or huge Lakehouse compaction)"| Spark["Use Distributed Spark (AQE + Cluster Executors)"]
+```
+
+**Objective Engine Selection Framework (Single-Node vs. Cluster):**
+
+- **Choose DuckDB when:** Active inputs fit under ~100 GB compressed Parquet (or spill cleanly to fast local NVMe), your team writes analytical SQL / dbt models, and window functions, AS-OF joins, or direct Parquet SQL globs dominate.
+- **Choose Polars `LazyFrame` when:** Workload fits a single scale-up worker (`16-64 vCPU`, `64-256 GB RAM`), logic lives in typed, unit-tested Python modules with complex expression pipelines, and you want zero JVM overhead.
+- **Choose Apache Spark when:** Unfiltered shuffle inputs exceed single-node RAM + local NVMe scratch (multi-terabyte facts), jobs run massive multi-writer Delta/Iceberg lakehouse compactions, or workloads integrate into multi-tenant distributed cluster governance.
+
+## Worked example
+
+First, run the top-5 retail genre revenue join in DuckDB across `retail_order_items` and `retail_tracks` as our SQL baseline:
+
+```sql
+SELECT
+  t.genre_name,
+  ROUND(SUM(oi.unit_price * oi.quantity), 2) AS revenue,
+  COUNT(DISTINCT oi.invoice_id) AS distinct_invoices,
+  SUM(oi.quantity) AS units_sold
+FROM retail_order_items oi
+JOIN retail_tracks t ON oi.track_id = t.track_id
+GROUP BY t.genre_name
+ORDER BY revenue DESC, t.genre_name ASC
+LIMIT 5;
+```
+
+DuckDB output:
+
+```text
+genre_name         | revenue | distinct_invoices | units_sold
+-------------------+---------+-------------------+-----------
+Rock               |  826.65 |               216 |        835
+Latin              |  382.14 |               117 |        386
+Metal              |  261.36 |                96 |        264
+Alternative & Punk |  241.56 |                93 |        244
+TV Shows           |   93.53 |                19 |         47
+```
+
+Next, build two Polars `LazyFrame` pipelines in Python: first inspect how `pl.scan_parquet` pushes `PROJECT 4/14 COLUMNS` and `SELECTION` straight into `telco_customer_churn.parquet` via `.explain()` and `.collect(engine="streaming")`; second verify exact multi-table retail genre totals via Arrow-backed `.lazy()` matching DuckDB cell for cell:
+
+```python
+import os
+import polars as pl
+import pyarrow.parquet as pq
+
+data_dir = os.environ.get("DATA_DIR", "public/data")
+
+churn_q = (
+    pl.scan_parquet(os.path.join(data_dir, "telco_customer_churn.parquet"))
+    .filter(pl.col("tenure_months") >= 12)
+    .group_by("contract_type")
+    .agg(
+        pl.len().alias("customer_count"),
+        (pl.col("churned").cast(pl.Float64).mean() * 100).round(2).alias("churn_pct"),
+        pl.col("monthly_charges").mean().round(2).alias("avg_monthly_charges"),
+    )
+    .sort("contract_type")
+)
+print("Optimized LazyFrame plan:\n" + churn_q.explain())
+print("Streaming collect rows:", churn_q.collect(engine="streaming").to_dicts())
+
+items_lf = pl.from_arrow(pq.read_table(os.path.join(data_dir, "retail_order_items.parquet"))).lazy()
+tracks_lf = pl.from_arrow(pq.read_table(os.path.join(data_dir, "retail_tracks.parquet"))).lazy()
+top_genres = (
+    items_lf.join(tracks_lf, on="track_id", how="inner")
+    .with_columns((pl.col("unit_price") * pl.col("quantity")).alias("line_rev"))
+    .group_by("genre_name")
+    .agg(
+        pl.col("line_rev").sum().round(2).alias("revenue"),
+        pl.col("invoice_id").n_unique().alias("distinct_invoices"),
+        pl.col("quantity").sum().alias("units_sold"),
+    )
+    .sort(["revenue", "genre_name"], descending=[True, False])
+    .limit(5)
+    .collect()
+)
+print("Top 5 genres:", top_genres.to_dicts())
+```
+
+Python output:
+
+```text
+Optimized LazyFrame plan:
+SORT BY [col("contract_type")]
+  AGGREGATE[maintain_order: false]
+    [len().alias("customer_count"), ((col("churned").strict_cast(Float64).mean() * 100.0)).round().alias("churn_pct"), col("monthly_charges").mean().round().alias("avg_monthly_charges")] BY [col("contract_type")]
+    FROM
+    simple π 3/3 ["contract_type", "churned", ... 1 other column]
+      Parquet SCAN [public/data/telco_customer_churn.parquet]
+      PROJECT 4/14 COLUMNS
+      SELECTION: col("tenure_months") >= 12
+      ESTIMATED ROWS: 7043
+Streaming collect rows: [{'contract_type': 'Month-to-month', 'customer_count': 1967, 'churn_pct': 33.76, 'avg_monthly_charges': 74.52}, {'contract_type': 'One year', 'customer_count': 1371, 'churn_pct': 11.52, 'avg_monthly_charges': 67.41}, {'contract_type': 'Two year', 'customer_count': 1636, 'churn_pct': 2.93, 'avg_monthly_charges': 61.81}]
+Top 5 genres: [{'genre_name': 'Rock', 'revenue': 826.65, 'distinct_invoices': 216, 'units_sold': 835}, {'genre_name': 'Latin', 'revenue': 382.14, 'distinct_invoices': 117, 'units_sold': 386}, {'genre_name': 'Metal', 'revenue': 261.36, 'distinct_invoices': 96, 'units_sold': 264}, {'genre_name': 'Alternative & Punk', 'revenue': 241.56, 'distinct_invoices': 93, 'units_sold': 244}, {'genre_name': 'TV Shows', 'revenue': 93.53, 'distinct_invoices': 19, 'units_sold': 47}]
+```
+
+Notice `PROJECT 4/14 COLUMNS` and `SELECTION: col("tenure_months") >= 12` inside the physical scan node: Polars never decodes the other 10 Telco columns, and `top_genres` matches DuckDB's revenue (`826.65` for Rock, `382.14` for Latin) identically.
+
+## Common mistakes
+
+- **Using `pl.read_parquet(...)` or calling `.collect()` after every intermediate transformation:** Symptom: Polars allocates memory for all columns upfront and cannot fuse predicates into the Parquet reader. Fix: start with `pl.scan_parquet(...)`, chain all `.filter()`, `.with_columns()`, `.join()`, and `.group_by()` transforms lazily, and call `.collect()` once at the end.
+- **Calling `.map_elements()` with Python lambdas instead of native expressions:** Symptom: execution drops back to single-threaded Python GIL loops, mirroring Spark's row-wise `@F.udf` bottleneck. Fix: express logic with `pl.when().then().otherwise()`, `.str`, and `.dt` Rust-native operators.
+- **Spinning up a multi-node Spark cluster for 10 GB daily jobs:** Symptom: 70% of pipeline wall time goes to JVM/cluster provisioning and cloud billing balloons. Fix: benchmark on a single scale-up worker with DuckDB or Polars streaming first; scale out to Spark only when working sets outgrow single-node memory and NVMe spill space.
+- **Forgetting peak working-set multipliers when sizing single-node containers:** Symptom: a `12 GB` Parquet dataset blows past a `16 GB` container during an un-pruned join because Arrow expansion plus hash-table overhead peaks around 5x compressed size. Fix: prune unused columns early, use `engine="streaming"`, and budget 4x-6x compressed data size for in-memory joins.
+
+## Practice
+
+Build Polars lazy pipelines across churn cohorts, retail catalogs, and earthquake filters:
+
+- <a href={withBase('/problems/py-44-polars-lazy-pushdown-filter/')}>Filter and Aggregate Telco Churn Cohorts with Polars LazyFrame</a>: apply lazy filtering and grouped aggregations cleanly.
+- <a href={withBase('/problems/py-47-polars-retail-basket-agg/')}>Join Multi-Table Retail Catalogs in Polars LazyFrame</a>: join normalized Parquet tables lazily and rank genre revenues.
+- <a href={withBase('/problems/py-quake-polars-filter/')}>Count Deep Significant Earthquakes with Polars LazyFrame</a>: practice Arrow-backed `.lazy()` predicate filtering on USGS events.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="batch-polars-cluster-sizing"
+  questions={[
+    {
+      id: 'q1-lazyframe-benefit',
+      prompt: 'What key optimization does pl.scan_parquet("events.parquet").filter(...).select(...).collect() enable compared with pl.read_parquet("events.parquet")?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'It converts the query into a distributed Spark job automatically.',
+          explanation: 'Polars runs multi-threaded on a single node rather than launching Spark clusters.',
+        },
+        {
+          label: 'B',
+          text: 'Polars optimizes the full DAG first, pushing projection and filter predicates down into the Parquet scan so unused columns and pruned row groups are never read.',
+          explanation: 'Lazy evaluation enables projection and predicate pushdown before reading disk bytes.',
+        },
+        {
+          label: 'C',
+          text: 'It stores intermediate steps in Pandas DataFrames.',
+          explanation: 'Polars executes directly on Rust/Arrow memory without Pandas.',
+        },
+        {
+          label: 'D',
+          text: 'It skips sorting guarantees permanently.',
+          explanation: 'Explicit .sort() operations inside LazyFrames remain fully honored.',
+        },
+      ],
+    },
+    {
+      id: 'q2-polars-gil',
+      prompt: 'Which Polars coding mistake reintroduces Python GIL serialization overhead similar to Spark row-wise Python UDFs?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Using pl.col("amount") * pl.col("qty")',
+          explanation: 'Column expressions execute natively in parallel Rust code.',
+        },
+        {
+          label: 'B',
+          text: 'Calling .collect(engine="streaming")',
+          explanation: 'The streaming engine runs native chunked Rust operators.',
+        },
+        {
+          label: 'C',
+          text: 'Calling .map_elements(lambda x: ...) row by row across millions of rows instead of native pl.when() or .str expressions.',
+          explanation: 'Python lambdas inside map_elements force Polars to invoke the Python interpreter per element under the GIL.',
+        },
+        {
+          label: 'D',
+          text: 'Joining two LazyFrames on an integer key.',
+          explanation: 'Native LazyFrame joins run multi-threaded in Rust.',
+        },
+      ],
+    },
+    {
+      id: 'q3-cluster-sizing',
+      prompt: 'Your nightly batch pipeline reads 25 GB of compressed Parquet, filters 5 columns, and outputs a 200 MB summary table. Which architecture is usually best?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'A single-node worker running DuckDB or Polars LazyFrame with streaming/out-of-core spilling.',
+          explanation: 'A 25 GB compressed dataset fits comfortably on a single scale-up worker and completes far faster and cheaper without cluster startup or network shuffles.',
+        },
+        {
+          label: 'B',
+          text: 'A 20-node Spark cluster with 200 executors.',
+          explanation: 'A 20-node cluster wastes provisioning time and network shuffle overhead on a 25 GB workload.',
+        },
+        {
+          label: 'C',
+          text: 'Pure Python csv.DictReader single-threaded loop.',
+          explanation: 'Row-by-row pure Python loops lack vectorized columnar speed.',
+        },
+        {
+          label: 'D',
+          text: 'Writing each row individually over HTTP to Postgres.',
+          explanation: 'Row-wise OLTP inserts are wrong for analytical batch rollups.',
+        },
+      ],
+    },
+    {
+      id: 'q4-when-spark-wins',
+      prompt: 'When does a distributed Spark cluster genuinely beat single-node DuckDB or Polars?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'When reading a 50 MB CSV file.',
+          explanation: 'Single-node engines process 50 MB in milliseconds.',
+        },
+        {
+          label: 'B',
+          text: 'When running a 3-table join on 40,000 rows.',
+          explanation: 'Small joins incur zero benefit from distributed shuffles.',
+        },
+        {
+          label: 'C',
+          text: 'Whenever an analyst prefers Python syntax.',
+          explanation: 'Polars already provides expressive Python DataFrame syntax on a single node.',
+        },
+        {
+          label: 'D',
+          text: 'When unpruned shuffle working sets reach multiple terabytes exceeding single-machine RAM plus local NVMe spill capacity, or for massive distributed lakehouse writes.',
+          explanation: 'Spark excels when compute and shuffle state must scale horizontally across many machines.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (LazyFrame pushes projections and filters into Parquet scans), 2-C (avoid row-by-row map_elements lambdas), 3-A
+    (single-node DuckDB/Polars beats a Spark cluster at 25 GB scale), 4-D (Spark wins on multi-terabyte unprunable shuffles exceeding single-node storage/RAM).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Polars User Guide: Lazy API and Query Optimizations',
+      url: 'https://docs.pola.rs/user-guide/lazy/',
+      note: 'Official reference on LazyFrame query plans, projection/predicate pushdown, and streaming execution.',
+    },
+    {
+      title: 'Polars Expressions Reference',
+      url: 'https://docs.pola.rs/user-guide/expressions/',
+      note: 'Idiomatic native Rust expressions to replace Python loops and map_elements calls.',
+    },
+    {
+      title: 'MotherDuck / DuckDB: Big Data is Dead (Single-Node Scaling)',
+      url: 'https://motherduck.com/blog/big-data-is-dead/',
+      note: 'Empirical analysis of real-world warehouse table sizes and why scale-up single-node engines replace most small clusters.',
+    },
+  ]}
+/>

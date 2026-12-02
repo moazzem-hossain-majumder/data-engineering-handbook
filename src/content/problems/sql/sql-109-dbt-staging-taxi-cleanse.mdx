@@ -1,0 +1,99 @@
+---
+id: sql-109-dbt-staging-taxi-cleanse
+title: dbt Staging Model Taxi Cleansing and Standardization
+type: sql
+difficulty: beginner
+module: transformation-with-dbt
+tags:
+  - dbt
+  - staging
+  - data-cleansing
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+prompt: "Build a dbt staging CTE stg_taxi_trips over nyc_yellow_taxi that keeps valid records (vendor_id IN (1, 2) AND fare_amount > 0 AND trip_distance > 0 AND dropoff_at > pickup_at), imputes NULL passenger_count to 1 via COALESCE(passenger_count, 1) AS passenger_count_clean, flags passenger_count IS NULL AS was_pax_imputed, and derives trip_duration_min = DATE_DIFF('second', pickup_at, dropoff_at) / 60.0. Aggregate by vendor_id and payment_type, returning vendor_id, payment_type, valid_trips (COUNT(*)), imputed_pax_trips (COUNT(*) FILTER (WHERE was_pax_imputed)), avg_passengers (ROUND(AVG(passenger_count_clean), 2)), avg_duration_min (ROUND(AVG(trip_duration_min), 2)), and total_revenue (ROUND(SUM(total_amount), 2)), ordered by vendor_id ASC, payment_type ASC."
+starterCode: |
+  WITH stg_taxi_trips AS (
+    SELECT
+      vendor_id,
+      payment_type,
+      COALESCE(passenger_count, 1) AS passenger_count_clean,
+      total_amount
+    FROM nyc_yellow_taxi
+    WHERE vendor_id IN (1, 2)
+    -- Add fare_amount > 0, trip_distance > 0, dropoff_at > pickup_at, was_pax_imputed, and trip_duration_min
+  )
+  SELECT
+    vendor_id,
+    payment_type,
+    COUNT(*) AS valid_trips
+  FROM stg_taxi_trips
+  -- Add imputed_pax_trips, avg_passengers, avg_duration_min, total_revenue
+  GROUP BY vendor_id, payment_type;
+hints:
+  - 'Filter stg_taxi_trips with vendor_id IN (1, 2) AND fare_amount > 0 AND trip_distance > 0 AND dropoff_at > pickup_at.'
+  - "Derive DATE_DIFF('second', pickup_at, dropoff_at) / 60.0 AS trip_duration_min and (passenger_count IS NULL) AS was_pax_imputed."
+  - 'Round avg_passengers, avg_duration_min, and total_revenue to 2 decimals and order by vendor_id ASC, payment_type ASC.'
+expectedQuery: |
+  WITH stg_taxi_trips AS (
+    SELECT
+      vendor_id,
+      payment_type,
+      COALESCE(passenger_count, 1) AS passenger_count_clean,
+      passenger_count IS NULL AS was_pax_imputed,
+      DATE_DIFF('second', pickup_at, dropoff_at) / 60.0 AS trip_duration_min,
+      total_amount
+    FROM nyc_yellow_taxi
+    WHERE vendor_id IN (1, 2)
+      AND fare_amount > 0
+      AND trip_distance > 0
+      AND dropoff_at > pickup_at
+  )
+  SELECT
+    vendor_id,
+    payment_type,
+    COUNT(*) AS valid_trips,
+    COUNT(*) FILTER (WHERE was_pax_imputed) AS imputed_pax_trips,
+    ROUND(AVG(passenger_count_clean), 2) AS avg_passengers,
+    ROUND(AVG(trip_duration_min), 2) AS avg_duration_min,
+    ROUND(SUM(total_amount), 2) AS total_revenue
+  FROM stg_taxi_trips
+  GROUP BY vendor_id, payment_type
+  ORDER BY vendor_id ASC, payment_type ASC;
+orderByMatters: true
+solution: |
+  WITH stg_taxi_trips AS (
+    SELECT
+      vendor_id,
+      payment_type,
+      COALESCE(passenger_count, 1) AS passenger_count_clean,
+      passenger_count IS NULL AS was_pax_imputed,
+      DATE_DIFF('second', pickup_at, dropoff_at) / 60.0 AS trip_duration_min,
+      total_amount
+    FROM nyc_yellow_taxi
+    WHERE vendor_id IN (1, 2)
+      AND fare_amount > 0
+      AND trip_distance > 0
+      AND dropoff_at > pickup_at
+  )
+  SELECT
+    vendor_id,
+    payment_type,
+    COUNT(*) AS valid_trips,
+    COUNT(*) FILTER (WHERE was_pax_imputed) AS imputed_pax_trips,
+    ROUND(AVG(passenger_count_clean), 2) AS avg_passengers,
+    ROUND(AVG(trip_duration_min), 2) AS avg_duration_min,
+    ROUND(SUM(total_amount), 2) AS total_revenue
+  FROM stg_taxi_trips
+  GROUP BY vendor_id, payment_type
+  ORDER BY vendor_id ASC, payment_type ASC;
+explanation: dbt staging models enforce source hygiene once (filtering invalid vendors, zero fares, negative durations, and imputing missing passenger counts) so every downstream intermediate and mart model consumes clean records.
+---
+
+In a layered dbt project, `stg_*` models perform source cleansing, type normalization, and derived duration fields without joining across entities.
+
+1. Build `stg_taxi_trips` over `nyc_yellow_taxi` filtering `vendor_id IN (1, 2)`, `fare_amount > 0`, `trip_distance > 0`, and `dropoff_at > pickup_at`.
+2. Impute `passenger_count_clean = COALESCE(passenger_count, 1)`, track `was_pax_imputed = (passenger_count IS NULL)`, and derive `trip_duration_min = DATE_DIFF('second', pickup_at, dropoff_at) / 60.0`.
+3. Aggregate by `(vendor_id, payment_type)` returning `vendor_id`, `payment_type`, `valid_trips`, `imputed_pax_trips`, `avg_passengers`, `avg_duration_min`, and `total_revenue` (all rounded to 2 decimals).
+
+Order by `vendor_id ASC, payment_type ASC`.

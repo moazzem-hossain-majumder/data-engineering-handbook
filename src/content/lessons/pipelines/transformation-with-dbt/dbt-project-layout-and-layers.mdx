@@ -1,0 +1,307 @@
+---
+title: dbt Project Layout and Layers
+description: Organize dbt projects cleanly with dbt_project.yml configurations, 1:1 staging views, intermediate transformations, and dimensional business marts.
+track: pipelines
+module: transformation-with-dbt
+moduleNumber: 10
+order: 1
+difficulty: beginner
+estimatedMinutes: 15
+prerequisites:
+  - sql-in-depth
+  - kimball-dimensional-modeling
+tags:
+  - dbt
+  - staging
+  - intermediate
+  - marts
+  - analytics-engineering
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+An analytics team starts putting every SQL query into one flat `models/` folder: `orders_clean.sql`, `orders_v2.sql`, `exec_dashboard_final.sql`. Within six months, 90 models exist with four incompatible definitions of net revenue, three models parse the same raw `nyc_yellow_taxi` timestamps slightly differently, and nobody dares rename a column because they cannot tell which models read raw tables vs. finished marts. Enforcing dbt's three-layer convention (`staging`, `intermediate`, `marts`) inside `dbt_project.yml` gives every SQL model one clear job and eliminates duplicated cleaning logic.
+
+## Core idea
+
+A well-structured dbt repository separates raw source normalization from business modeling across three explicit layers configured in `dbt_project.yml`:
+
+```yaml
+name: 'mobility_warehouse'
+version: '1.0.0'
+config-version: 2
+
+models:
+  mobility_warehouse:
+    staging:
+      +materialized: view
+      +schema: staging
+    intermediate:
+      +materialized: ephemeral
+    marts:
+      +materialized: table
+      +schema: analytics
+```
+
+Each layer obeys strict responsibilities and dependency rules:
+
+1. **Staging (`models/staging/<source>/stg_<source>__<entity>.sql`):** Clean 1:1 mirror of each raw source table (`source()`). Staging models rename cryptic columns (`pu_location_id` to `pickup_location_id`), cast types (`NUMERIC`, `TIMESTAMP`), convert units, and filter blatant technical garbage (such as negative taxi distances), yet **never join across different sources or aggregate business KPIs**. Materializing staging as `view` ensures zero extra storage cost and always reflects fresh raw loads.
+2. **Intermediate (`models/intermediate/<domain>/int_<entity>_<verb>.sql`):** Internal building blocks joining or reshaping multiple staging models (for instance, joining trips with taxi zones or computing customer RFM metrics) before final mart assembly. Often materialized as `ephemeral` (inlined CTEs) or internal `view`s so BI tools do not query unfinished helper tables directly.
+3. **Marts (`models/marts/<domain>/fct_*.sql`, `dim_*.sql`):** Wide, consumer-ready Kimball facts and dimensions built strictly from staging and intermediate `ref()` models, materialized as fast `table` or `incremental` datasets under the `analytics` schema.
+
+```mermaid
+flowchart LR
+  Raw["Raw Sources (source())"] -->|"1:1 rename, cast, cleanse"| Stg["Staging Views (stg_*)"]
+  Stg -->|"Domain joins & grain alignment"| Int["Intermediate (int_*)"]
+  Int -->|"Star schema KPIs"| Mart["Marts Tables (fct_*, dim_*)"]
+  Stg -->|"Direct clean dimension"| Mart
+```
+
+## Worked example
+
+First, run the exact compiled progression from `stg_taxi_trips` and `stg_taxi_zones` (1:1 staging cleanses) into a `mart_borough_metrics` table in DuckDB over `nyc_yellow_taxi` and `nyc_taxi_zones`:
+
+```sql
+WITH stg_trips AS (
+  SELECT
+    vendor_id,
+    pu_location_id,
+    pickup_at::DATE AS trip_date,
+    trip_distance,
+    total_amount
+  FROM nyc_yellow_taxi
+  WHERE trip_distance > 0
+    AND fare_amount > 0
+    AND dropoff_at >= pickup_at
+),
+stg_zones AS (
+  SELECT
+    location_id,
+    borough,
+    zone
+  FROM nyc_taxi_zones
+),
+mart_borough_metrics AS (
+  SELECT
+    z.borough,
+    COUNT(*) AS valid_trips,
+    ROUND(AVG(t.trip_distance), 2) AS avg_miles,
+    ROUND(SUM(t.total_amount), 2) AS gross_revenue
+  FROM stg_trips t
+  JOIN stg_zones z ON t.pu_location_id = z.location_id
+  GROUP BY z.borough
+)
+SELECT * FROM mart_borough_metrics
+ORDER BY gross_revenue DESC
+LIMIT 5;
+```
+
+DuckDB output:
+
+```text
+borough   | valid_trips | avg_miles | gross_revenue
+----------+-------------+-----------+--------------
+Manhattan |       34677 |      2.30 |     789642.33
+Queens    |        3490 |     12.90 |     252068.39
+Brooklyn  |         294 |      6.24 |      10123.92
+Unknown   |         121 |      3.47 |       3667.13
+Bronx     |          73 |      7.12 |       2563.09
+```
+
+Notice how `stg_trips` filters invalid rows (`trip_distance > 0`, `fare_amount > 0`, `dropoff_at >= pickup_at`) once in staging so every downstream mart receives uniform, non-negative trip facts without repeating `WHERE` clauses.
+
+Second, enforce dbt layer hygiene programmatically in Python by scanning a simplified project manifest to catch staging models calling `ref()` or downstream marts bypassing staging to read `source()` directly:
+
+```python
+models = {
+    "stg_taxi_trips": {"refs": [], "sources": ["raw_taxi.nyc_yellow_taxi"]},
+    "stg_taxi_zones": {"refs": [], "sources": ["raw_taxi.nyc_taxi_zones"]},
+    "int_borough_trips": {"refs": ["stg_taxi_trips", "stg_taxi_zones"], "sources": []},
+    "fct_borough_daily": {"refs": ["int_borough_trips"], "sources": []},
+    "dim_broken_mart": {"refs": [], "sources": ["raw_taxi.nyc_yellow_taxi"]},
+}
+
+violations = []
+for name, meta in models.items():
+    if name.startswith("stg_") and meta["refs"]:
+        violations.append(f"{name}: staging model should read source(), not ref()")
+    if name.startswith(("int_", "fct_", "dim_")) and meta["sources"]:
+        violations.append(f"{name}: downstream model bypasses staging to read source()")
+
+print("violations:", violations)
+```
+
+Python output:
+
+```text
+violations: ['dim_broken_mart: downstream model bypasses staging to read source()']
+```
+
+Catching `dim_broken_mart` in CI prevents marts from bypassing staging type casts and re-creating duplicate source-cleaning queries.
+
+## Common mistakes
+
+- **Joining multiple sources inside a `staging` model:** Symptom: when `stg_orders` joins `raw.customers`, every downstream model needing clean orders inherits a hidden customer join fan-out and cannot inspect unjoined orders cleanly. Fix: keep staging models strictly 1:1 with source tables (`one source table -> one stg_ model`), deferring joins to `intermediate` or `marts`.
+- **Allowing marts to read `source()` directly instead of `ref('stg_*')`:** Symptom: two marts apply different null-handling rules to `nyc_yellow_taxi`, causing executive dashboards and finance exports to report conflicting totals. Fix: route every raw table through a single staging view and enforce layer checks in CI (for example via `dbt-project-evaluator`).
+- **Materializing every staging model as a physical `table`:** Symptom: duplicating dozens of raw tables untouched into physical staging tables doubles warehouse storage and build time for no analytical gain. Fix: default `staging` to `+materialized: view` in `dbt_project.yml`, promoting heavy raw tables to `table` or `incremental` only when query latency demands it.
+- **Exposing `intermediate` models to BI tools:** Symptom: analysts build Looker or Tableau charts directly on `int_*` helper tables, freezing internal refactoring paths. Fix: materialize intermediate helpers as `ephemeral` or isolate them in a private schema hidden from BI service accounts.
+
+## Practice
+
+Author clean staging views, build an RFM customer mart, and run a local dbt Core + DuckDB warehouse project:
+
+- <a href={withBase('/problems/sql-109-dbt-staging-taxi-cleanse/')}>Build a Clean 1:1 dbt Staging Query for NYC Taxi Trips</a>: rename columns, cast dates, and isolate valid trip records cleanly.
+- <a href={withBase('/problems/sql-110-dbt-mart-customer-order-rfm/')}>Aggregate a Customer Order RFM Mart from Staged Retail Tables</a>: compute recency, frequency, and monetary metrics at customer
+  grain.
+- <a href={withBase('/labs/03-dbt-duckdb-warehouse/')}>Lab 03: End-to-End dbt Core and DuckDB Warehouse</a>: build staged, intermediate, and mart layers locally with real tests and docs.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="dbt-project-layout-layers"
+  questions={[
+    {
+      id: 'q1-staging-1to1',
+      prompt: 'Why should dbt staging models maintain a strict 1:1 relationship with raw source tables?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'dbt forbids JOIN statements in SQL.',
+          explanation: 'SQL joins are valid anywhere, yet keeping them out of staging keeps raw normalization modular.',
+        },
+        {
+          label: 'B',
+          text: 'A single staging model normalizes names, types, and null rules once per source table so every downstream mart shares identical clean building blocks.',
+          explanation: 'Centralizing 1:1 cleaning eliminates duplicated casting and prevents metric drift across marts.',
+        },
+        {
+          label: 'C',
+          text: 'Staging views cannot reference columns with underscores.',
+          explanation: 'Column naming style is unrestricted in SQL.',
+        },
+        {
+          label: 'D',
+          text: '1:1 models skip compilation.',
+          explanation: 'All dbt models compile cleanly through Jinja before execution.',
+        },
+      ],
+    },
+    {
+      id: 'q2-mart-reads-source',
+      prompt: "What problem arises when a mart model (fct_revenue) queries source() directly instead of ref('stg_orders')?",
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'DuckDB deletes the source table.',
+          explanation: 'SELECT queries never delete source tables.',
+        },
+        {
+          label: 'B',
+          text: 'dbt refuses to generate documentation.',
+          explanation: 'Docs still render, though lineage cleanliness degrades.',
+        },
+        {
+          label: 'C',
+          text: 'The mart bypasses centralized casting, renaming, and anomaly filtering, inviting inconsistent definitions across marts.',
+          explanation: 'Reading strictly from staging guarantees shared cleaning logic across all consumers.',
+        },
+        {
+          label: 'D',
+          text: 'Materialization switches automatically to ephemeral.',
+          explanation: 'Materialization follows model/project config, not source() usage.',
+        },
+      ],
+    },
+    {
+      id: 'q3-default-staging-mat',
+      prompt: 'Why is view the standard default materialization for staging models in dbt_project.yml?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Views avoid duplicating raw storage and always present the latest ingested rows with zero extra refresh latency.',
+          explanation: 'Lightweight column renames and casts execute quickly as views when queried by downstream tables.',
+        },
+        {
+          label: 'B',
+          text: 'Views execute faster than tables for 10-way historical aggregations.',
+          explanation: 'Heavy multi-way aggregations belong in materialized table marts, not unmaterialized views.',
+        },
+        {
+          label: 'C',
+          text: 'dbt prohibits materializing staging models as tables.',
+          explanation: 'Teams can override specific heavy staging models to table or incremental whenever needed.',
+        },
+        {
+          label: 'D',
+          text: 'Views skip SQL syntax checks.',
+          explanation: 'Database engines validate view SQL at creation time.',
+        },
+      ],
+    },
+    {
+      id: 'q4-intermediate-purpose',
+      prompt: 'Which task belongs in the dbt intermediate layer rather than staging or final BI marts?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Renaming raw column col_a to order_id.',
+          explanation: 'Basic 1:1 column renaming belongs in staging.',
+        },
+        {
+          label: 'B',
+          text: 'Declaring raw warehouse table freshness thresholds.',
+          explanation: 'Freshness checks belong on source() definitions in YAML.',
+        },
+        {
+          label: 'C',
+          text: 'Serving executive revenue tables directly to Looker.',
+          explanation: 'Executive BI serving tables belong in marts.',
+        },
+        {
+          label: 'D',
+          text: 'Multi-step internal joins, pivots, or grain reshaping shared across multiple downstream marts without exposing unfinished helper tables to BI.',
+          explanation: 'Intermediate models encapsulate complex shared logic cleanly between staging and marts.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (1:1 staging centralizes source normalization), 2-C (marts bypassing staging duplicate cleaning rules), 3-A (views
+    avoid storage duplication on lightweight staging), 4-D (intermediate models handle shared multi-source prep hidden from BI).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'dbt Labs: How We Structure Our dbt Projects',
+      url: 'https://docs.getdbt.com/best-practices/how-we-structure/1-guide-overview',
+      note: 'Canonical guide to staging, intermediate, and marts naming and folder architecture.',
+    },
+    {
+      title: 'dbt Labs: dbt_project.yml Reference',
+      url: 'https://docs.getdbt.com/reference/dbt_project.yml',
+      note: 'Configuring directory-level materializations, schemas, and project-wide defaults.',
+    },
+    {
+      title: 'dbt-labs/dbt-project-evaluator',
+      url: 'https://github.com/dbt-labs/dbt-project-evaluator',
+      note: 'Automated package that flags DAG anti-patterns such as marts querying sources directly.',
+    },
+  ]}
+/>

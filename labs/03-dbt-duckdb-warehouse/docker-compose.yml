@@ -1,0 +1,12 @@
+services:
+  dbt:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      DATA_DIR: /data
+      DUCKDB_PATH: /tmp/retail_warehouse.duckdb
+    volumes:
+      - ../../public/data:/data:ro
+      - ./:/app
+    working_dir: /app

@@ -1,0 +1,59 @@
+---
+title: 'Lab 04: PySpark Batch Job with a Skewed Join Fix'
+labNumber: 4
+module: batch-processing
+difficulty: advanced
+estimatedMinutes: 60
+prerequisites:
+  - spark-architecture-and-execution
+  - joins-and-broadcast-strategy
+  - diagnosing-and-fixing-data-skew
+folder: labs/04-pyspark-skewed-join
+stack:
+  - PySpark 3.5
+  - OpenJDK 17
+  - Parquet
+  - pytest
+  - Docker Compose
+summary: Reproduce a PySpark shuffle straggler caused by skewed pickup taxi keys, eliminate the hot partition with deterministic key salting and replicated dimensions, and verify output equivalence in pytest.
+lastReviewed: '2026-12-02'
+---
+
+## Goal
+
+Measure partition imbalance in a skewed PySpark join and apply deterministic two-phase key salting (`0..num_salts-1`) so every shuffle task receives balanced rows while returning exact borough revenue totals.
+
+## Architecture Overview
+
+1. **Skew reproduction (`starter/skew_join.py`)**: Disables AQE and broadcast joins on a heavily skewed taxi trip workload (`pu_location_id = 132` concentrated via synthetic multiplier + real sample) so Spark shuffles the hot key onto a single reducer partition.
+2. **Salted join (`solution/skew_join.py`)**: Appends a uniform salt integer `0..num_salts-1` to fact rows, replicates each dimension row across all `num_salts` buckets via `F.explode`, executes the salted shuffle join, and drops the salt in a second-stage borough reduction.
+3. **Verification (`tests/test_skew_join.py`)**: Confirms maximum single-partition row skew drops sharply after salting while per-borough `trip_count` and `gross_revenue` match the naive baseline exactly.
+
+## Workspace Layout
+
+```text
+labs/04-pyspark-skewed-join/
+  README.md
+  docker-compose.yml
+  Dockerfile
+  requirements.txt
+  starter/
+    skew_join.py
+  solution/
+    skew_join.py
+  tests/
+    test_skew_join.py
+```
+
+## Quick Start Commands
+
+```bash
+cd labs/04-pyspark-skewed-join
+docker compose run --rm spark pytest -q tests/test_skew_join.py
+docker compose down -v
+```
+
+## Acceptance Criteria
+
+- Peak rows routed to a single Spark shuffle partition drop substantially compared with the un-salted join.
+- Salted join revenue and trip counts match the naive baseline join identically for every NYC borough.

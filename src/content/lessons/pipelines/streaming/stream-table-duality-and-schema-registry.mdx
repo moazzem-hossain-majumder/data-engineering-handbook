@@ -1,0 +1,287 @@
+---
+title: Stream-Table Duality and Schema Registry
+description: Connect append-only event streams and materialized KTable state via stream-table duality, and enforce Avro/Protobuf compatibility rules in Schema Registry to block poisoned schemas.
+track: pipelines
+module: streaming
+moduleNumber: 13
+order: 7
+difficulty: intermediate
+estimatedMinutes: 20
+prerequisites:
+  - kafka-architecture-topics-and-partitions
+  - avro-and-row-interchange
+tags:
+  - stream-table-duality
+  - ktable
+  - schema-registry
+  - avro
+  - compatibility
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+An upstream microservice developer renames `amount_cents` to `amount` and changes `customer_id` from `INT` to `STRING` on Friday afternoon without notifying analytics. Their Kafka producer pushes JSON payloads happily, and within 30 seconds, three downstream Flink jobs and five warehouse ingestion pipelines crash with serialization exceptions, leaving malformed poison-pill messages wedged in every partition. Meanwhile, engineers struggle to combine live click streams with slowly changing customer metadata. Understanding **stream-table duality** and enforcing **Schema Registry compatibility checks** keeps streaming topologies resilient as schemas evolve.
+
+## Core idea
+
+Streams and relational tables are two sides of the exact same data coin:
+
+1. **Stream-Table Duality (`KStream` vs. `KTable`):**
+   - **Stream to Table:** A table is simply the **latest snapshot per primary key** obtained by folding a changelog stream from offset `0` to offset $N$. Updating `acct-1` twice appends two events to the stream, while the materialized **KTable** (or Iceberg/Postgres upsert table) reflects only the newest row (and deletes keys on tombstone `None` payloads).
+   - **Table to Stream:** Capturing every `INSERT`, `UPDATE`, and `DELETE` on a database table (Debezium CDC) emits a continuous **changelog stream**. Stream engines join fast event streams (`clicks`) against compacted reference tables (`KTable` of `customers`) locally inside RocksDB without hammering production OLTP databases per event!
+2. **Schema Registry Wire Format:** Sending raw JSON repeats `"customer_id":` and `"created_at":` field names across millions of records while providing zero producer-side schema enforcement. With **Confluent Schema Registry** (or AWS Glue / Redpanda Schema Registry) paired with **Avro** or **Protobuf**, producers register the schema once, receive a 4-byte integer `schema_id`, and prepend a compact 5-byte header (`0x00` magic byte + `schema_id`) before compact binary bytes. Consumers cache `schema_id -> schema` locally with negligible overhead.
+3. **Schema Compatibility Modes:** Schema Registry rejects incompatible producer changes _before_ a poisoned record ever enters Kafka:
+   - **`BACKWARD` (Most Common):** New consumer code (reading `v2`) can deserialize old records written with `v1`. Safe changes: **adding optional fields with defaults**, deleting fields. Unsafe: adding a new required field lacking a default, or changing a field's type!
+   - **`FORWARD`:** Old consumers (`v1`) can read new records (`v2`). Safe: adding fields (old readers ignore unknown fields), deleting optional fields that already had defaults.
+   - **`FULL`:** Simultaneously `BACKWARD` and `FORWARD` compatible (only add/delete fields that carry default values), which is essential when producers and consumers upgrade in arbitrary order. Append `_TRANSITIVE` to enforce compatibility against _all_ prior versions (`v1..vN`), not just `vN-1`.
+
+```mermaid
+flowchart LR
+  Prod["Producer Registers Schema v2"] -->|"Checks BACKWARD / FULL"| Reg["Schema Registry (Rejects Breaking Change)"]
+  Reg -->|"Returns schema_id = 42"| Kafka["Kafka Stream [0x00 | 42 | Binary Avro]"]
+  Kafka -->|"Fold Latest State per Key"| KTab["Materialized KTable / Warehouse Upsert"]
+```
+
+## Worked example
+
+First, materialize a `KTable`-style latest-state projection from the `github_events` changelog stream in DuckDB using `ARG_MAX` to fold all events per `actor_id` into their latest handle, event type, and cumulative event count:
+
+```sql
+SELECT
+  actor_id,
+  ARG_MAX(actor_login, created_at) AS latest_handle,
+  ARG_MAX(event_type, created_at) AS latest_event_type,
+  COUNT(*) AS total_events,
+  MAX(created_at) AS updated_at
+FROM github_events
+GROUP BY actor_id
+HAVING COUNT(*) >= 10
+ORDER BY total_events DESC, actor_id ASC
+LIMIT 6;
+```
+
+DuckDB output:
+
+```text
+actor_id  | latest_handle       | latest_event_type | total_events | updated_at
+----------+---------------------+-------------------+--------------+--------------------
+ 41898282 | github-actions[bot] | PushEvent         |         1788 | 2024-01-15 15:30:47
+156305854 | inse2233tto         | PushEvent         |         1366 | 2024-01-15 15:30:46
+156306159 | ion561sdag          | PushEvent         |         1220 | 2024-01-15 15:30:47
+ 49699333 | dependabot[bot]     | DeleteEvent       |          755 | 2024-01-15 15:30:45
+156349563 | akinotaxe653        | PushEvent         |          556 | 2024-01-15 15:30:47
+156306869 | aiccac              | PushEvent         |          320 | 2024-01-15 15:30:42
+```
+
+Instead of scanning `20,000` raw stream records repeatedly to ask "what is actor `49699333`'s latest action?", folding the stream into a `KTable` maintains one compact row per key (`DeleteEvent` at `15:30:45`).
+
+Next, implement a Schema Registry `BACKWARD` compatibility validator plus a stream-to-`KTable` changelog folder in pure Python:
+
+```python
+def check_backward_compatible(old_schema: dict[str, dict], new_schema: dict[str, dict]) -> tuple[bool, str]:
+    for field, meta in new_schema.items():
+        if field not in old_schema and not meta.get("has_default", False):
+            return False, f"New field '{field}' lacks default value"
+    for field, meta in old_schema.items():
+        if field in new_schema and new_schema[field]["type"] != meta["type"]:
+            return False, f"Field '{field}' changed type from {meta['type']} to {new_schema[field]['type']}"
+    return True, "BACKWARD compatible"
+
+
+v1 = {"order_id": {"type": "string", "has_default": False}, "amount": {"type": "double", "has_default": False}}
+v2_good = {**v1, "currency": {"type": "string", "has_default": True}}
+v2_bad = {**v1, "tenant_id": {"type": "string", "has_default": False}}
+
+print("v2_good:", check_backward_compatible(v1, v2_good))
+print("v2_bad:", check_backward_compatible(v1, v2_bad))
+
+changelog = [("k1", "v1"), ("k2", "v1"), ("k1", "v2"), ("k2", None)]
+ktable: dict[str, str] = {}
+for k, v in changelog:
+    if v is None:
+        ktable.pop(k, None)
+    else:
+        ktable[k] = v
+print("Materialized KTable:", ktable)
+```
+
+Python output:
+
+```text
+v2_good: (True, 'BACKWARD compatible')
+v2_bad: (False, "New field 'tenant_id' lacks default value")
+Materialized KTable: {'k1': 'v2'}
+```
+
+Key guarantees verified cleanly:
+
+- **Default values preserve `BACKWARD` reads:** When a `v2_good` consumer reads an older `v1` event lacking `currency`, the Avro reader supplies the registered default cleanly without throwing a `MissingField` crash.
+- **Blocking breaking writes upfront:** `v2_bad` introduces required `tenant_id` with `has_default=False`, so the producer fails immediately at registration rather than poisoning Kafka partitions.
+- **Tombstone synchronization:** Folding `("k2", None)` removes `k2` from `ktable`, keeping stream and table state mathematically identical.
+
+## Common mistakes
+
+- **Setting Schema Registry compatibility to `NONE` in production:** Symptom: producers push breaking type changes or renamed fields directly into Kafka, breaking every downstream consumer simultaneously. Fix: enforce `BACKWARD` or `FULL` compatibility (ideally `FULL_TRANSITIVE` on critical core domain topics) and gate schema updates in CI.
+- **Adding a new Avro field without a `default` under `BACKWARD` mode:** Symptom: new consumers crash when replaying older `v1` messages still retained in Kafka because `v1` lacks the new field. Fix: always declare `"type": ["null", "string"], "default": null` (or explicit primitive defaults) on newly added columns.
+- **Publishing un-registered JSON blobs without wire schema IDs:** Symptom: consumers guess types dynamically (`float` vs `int`), silently coercing `null` or dropping unknown fields while paying 3x to 5x bandwidth overhead on repeated field names. Fix: serialize structured events with Avro or Protobuf backed by Schema Registry.
+- **Joining a stream against an external OLTP API per message instead of a compacted `KTable`:** Symptom: 20,000 events/sec DDoS the customer microservice database and stall stream throughput. Fix: publish reference dimensions as compacted Kafka topics (CDC), materialize them locally as a `KTable`/RocksDB lookup, and perform zero-network local joins.
+
+## Practice
+
+Execute stateful stream-to-table upserts in DuckDB and practice deterministic key-based partitioning in these exercises:
+
+- <a href={withBase('/problems/sql-126-stream-table-upsert-repo-activity/')}>Stream-Table Upsert Merge for Repository State</a>: classify inserts, updates, and unchanged keys across incremental
+  repository deltas.
+- <a href={withBase('/problems/py-53-kafka-consistent-key-partitioner/')}>Partition Stream Messages by Deterministic Key Hashing</a>: ensure every key hashes consistently so compacted `KTable`
+  changelogs stay ordered.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="streaming-stream-table-schema-registry"
+  questions={[
+    {
+      id: 'q1-stream-table-duality',
+      prompt: 'How are an append-only Kafka changelog stream and a relational database table mathematically related?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Streams store strings while tables store numbers.',
+          explanation: 'Both carry arbitrary typed records; the distinction is append history vs latest keyed snapshot.',
+        },
+        {
+          label: 'B',
+          text: 'Folding a changelog stream to keep the latest state per primary key produces a Table, while emitting every insert/update/delete of a Table produces a Stream.',
+          explanation: 'Stream-table duality underpins CDC, KTable state stores, and warehouse MERGE pipelines.',
+        },
+        {
+          label: 'C',
+          text: 'Tables cannot emit changes.',
+          explanation: 'Debezium and database WAL logs turn table mutations directly into event streams.',
+        },
+        {
+          label: 'D',
+          text: 'Streams automatically overwrite older offsets in place.',
+          explanation: 'Streams append immutably; materialized tables/compaction collapse per-key history.',
+        },
+      ],
+    },
+    {
+      id: 'q2-backward-compat',
+      prompt: 'Under BACKWARD schema compatibility, what happens if a developer adds a brand-new required field loyalty_tier (string) WITHOUT a default value in v2?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Schema Registry accepts v2 and sets old records to 0.',
+          explanation: 'Without an explicit default value, Avro cannot materialize loyalty_tier when reading older v1 records.',
+        },
+        {
+          label: 'B',
+          text: 'Kafka deletes all v1 records automatically.',
+          explanation: 'Kafka keeps retained v1 records intact.',
+        },
+        {
+          label: 'C',
+          text: 'Schema Registry rejects v2 registration because a v2 consumer cannot deserialize older v1 messages lacking loyalty_tier.',
+          explanation: 'Adding fields under BACKWARD compatibility requires an explicit default value (such as null union with default null).',
+        },
+        {
+          label: 'D',
+          text: 'Only FORWARD mode forbids missing defaults.',
+          explanation: 'BACKWARD requires new consumers to read old data; lacking a default breaks that contract.',
+        },
+      ],
+    },
+    {
+      id: 'q3-wire-format',
+      prompt: 'Why does Avro/Protobuf with Schema Registry prepend a 5-byte header (magic byte + 4-byte schema_id) to every Kafka record instead of embedding the JSON schema?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'It eliminates repeating verbose field names and schema metadata on millions of messages while allowing consumers to cache exact reader/writer schemas by ID.',
+          explanation: 'Compact binary payloads plus schema_id lookups dramatically cut Kafka network, disk, and deserialization CPU overhead.',
+        },
+        {
+          label: 'B',
+          text: 'Kafka brokers refuse messages without 5-byte headers.',
+          explanation: 'Kafka stores raw byte arrays; the 5-byte framing is a Schema Registry convention.',
+        },
+        {
+          label: 'C',
+          text: 'It converts Avro into CSV internally.',
+          explanation: 'Payloads stay compact binary Avro or Protobuf.',
+        },
+        {
+          label: 'D',
+          text: 'It encrypts records with AES-256.',
+          explanation: 'The header encodes magic byte and integer schema_id, not encryption.',
+        },
+      ],
+    },
+    {
+      id: 'q4-ktable-enrichment',
+      prompt: 'Why is joining a live click stream against a compacted KTable inside Flink or Kafka Streams preferred over calling a REST API for each click?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'REST APIs cannot return JSON.',
+          explanation: 'REST returns JSON easily; the bottleneck is network latency, rate limits, and availability coupling.',
+        },
+        {
+          label: 'B',
+          text: 'KTables require zero disk or RAM.',
+          explanation: 'KTables use local RocksDB/memory state.',
+        },
+        {
+          label: 'C',
+          text: 'KTables bypass partition keys.',
+          explanation: 'Stream-table joins require co-partitioning on the join key.',
+        },
+        {
+          label: 'D',
+          text: 'Local RocksDB state lookups execute in microseconds with no external network hops and keep working even if the upstream service goes offline briefly.',
+          explanation: 'Co-partitioned local state stores turn expensive RPC enrichment into fast local lookups.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (stream-table duality maps changelog streams to latest keyed tables and back), 2-C (BACKWARD compatibility requires
+    defaults on newly added fields), 3-A (5-byte schema_id wire headers avoid repeating schemas per record), 4-D (local KTable RocksDB joins avoid slow, fragile external RPC calls).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Confluent: Streams and Tables (Apache Kafka Concepts)',
+      url: 'https://developer.confluent.io/courses/kafka-streams/streams-and-tables/',
+      note: 'Clear visual explanation of KStream, KTable, changelog topics, and stream-table duality.',
+    },
+    {
+      title: 'Confluent Schema Registry: Schema Evolution and Compatibility',
+      url: 'https://docs.confluent.io/platform/current/schema-registry/fundamentals/schema-evolution.html',
+      note: 'Reference matrix comparing BACKWARD, FORWARD, FULL, and TRANSITIVE compatibility modes.',
+    },
+    {
+      title: 'Martin Kleppmann: Turning the Database Inside Out',
+      url: 'https://www.confluent.io/blog/turning-the-database-inside-out-with-apache-samza/',
+      note: 'Seminal talk/article linking database write-ahead logs, CDC streams, and materialized views.',
+    },
+  ]}
+/>

@@ -1,0 +1,346 @@
+---
+title: Sources, Refs, and Exposures
+description: Wire dbt lineage end-to-end with source() freshness SLAs, ref() topological DAG resolution, and downstream BI exposures contracts.
+track: pipelines
+module: transformation-with-dbt
+moduleNumber: 10
+order: 2
+difficulty: beginner
+estimatedMinutes: 15
+prerequisites:
+  - dbt-project-layout-and-layers
+tags:
+  - dbt
+  - sources
+  - ref
+  - exposures
+  - freshness
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+An engineer hardcodes `FROM raw_prod.nyc_yellow_taxi` inside five staging models and points a Tableau dashboard directly at `analytics.mart_revenue`. Two things break on the same morning: dev tests accidentally read production tables instead of staging schemas, and when an engineer renames `mart_revenue` or pauses an ingestion extractor overnight, executives stare at stale numbers with zero automated warnings. In dbt, `source()`, `ref()`, and `exposures` stitch raw inputs, SQL models, and external BI dashboards into one explicit Directed Acyclic Graph (DAG) with automated freshness checks.
+
+## Core idea
+
+Three Jinja primitives link every node in a dbt lineage graph:
+
+1. **`source('source_name', 'table_name')`:** Declares raw upstream tables loaded by ingestion tools (dlt, Airbyte, Fivetran, CDC) inside YAML (`_sources.yml`). Attaching `loaded_at_field` plus `freshness` thresholds lets `dbt source freshness` measure exact warehouse staleness before transformation runs waste compute on stale inputs:
+
+```yaml
+version: 2
+
+sources:
+  - name: raw_taxi
+    schema: raw
+    freshness:
+      warn_after: { count: 12, period: hour }
+      error_after: { count: 48, period: hour }
+    loaded_at_field: pickup_at
+    tables:
+      - name: nyc_yellow_taxi
+
+exposures:
+  - name: executive_mobility_dashboard
+    type: dashboard
+    maturity: high
+    owner:
+      name: Analytics Team
+      email: analytics@example.com
+    depends_on:
+      - ref('fct_borough_daily')
+```
+
+2. **`ref('model_name')`:** Connects dbt models across layers (`staging -> intermediate -> marts`). Unlike hardcoded schema.table paths, `ref()` dynamically resolves target schemas per environment (`dev_alice` vs `prod_analytics`) and constructs dbt's dependency DAG so models execute strictly in **topological order** (`stg_customers` before `int_customer_orders` before `mart_rfm`) and graph selectors (`+model`, `model+`, `+model+`) slice targeted subgraphs cleanly.
+3. **`exposures`:** Register downstream dashboards, ML notebooks, and reverse-ETL syncs inside YAML. Adding `exposures` lets teams run `dbt run -s +exposure:executive_mobility_dashboard` or check impact before modifying an upstream mart column!
+
+```mermaid
+flowchart LR
+  Src["source('raw_taxi', 'nyc_yellow_taxi') (Freshness SLA)"] -->|"ref()"| Stg["stg_taxi_trips"]
+  Stg -->|"ref()"| Int["int_borough_trips"]
+  Int -->|"ref()"| Mart["fct_borough_daily"]
+  Mart -->|"depends_on"| Exp["exposure: executive_mobility_dashboard"]
+```
+
+## Worked example
+
+First, run a dbt-style `source freshness` SLA check in DuckDB comparing `MAX(pickup_at)` on `nyc_yellow_taxi` and `MAX(created_at)` on `github_events` against a `2024-02-01 06:00:00` pipeline trigger timestamp (`warn_after = 12h`, `error_after = 48h`):
+
+```sql
+WITH freshness_check AS (
+  SELECT
+    'raw_taxi.nyc_yellow_taxi' AS source_name,
+    MAX(pickup_at) AS max_loaded_at,
+    TIMESTAMP '2024-02-01 06:00:00' AS check_time,
+    12 AS warn_after_hours,
+    48 AS error_after_hours
+  FROM nyc_yellow_taxi
+  UNION ALL
+  SELECT
+    'raw_github.github_events' AS source_name,
+    MAX(created_at) AS max_loaded_at,
+    TIMESTAMP '2024-02-01 06:00:00' AS check_time,
+    12 AS warn_after_hours,
+    48 AS error_after_hours
+  FROM github_events
+)
+SELECT
+  source_name,
+  max_loaded_at,
+  DATE_DIFF('hour', max_loaded_at, check_time) AS lag_hours,
+  CASE
+    WHEN DATE_DIFF('hour', max_loaded_at, check_time) >= error_after_hours THEN 'ERROR'
+    WHEN DATE_DIFF('hour', max_loaded_at, check_time) >= warn_after_hours THEN 'WARN'
+    ELSE 'PASS'
+  END AS freshness_status
+FROM freshness_check
+ORDER BY lag_hours ASC;
+```
+
+DuckDB output:
+
+```text
+source_name              | max_loaded_at       | lag_hours | freshness_status
+-------------------------+---------------------+-----------+-----------------
+raw_taxi.nyc_yellow_taxi | 2024-01-31 23:59:43 |         7 | PASS
+raw_github.github_events | 2024-01-15 15:30:48 |       399 | ERROR
+```
+
+`raw_taxi.nyc_yellow_taxi` crosses `7` hour boundaries (~6 hours behind `06:00:00`) and reports `PASS`, while `raw_github.github_events` (`399` hours old) triggers `ERROR` before wasting warehouse compute on downstream builds.
+
+Second, implement dbt's `ref()` topological graph selector in pure Python using Kahn's algorithm with a min-heap to resolve `+model` (ancestors) and `model+` (descendants) deterministically:
+
+```python
+import heapq
+
+children_by_parent = {
+    "stg_customers": ["int_customer_orders", "mart_rfm"],
+    "stg_orders": ["int_customer_orders"],
+    "int_customer_orders": ["mart_rfm", "mart_churn"],
+    "mart_rfm": [],
+    "mart_churn": [],
+}
+
+
+def select_models(
+    adj: dict[str, list[str]],
+    target: str,
+    upstream: bool = False,
+    downstream: bool = False,
+) -> list[str]:
+    nodes = set(adj) | {c for cs in adj.values() for c in cs}
+    parents: dict[str, set[str]] = {n: set() for n in nodes}
+    for p, cs in adj.items():
+        for c in cs:
+            parents[c].add(p)
+
+    in_deg = {n: len(parents[n]) for n in nodes}
+    heap = [n for n, d in in_deg.items() if d == 0]
+    heapq.heapify(heap)
+    topo: list[str] = []
+    while heap:
+        cur = heapq.heappop(heap)
+        topo.append(cur)
+        for nxt in adj.get(cur, []):
+            in_deg[nxt] -= 1
+            if in_deg[nxt] == 0:
+                heapq.heappush(heap, nxt)
+
+    selected = {target}
+    if upstream:
+        stack = [target]
+        while stack:
+            for p in parents[stack.pop()]:
+                if p not in selected:
+                    selected.add(p)
+                    stack.append(p)
+    if downstream:
+        stack = [target]
+        while stack:
+            for c in adj.get(stack.pop(), []):
+                if c not in selected:
+                    selected.add(c)
+                    stack.append(c)
+
+    return [m for m in topo if m in selected]
+
+
+print("+int_customer_orders:", select_models(children_by_parent, "int_customer_orders", upstream=True))
+print("int_customer_orders+:", select_models(children_by_parent, "int_customer_orders", downstream=True))
+```
+
+Python output:
+
+```text
++int_customer_orders: ['stg_customers', 'stg_orders', 'int_customer_orders']
+int_customer_orders+: ['int_customer_orders', 'mart_churn', 'mart_rfm']
+```
+
+Notice how `+int_customer_orders` executes both parent staging models (`stg_customers`, `stg_orders`) before `int_customer_orders`, while `int_customer_orders+` refreshes both downstream marts safely.
+
+## Common mistakes
+
+- **Hardcoding raw table names (`FROM prod_db.raw.orders`) instead of `ref()` / `source()`:** Symptom: dbt loses lineage visibility, `dbt build --select +mart_rfm` misses upstream dependencies, and developer PR runs read or collide with production schemas. Fix: wrap every raw table in `source()` inside staging and link every downstream model strictly via `ref()`.
+- **Measuring `source freshness` against a column that never updates on empty loads, or forgetting `loaded_at_field`:** Symptom: an extractor crashes silently while `source freshness` is skipped or checks the wrong business date (`signup_date`), alerting false errors when no new users signed up overnight. Fix: point `loaded_at_field` at an ingestion timestamp (`_ingested_at` or reliably active `updated_at`) and pair quiet sources with heartbeat checks.
+- **Creating circular `ref()` dependencies between two models:** Symptom: `dbt parse` aborts immediately with a dependency cycle error (`model_a -> model_b -> model_a`). Fix: extract shared logic into an upstream intermediate model (`int_shared`) that both `model_a` and `model_b` reference.
+- **Omitting `exposures` for critical executive dashboards and reverse ETL feeds:** Symptom: an analytics engineer drops a column in `fct_orders` thinking zero SQL models depend on it, breaking the CEO revenue workbook in production. Fix: declare key BI assets and ML tables under `exposures` so `dbt ls -s +exposure:*` and dbt Docs show true end-to-end blast radius.
+
+## Practice
+
+Implement dbt graph selector algorithms, staging cleanse queries, and full source-to-exposure lineage locally:
+
+- <a href={withBase('/problems/py-42-dbt-dag-topological-selector/')}>Resolve dbt Graph Selectors in Topological Order</a>: parse `+model`, `model+`, and `+model+` graph operators and validate DAG
+  acyclicity.
+- <a href={withBase('/problems/sql-109-dbt-staging-taxi-cleanse/')}>Build a Clean 1:1 dbt Staging Query for NYC Taxi Trips</a>: stage raw taxi records cleanly ready for downstream `ref()` consumers.
+- <a href={withBase('/labs/03-dbt-duckdb-warehouse/')}>Lab 03: End-to-End dbt Core and DuckDB Warehouse</a>: configure `_sources.yml` freshness SLAs, `ref()` DAG chains, and BI `exposures`.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="dbt-sources-refs-exposures"
+  questions={[
+    {
+      id: 'q1-ref-benefits',
+      prompt: "What two critical capabilities break immediately if a dbt model queries FROM analytics.stg_orders directly instead of FROM {{ ref('stg_orders') }}?",
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'SQL SELECT statements stop supporting GROUP BY.',
+          explanation: 'SQL syntax still works, yet dbt loses graph and environment control.',
+        },
+        {
+          label: 'B',
+          text: 'dbt omits the edge from the execution DAG (breaking build ordering) and cannot dynamically redirect schemas between dev and prod environments.',
+          explanation: 'ref() establishes both topological execution order and environment-aware schema routing.',
+        },
+        {
+          label: 'C',
+          text: 'Parquet compression switches from Zstd to Snappy.',
+          explanation: 'Storage codecs depend on the warehouse engine, not ref().',
+        },
+        {
+          label: 'D',
+          text: 'Models can no longer run on DuckDB.',
+          explanation: 'Hardcoded schema references run in SQL, yet undermine dbt environment isolation and DAG tracking.',
+        },
+      ],
+    },
+    {
+      id: 'q2-source-freshness',
+      prompt: 'What does dbt source freshness evaluate using loaded_at_field, warn_after, and error_after?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Whether column names follow snake_case.',
+          explanation: 'Naming conventions are checked by linters/evaluators, not source freshness.',
+        },
+        {
+          label: 'B',
+          text: 'The file size of dbt_project.yml.',
+          explanation: 'Freshness checks query actual warehouse table timestamps.',
+        },
+        {
+          label: 'C',
+          text: 'The elapsed time between MAX(loaded_at_field) in the raw warehouse table and the current check timestamp against SLA thresholds.',
+          explanation: 'Running dbt source freshness catches stale upstream ingestion runs before downstream models rebuild.',
+        },
+        {
+          label: 'D',
+          text: 'Whether primary keys contain duplicate NULLs.',
+          explanation: 'Nullability and uniqueness are verified by data tests (not_null, unique).',
+        },
+      ],
+    },
+    {
+      id: 'q3-selector-syntax',
+      prompt: 'In dbt CLI graph selection, what models does dbt run --select +int_customer_orders execute?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'int_customer_orders and all of its upstream ancestor models in topological order.',
+          explanation: 'A leading + pulls all upstream ancestors; a trailing + pulls all downstream descendants.',
+        },
+        {
+          label: 'B',
+          text: 'Only models downstream of int_customer_orders.',
+          explanation: 'Downstream descendants require a trailing + (int_customer_orders+).',
+        },
+        {
+          label: 'C',
+          text: 'Every model in the repository alphabetically.',
+          explanation: 'Selectors restrict execution strictly to the targeted subgraph.',
+        },
+        {
+          label: 'D',
+          text: 'Only exposure YAML files without running SQL.',
+          explanation: 'Exposures are non-executable metadata nodes unless targeted with +exposure:* to run their upstream models.',
+        },
+      ],
+    },
+    {
+      id: 'q4-exposures-role',
+      prompt: 'Why do analytics engineering teams define dbt exposures in YAML?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'To store database passwords in Git.',
+          explanation: 'Credentials belong in profiles/secrets managers, never in exposures YAML.',
+        },
+        {
+          label: 'B',
+          text: 'To compile Python UDFs inside DuckDB.',
+          explanation: 'Exposures describe downstream consumers rather than SQL/UDF compilation.',
+        },
+        {
+          label: 'C',
+          text: 'To replace unit tests on staging tables.',
+          explanation: 'Exposures complement tests; they do not replace schema/singular tests.',
+        },
+        {
+          label: 'D',
+          text: 'To document downstream BI dashboards, ML models, or reverse-ETL syncs and run upstream lineage refreshes targeting +exposure:name.',
+          explanation: 'Exposures make downstream consumers visible in the DAG and guard against accidental breaking mart changes.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (ref tracks DAG ordering and dev/prod schemas), 2-C (source freshness checks MAX(loaded_at_field) lag), 3-A (+model
+    runs upstream ancestors plus model), 4-D (exposures document and select upstream lineage for BI/ML consumers).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'dbt Labs: Using Sources & Freshness',
+      url: 'https://docs.getdbt.com/docs/build/sources',
+      note: 'Configuring source() YAML declarations, loaded_at_field, and warn/error freshness SLAs.',
+    },
+    {
+      title: 'dbt Labs: Node Selection Syntax (+model, exposures)',
+      url: 'https://docs.getdbt.com/reference/node-selection/syntax',
+      note: 'Complete graph operator reference including +, @, tag:, source:, and exposure: selectors.',
+    },
+    {
+      title: 'dbt Labs: Defining Exposures',
+      url: 'https://docs.getdbt.com/docs/build/exposures',
+      note: 'Connecting BI dashboards, notebooks, and reverse-ETL pipelines into dbt Docs lineage.',
+    },
+  ]}
+/>

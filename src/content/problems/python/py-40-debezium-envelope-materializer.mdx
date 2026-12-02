@@ -1,0 +1,133 @@
+---
+id: py-40-debezium-envelope-materializer
+title: Materialize Debezium CDC Envelopes and Tombstones
+type: python
+difficulty: intermediate
+module: ingestion
+tags:
+  - debezium
+  - cdc
+  - tombstones
+  - ingestion
+prompt: Implement materialize_debezium_events(events, initial_state=None) to replay Debezium CDC envelopes (r, c, u, d with ts_ms) and Kafka tombstones (payload=None) into materialized key-to-record state.
+starterCode: |
+  def materialize_debezium_events(
+      events: list[dict[str, object]],
+      initial_state: dict[str, dict[str, object]] | None = None,
+  ) -> dict[str, dict[str, object]]:
+      # Unwrap Debezium payload envelopes (r/c/u/d) and tombstones (payload=None) with ts_ms staleness checks
+      raise NotImplementedError
+hints:
+  - 'Copy initial_state rows with dict(row) so caller state is never mutated, and track last_ts_ms per primary key.'
+  - 'When event["payload"] is None (Kafka tombstone), delete key with state.pop(key, None) without raising KeyError.'
+  - 'When payload is a dict, validate op in {"r", "c", "u", "d"} and non-negative int ts_ms; skip stale events where ts_ms < last_ts_ms[key].'
+solution: |
+  def materialize_debezium_events(
+      events: list[dict[str, object]],
+      initial_state: dict[str, dict[str, object]] | None = None,
+  ) -> dict[str, dict[str, object]]:
+      state: dict[str, dict[str, object]] = {
+          str(k): dict(v) for k, v in (initial_state or {}).items()
+      }
+      last_ts_by_key: dict[str, int] = {}
+
+      for event in events:
+          key = event.get("key")
+          if not isinstance(key, str) or not key:
+              raise ValueError(f"Invalid Debezium event key: {key!r}")
+
+          if "payload" not in event:
+              raise ValueError(f"Debezium event for key {key!r} missing 'payload'")
+
+          payload = event["payload"]
+          if payload is None:
+              state.pop(key, None)
+              continue
+
+          if not isinstance(payload, dict):
+              raise ValueError(f"Invalid Debezium payload for key {key!r}: {payload!r}")
+
+          op = payload.get("op")
+          ts_ms = payload.get("ts_ms")
+          if op not in {"r", "c", "u", "d"}:
+              raise ValueError(f"Unsupported Debezium op {op!r} for key {key!r}")
+          if isinstance(ts_ms, bool) or not isinstance(ts_ms, int) or ts_ms < 0:
+              raise ValueError(f"Invalid ts_ms {ts_ms!r} for key {key!r}")
+
+          after = payload.get("after")
+          if op in {"r", "c", "u"} and not isinstance(after, dict):
+              raise ValueError(f"Debezium op {op!r} for key {key!r} requires a dict 'after' payload")
+          if op == "d" and after is not None:
+              raise ValueError(f"Debezium delete op for key {key!r} must have after=None")
+
+          prev_ts = last_ts_by_key.get(key)
+          if prev_ts is not None and ts_ms < prev_ts:
+              continue
+          last_ts_by_key[key] = ts_ms
+
+          if op in {"r", "c", "u"}:
+              assert isinstance(after, dict)
+              state[key] = dict(after)
+          else:
+              state.pop(key, None)
+
+      return state
+tests: |
+  def test_replays_snapshot_creates_updates_deletes_and_tombstones():
+      events = [
+          {"key": "o1", "payload": {"op": "r", "ts_ms": 1000, "before": None, "after": {"status": "pending", "total": 20}}},
+          {"key": "o2", "payload": {"op": "c", "ts_ms": 1100, "before": None, "after": {"status": "paid", "total": 50}}},
+          {"key": "o1", "payload": {"op": "u", "ts_ms": 1200, "before": {"status": "pending", "total": 20}, "after": {"status": "shipped", "total": 20}}},
+          {"key": "o2", "payload": {"op": "d", "ts_ms": 1300, "before": {"status": "paid", "total": 50}, "after": None}},
+          {"key": "o2", "payload": None},
+          {"key": "o3", "payload": None},
+      ]
+      out = materialize_debezium_events(events)
+      assert out == {"o1": {"status": "shipped", "total": 20}}
+
+
+  def test_guards_stale_ts_ms_and_preserves_initial_state():
+      base = {"o1": {"status": "shipped"}}
+      events = [
+          {"key": "o1", "payload": {"op": "u", "ts_ms": 2000, "before": None, "after": {"status": "delivered"}}},
+          {"key": "o1", "payload": {"op": "u", "ts_ms": 1500, "before": None, "after": {"status": "stale_regression"}}},
+          {"key": "o2", "payload": {"op": "d", "ts_ms": 2100, "before": {"status": "new"}, "after": None}},
+          {"key": "o2", "payload": None},
+          {"key": "o2", "payload": {"op": "c", "ts_ms": 1800, "before": None, "after": {"status": "late_create"}}},
+          {"key": "o2", "payload": {"op": "c", "ts_ms": 2500, "before": None, "after": {"status": "recreated"}}},
+      ]
+      out = materialize_debezium_events(events, initial_state=base)
+      assert out == {"o1": {"status": "delivered"}, "o2": {"status": "recreated"}}
+      assert base == {"o1": {"status": "shipped"}}
+
+
+  def test_invalid_envelope_raises_value_error():
+      for bad in [
+          [{"key": "", "payload": None}],
+          [{"key": "o1"}],
+          [{"key": "o1", "payload": {"op": "x", "ts_ms": 100, "after": {}}}],
+          [{"key": "o1", "payload": {"op": "c", "ts_ms": 100, "after": None}}],
+          [{"key": "o1", "payload": {"op": "d", "ts_ms": 100, "after": {"x": 1}}}],
+      ]:
+          raised = False
+          try:
+              materialize_debezium_events(bad)
+          except ValueError:
+              raised = True
+          assert raised
+explanation: Unwrapping Debezium op envelopes while treating payload=None tombstones as idempotent deletes and checking per-key ts_ms prevents out-of-order replays from resurrecting deleted rows.
+---
+
+Implement `materialize_debezium_events(events: list[dict[str, object]], initial_state: dict[str, dict[str, object]] | None = None) -> dict[str, dict[str, object]]`.
+
+Requirements:
+
+- Do not mutate `initial_state` or input event dictionaries; start from copied row dicts.
+- Validate each event has a non-empty string `"key"` and a `"payload"` key (raising `ValueError` otherwise).
+- When `payload is None` (Kafka log-compaction tombstone), idempotently delete `"key"` from the materialized state (`state.pop(key, None)`).
+- When `payload` is a `dict`:
+  - Require `"op"` in `{"r", "c", "u", "d"}` and non-negative `int` `"ts_ms"` (excluding `bool`).
+  - Require `"after"` to be a `dict` for `"r"`, `"c"`, and `"u"`, and `None` for `"d"` (else raise `ValueError`).
+  - Guard against stale replays per key: if a prior non-tombstone event for `"key"` had a strictly higher `"ts_ms"`, skip the stale event.
+  - Otherwise record the new `"ts_ms"` for `"key"`, set `state[key] = dict(after)` for `"r"`/`"c"`/`"u"`, or remove `"key"` for `"d"`.
+- Return the materialized `dict[str, dict[str, object]]` mapping active primary keys to their current row state.

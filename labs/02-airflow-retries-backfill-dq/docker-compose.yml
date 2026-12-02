@@ -1,0 +1,16 @@
+services:
+  airflow:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      AIRFLOW__CORE__EXECUTOR: SequentialExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: sqlite:////tmp/airflow_lab.db
+      AIRFLOW__CORE__DAGS_FOLDER: /opt/airflow/lab/solution/dags
+      AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+      PARQUET_PATH: /data/nyc_yellow_taxi.parquet
+      PYTHONPATH: /opt/airflow/lab
+    volumes:
+      - ../../public/data/nyc_yellow_taxi.parquet:/data/nyc_yellow_taxi.parquet:ro
+      - ./:/opt/airflow/lab
+    working_dir: /opt/airflow/lab

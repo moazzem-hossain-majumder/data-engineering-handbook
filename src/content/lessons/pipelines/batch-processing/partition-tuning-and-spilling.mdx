@@ -1,0 +1,295 @@
+---
+title: Partition Tuning and Spilling
+description: Size Spark shuffle partitions to 128-256 MB, choose between repartition and coalesce safely, and stop executor memory spills and OOM errors.
+track: pipelines
+module: batch-processing
+moduleNumber: 11
+order: 5
+difficulty: intermediate
+estimatedMinutes: 20
+prerequisites:
+  - spark-dataframe-and-sql-api
+tags:
+  - partitions
+  - coalesce
+  - repartition
+  - spilling
+  - oom
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Apache Spark sets `spark.sql.shuffle.partitions` to `200` by default regardless of whether your job processes `80 MB` or `8 TB`. On `80 MB`, 200 shuffle partitions generate `400 KB` tasks and 200 tiny Parquet files that slow down downstream S3 listings for months. On `8 TB`, 200 partitions cram `40 GB` into every single task, saturating executor RAM, spilling gigabytes to scratch SSD, and eventually killing containers with `Exit Code 137` (`OOMKilled`). Sizing partitions around `128-256 MB` and picking `repartition()` versus `coalesce()` carefully keeps cluster CPU busy without overflowing memory.
+
+## Core idea
+
+A healthy Spark partition holds roughly **128 MB to 256 MB** of uncompressed in-memory data per task, while maintaining at least **2x to 3x as many partitions as total cluster CPU cores** so no cores sit idle on uneven tasks.
+
+Two Spark knobs control partition count across the lifecycle of a batch job:
+
+- **Input split sizing (`spark.sql.files.maxPartitionBytes`):** Defaults to `128 MB`, governing how Parquet row groups are bundled into Stage 0 reader tasks.
+- **Shuffle partition count (`spark.sql.shuffle.partitions`):** Governs how many partitions wide exchanges (`groupBy`, `join`, `orderBy`) produce when Adaptive Query Execution (AQE) coalescing is off or overridden. For a `256 GB` shuffle payload targeting `128 MB` partitions, set `spark.sql.shuffle.partitions = 2048`.
+
+When reshaping partitions explicitly in DataFrame code, **`repartition()`** and **`coalesce()`** behave very differently:
+
+- **`df.repartition(n)` / `df.repartition(n, "col")`:** Executes a **full network shuffle** (`Exchange`), distributing rows evenly across `n` partitions (round-robin without columns, hash-partitioned with columns). Use `repartition()` when **increasing** partitions or **rebalancing** skewed partitions before heavy compute.
+- **`df.coalesce(n)`:** Narrow transformation (`n < current`) that avoids a full network shuffle by merging adjacent partitions living on the same executor. **Critical catch:** because `coalesce()` has narrow dependency, calling `df.transform().coalesce(4).write.parquet(...)` pushes the `4`-partition cap _upstream_ into `transform()`, serializing expensive filters or UDFs onto only 4 tasks! Also, `coalesce()` never fixes skew because it simply glues existing imbalanced partitions together.
+
+```mermaid
+flowchart TD
+  Heap["Executor JVM Heap"] --> Reserved["Reserved (300 MB) + User Memory"]
+  Heap --> Unified["Unified Memory Pool (60% of Heap - 300 MB)"]
+  Unified --> Exec["Execution Memory (Shuffles, Sorts, Joins)"]
+  Unified --> Storage["Storage Memory (Cached DataFrames)"]
+  Exec -->|"When Execution + Storage exceed limit"| Spill["Spill Sorted Runs to Local SSD"]
+  Exec -->|"If non-spillable buffer or huge row exceeds heap"| OOM["JVM OOM / Container Exit 137"]
+```
+
+Spark divides unified executor memory dynamically between **Execution** (join hash maps, sort buffers, aggregations) and **Storage** (`.cache()` blocks). When Execution memory fills up, Spark serializes and **spills** in-memory hash/sort buffers to local SSD (`Spill (Memory)` -> `Spill (Disk)` in Spark UI). Spilling prevents immediate crashes at the cost of heavy disk I/O and CPU serialization; if a single non-spillable structure (a giant `collect_list`, an oversized Python worker, or a huge single row) exceeds container memory, the OS kernel triggers `OOMKilled` (`137`).
+
+```python
+# Illustrative PySpark code (do not run in local system Python without Spark)
+spark.conf.set("spark.sql.shuffle.partitions", "256")
+# Shrink 256 post-aggregation partitions to 8 output files safely without shuffling
+summary_df.coalesce(8).write.mode("overwrite").parquet("s3://lake/gold/daily_zone_kpis/")
+```
+
+## Worked example
+
+First, inspect Pareto view skew in `wikimedia_pageviews` with DuckDB: notice how a tiny fraction of hot pages holds a huge share of total traffic, demonstrating why partitioning naively on low-cardinality or skewed keys creates wildly uneven partition byte sizes:
+
+```sql
+WITH ranked_pages AS (
+  SELECT
+    project,
+    views,
+    ROW_NUMBER() OVER (PARTITION BY project ORDER BY views DESC) AS rn,
+    COUNT(*) OVER (PARTITION BY project) AS total_pages,
+    SUM(views) OVER (PARTITION BY project) AS project_views
+  FROM wikimedia_pageviews
+)
+SELECT
+  project,
+  MAX(total_pages) AS pages,
+  MAX(project_views) AS total_views,
+  SUM(views) FILTER (WHERE rn <= CEIL(total_pages * 0.01)) AS top_1pct_views,
+  ROUND(100.0 * SUM(views) FILTER (WHERE rn <= CEIL(total_pages * 0.01)) / MAX(project_views), 2) AS top_1pct_share_pct
+FROM ranked_pages
+GROUP BY project
+ORDER BY total_views DESC;
+```
+
+DuckDB output:
+
+```text
+project | pages | total_views | top_1pct_views | top_1pct_share_pct
+--------+-------+-------------+----------------+-------------------
+en.m    | 17762 |     2844429 |         595867 |              20.95
+en      |  7238 |     1165373 |         377145 |              32.36
+```
+
+Next, measure real on-disk Parquet vs. uncompressed Arrow memory ratios across three datasets in `public/data/`, and run a deterministic `128 MB` target partition planner selecting `coalesce`, `repartition`, or `keep`:
+
+```python
+import math
+import os
+import pyarrow.parquet as pq
+
+data_dir = os.environ.get("DATA_DIR", "public/data")
+for fname in ["nyc_yellow_taxi.parquet", "wikimedia_pageviews.parquet", "github_events.parquet"]:
+    path = os.path.join(data_dir, fname)
+    disk_b = os.path.getsize(path)
+    ram_b = pq.read_table(path).nbytes
+    print(f"{fname:28s} | disk={disk_b:7d} B | Arrow RAM={ram_b:8d} B | ratio={ram_b / disk_b:.2f}x")
+
+
+def plan_partitions(input_mb: int, current: int, target_mb: int = 128) -> dict[str, object]:
+    ideal = max(1, math.ceil(input_mb / target_mb))
+    op = "coalesce" if ideal < current else ("repartition" if ideal > current else "keep")
+    return {
+        "input_mb": input_mb,
+        "current": current,
+        "target": ideal,
+        "op": op,
+        "mb_per_part": round(input_mb / ideal, 1),
+    }
+
+
+for input_mb, current in [(512, 200), (10240, 10), (2048, 16)]:
+    print(plan_partitions(input_mb, current))
+```
+
+Python output:
+
+```text
+nyc_yellow_taxi.parquet      | disk= 654036 B | Arrow RAM= 3222395 B | ratio=4.93x
+wikimedia_pageviews.parquet  | disk= 257721 B | Arrow RAM= 1292663 B | ratio=5.02x
+github_events.parquet        | disk= 676347 B | Arrow RAM= 2468016 B | ratio=3.65x
+{'input_mb': 512, 'current': 200, 'target': 4, 'op': 'coalesce', 'mb_per_part': 128.0}
+{'input_mb': 10240, 'current': 10, 'target': 80, 'op': 'repartition', 'mb_per_part': 128.0}
+{'input_mb': 2048, 'current': 16, 'target': 16, 'op': 'keep', 'mb_per_part': 128.0}
+```
+
+Pay close attention to the `3.65x` to `5.02x` compression inflation factor: if you size `128 MB` partitions from _compressed_ Parquet S3 bytes instead of uncompressed in-memory volume, each executor task actually holds `500-650 MB` in memory buffers before accounting for JVM object overhead, pushing jobs straight into disk spill!
+
+## Common mistakes
+
+- **Using `df.coalesce(1).write.parquet(...)` directly after narrow transforms:** Symptom: the entire upstream map/filter stage drops down to 1 single task and runs 30x slower because `coalesce` fuses into the preceding stage. Fix: cache or run an aggregation first, or use `repartition(n)` when separating compute parallelism from output file count.
+- **Sizing partitions from compressed S3 Parquet size instead of uncompressed memory size:** Symptom: tasks spill gigabytes to disk because `250 MB` of Zstd Parquet inflates to `1.2 GB` in executor RAM. Fix: multiply compressed input bytes by 3x-5x (or check `Input Size` vs. `Shuffle Read` in Spark UI) when tuning partition counts.
+- **Leaving `spark.sql.shuffle.partitions = 200` on tiny or massive jobs:** Symptom: small jobs emit 200 100 KB files while 5 TB jobs crash executors with `OOMKilled` (exit 137). Fix: compute `ceil(uncompressed_mb / 128)` explicitly or enable Spark AQE dynamic coalescing.
+- **Ignoring `Spill (Memory)` and `Spill (Disk)` columns in Spark UI:** Symptom: pipelines finish slowly and randomly fail on slightly larger daily batches. Fix: increase partition count (`repartition`), drop unused wide columns early, and raise `spark.executor.memoryOverhead` if Python/off-heap buffers cause container OOMs.
+
+## Practice
+
+Apply partition sizing rules and inspect skewed Pareto concentrations across these exercises:
+
+- <a href={withBase('/problems/py-46-partition-size-coalesce-planner/')}>Plan Spark Partition Counts by Target Byte Size</a>: implement the `128 MB` target `coalesce` vs. `repartition` planner with
+  upper bounds.
+- <a href={withBase('/problems/sql-119-wikimedia-pareto-skew-concentration/')}>Measure Pareto Traffic Skew in Wikimedia Pageviews</a>: quantify top-page concentration and tail dominance using SQL
+  window shares.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="batch-partition-spilling"
+  questions={[
+    {
+      id: 'q1-coalesce-upstream',
+      prompt: 'Why can placing df.filter(...).withColumn(...).coalesce(2).write.parquet(...) hurt runtime dramatically?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'coalesce(2) executes a full network shuffle twice.',
+          explanation: 'coalesce() avoids a full shuffle; the bottleneck comes from limiting upstream parallelism.',
+        },
+        {
+          label: 'B',
+          text: 'coalesce(2) is a narrow dependency, so Spark executes the entire upstream filter and withColumn stage using only 2 tasks.',
+          explanation: 'Without an Exchange boundary, narrowing to 2 partitions throttles upstream narrow work onto 2 CPU cores.',
+        },
+        {
+          label: 'C',
+          text: 'coalesce() deletes half the rows in each partition.',
+          explanation: 'coalesce() preserves all rows while merging partitions.',
+        },
+        {
+          label: 'D',
+          text: 'coalesce() cannot write Parquet files.',
+          explanation: 'coalesce() is commonly used right before writing to reduce small output files.',
+        },
+      ],
+    },
+    {
+      id: 'q2-repartition-vs-coalesce',
+      prompt: 'You read 10 GB of data split across 8 large partitions and want 80 balanced partitions before an expensive computation. Which method should you call?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'df.repartition(80)',
+          explanation: 'Increasing partitions from 8 to 80 requires a full shuffle with repartition(80); coalesce(80) stays at 8.',
+        },
+        {
+          label: 'B',
+          text: 'df.coalesce(80)',
+          explanation: 'coalesce() can only decrease partition count; passing a larger number keeps 8 partitions.',
+        },
+        {
+          label: 'C',
+          text: 'df.cache()',
+          explanation: 'Caching stores partitions in memory/disk without changing partition count.',
+        },
+        {
+          label: 'D',
+          text: 'df.limit(80)',
+          explanation: 'limit(80) truncates the dataset to 80 rows.',
+        },
+      ],
+    },
+    {
+      id: 'q3-spill-meaning',
+      prompt: 'What does a high "Spill (Disk)" value in the Spark UI indicate during a Sort-Merge Join or aggregation?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Spark wrote the final output Parquet files successfully.',
+          explanation: 'Output writes appear under Output Bytes, not Spill (Disk).',
+        },
+        {
+          label: 'B',
+          text: 'Driver memory exceeded maxResultSize.',
+          explanation: 'Spill metrics measure executor task execution buffers.',
+        },
+        {
+          label: 'C',
+          text: 'Task Execution memory saturated, forcing Spark to serialize and flush intermediate sort/hash buffers to local executor SSDs.',
+          explanation: 'Spilling avoids immediate JVM OOM at the price of heavy disk I/O and serialization overhead; increasing partitions usually eliminates it.',
+        },
+        {
+          label: 'D',
+          text: 'Parquet zone maps pruned 100% of row groups.',
+          explanation: 'Zone-map pruning reduces Input Size rather than spilling execution buffers.',
+        },
+      ],
+    },
+    {
+      id: 'q4-compression-sizing',
+      prompt: 'If 1 GB of Zstd-compressed Parquet expands 4x in memory, roughly how many 128 MB uncompressed shuffle partitions should a full-table shuffle use?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: '2 partitions',
+          explanation: '2 partitions would force ~2 GB into each task.',
+        },
+        {
+          label: 'B',
+          text: '8 partitions (1024 MB / 128 MB)',
+          explanation: 'Using compressed disk size yields 512 MB uncompressed per partition.',
+        },
+        {
+          label: 'C',
+          text: '1 partition',
+          explanation: 'A single partition loses all cluster parallelism.',
+        },
+        {
+          label: 'D',
+          text: '32 partitions (4096 MB uncompressed / 128 MB per partition)',
+          explanation: 'Sizing off uncompressed in-memory size keeps each task near the 128 MB sweet spot.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (coalesce narrows upstream narrow stages), 2-A (use repartition to scale up partitions), 3-C (disk spill occurs when
+    Execution memory fills), 4-D (size partitions using uncompressed 4 GB volume = 32 partitions).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Apache Spark Documentation: Memory Management Overview',
+      url: 'https://spark.apache.org/docs/latest/tuning.html#memory-management-overview',
+      note: 'Detailed breakdown of Unified Memory, Execution vs. Storage regions, and memoryFraction settings.',
+    },
+    {
+      title: 'Apache Spark SQL Configuration: Shuffle & Partition Settings',
+      url: 'https://spark.apache.org/docs/latest/sql-performance-tuning.html#other-configuration-options',
+      note: 'Reference for spark.sql.shuffle.partitions, files.maxPartitionBytes, and advisory partition sizes.',
+    },
+  ]}
+/>

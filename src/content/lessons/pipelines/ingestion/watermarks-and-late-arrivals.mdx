@@ -1,0 +1,305 @@
+---
+title: Watermarks and Late Arrivals
+description: Distinguish event time from updated_at ingestion watermarks, size overlapping lookback windows, and deduplicate late-arriving revisions deterministically.
+track: pipelines
+module: ingestion
+moduleNumber: 9
+order: 5
+difficulty: intermediate
+estimatedMinutes: 20
+prerequisites:
+  - idempotency-and-backfills
+tags:
+  - watermarks
+  - late-arrivals
+  - lookback-window
+  - deduplication
+  - updated-at
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+An earthquake hits at `11:40:00Z`. USGS publishes an initial `automatic` magnitude `2.8` estimate at `11:43:00Z`, which your hourly ingestion job picks up before advancing its event-time watermark to `11:58:00Z`. Twenty-two minutes later, a seismologist reviews the waveform, revises the magnitude to `2.95`, and flips `status = 'reviewed'`. Because the quake's original `occurred_at` (`11:40:00Z`) sits strictly behind the stored `11:58:00Z` watermark, every future incremental run polling `WHERE occurred_at > last_watermark` skips the corrected revision permanently. Distinguishing event time from `updated_at` and sizing overlapping lookback windows stops late revisions from vanishing silently.
+
+## Core idea
+
+Every ingestion record carries up to three distinct timestamps, and confusing them causes subtle silent data loss:
+
+1. **Event time (`occurred_at`, `created_at`):** When the real-world event occurred. Immutable, yet unreliable as an incremental cursor whenever upstream records arrive out of order, sit in offline mobile buffers, or undergo post-event edits.
+2. **Modification time (`updated_at`):** When the source database row was last written or revised. Ideal for incremental polling when indexed, because late edits bump `updated_at` forward into the next polling window. However, long-running uncommitted transactions can still assign `updated_at` before commit visibility!
+3. **Ingestion time (`_ingested_at`):** When your pipeline extracted and landed the row into staging. Useful for partition pruning and lineage audits, never for business event ordering.
+
+```mermaid
+flowchart LR
+  WM["Committed Watermark (12:00Z)"] -->|"Subtract lookback (30m)"| Cutoff["Extract Cutoff (11:30Z)"]
+  Cutoff -->|"Fetch >= 11:30Z"| Overlap["Overlapping Batch (New + Revised Events)"]
+  Overlap -->|"ROW_NUMBER() BY id ORDER BY revision DESC"| Clean["Deduplicated Target State"]
+  Overlap -->|"MAX(updated_at) if non-empty"| NextWM["Advance Watermark Monotonically"]
+```
+
+To capture late-arriving rows and in-flight transaction gaps safely:
+
+- **Apply an overlapping lookback window:** Instead of querying strictly `> watermark`, compute `cutoff = watermark - timedelta(seconds=lookback_seconds)` and extract `>= cutoff`. Sizing `lookback_seconds` above your observed 99th-percentile transaction duration or upstream edit lag guarantees late updates are re-fetched cleanly.
+- **Deduplicate deterministically downstream:** Overlapping lookbacks intentionally re-extract unchanged boundary rows. Always follow lookback extraction with keyed `MERGE` upserts or SQL `ROW_NUMBER() OVER (PARTITION BY entity_id ORDER BY updated_at DESC, _ingested_at DESC) = 1` so re-read records collapse cleanly without inflating counts.
+- **Never regress watermarks:** If a lookback window returns only older records whose timestamps sit below `committed_watermark` (or returns an empty slice), keep `committed_watermark` unchanged.
+
+## Worked example
+
+First, simulate late earthquake revisions in DuckDB over `usgs_earthquakes`. Take the February `automatic` reports (`136` rows), simulate `58` late-arriving `reviewed` revisions (`magnitude >= 2.7` revised upward by `0.15`), and collapse both batches using `ROW_NUMBER()` so each earthquake ID keeps its newest revision:
+
+```sql
+WITH initial_extract AS (
+  SELECT id, occurred_at, magnitude, status, 1 AS batch_seq
+  FROM usgs_earthquakes
+  WHERE status = 'automatic'
+    AND occurred_at >= TIMESTAMP '2024-02-01 00:00:00'
+),
+late_revision AS (
+  SELECT
+    id,
+    occurred_at,
+    ROUND(magnitude + 0.15, 2) AS magnitude,
+    'reviewed' AS status,
+    2 AS batch_seq
+  FROM initial_extract
+  WHERE magnitude >= 2.7
+),
+all_ingest AS (
+  SELECT * FROM initial_extract
+  UNION ALL
+  SELECT * FROM late_revision
+),
+resolved AS (
+  SELECT *, ROW_NUMBER() OVER (PARTITION BY id ORDER BY batch_seq DESC) AS rn
+  FROM all_ingest
+)
+SELECT
+  COUNT(*) FILTER (WHERE rn = 1) AS final_quakes,
+  COUNT(*) FILTER (WHERE rn = 1 AND status = 'reviewed') AS revised_to_reviewed,
+  COUNT(*) FILTER (WHERE rn = 1 AND status = 'automatic') AS still_automatic,
+  ROUND(AVG(magnitude) FILTER (WHERE rn = 1), 2) AS avg_resolved_mag
+FROM resolved;
+```
+
+DuckDB output:
+
+```text
+final_quakes | revised_to_reviewed | still_automatic | avg_resolved_mag
+-------------+---------------------+-----------------+-----------------
+         136 |                  58 |              78 |             2.75
+```
+
+All `136` distinct events remain `136` rows (`0` duplicates), while the `58` events reaching `>= 2.7` cleanly adopt their late `reviewed` state.
+
+Second, implement a pure Python lookback extractor showing why filtering on `updated_at >= watermark - 30m` rescues a late revision (`q1`) whose original `occurred_at` (`11:40Z`) occurred before the `12:00Z` watermark:
+
+```python
+from datetime import datetime, timedelta
+
+
+def extract_with_lookback(
+    events: list[dict[str, str]],
+    watermark_iso: str,
+    lookback_minutes: int = 30,
+) -> tuple[list[str], str]:
+    wm = datetime.fromisoformat(watermark_iso.replace("Z", "+00:00"))
+    cutoff = wm - timedelta(minutes=lookback_minutes)
+    accepted = [
+        e
+        for e in events
+        if datetime.fromisoformat(e["updated_at"].replace("Z", "+00:00")) >= cutoff
+    ]
+    new_wm = max(
+        (datetime.fromisoformat(e["updated_at"].replace("Z", "+00:00")) for e in accepted),
+        default=wm,
+    )
+    new_wm = max(new_wm, wm)
+    return [e["id"] for e in accepted], new_wm.isoformat().replace("+00:00", "Z")
+
+
+events = [
+    {"id": "q1", "occurred_at": "2024-02-15T11:40:00Z", "updated_at": "2024-02-15T12:05:00Z"},
+    {"id": "q2", "occurred_at": "2024-02-15T11:10:00Z", "updated_at": "2024-02-15T11:20:00Z"},
+]
+print(extract_with_lookback(events, "2024-02-15T12:00:00Z", lookback_minutes=30))
+```
+
+Python output:
+
+```text
+(['q1'], '2024-02-15T12:05:00Z')
+```
+
+Key mechanics highlighted:
+
+- `cutoff = wm - timedelta(minutes=30)`: slides the extract fence back to `11:30Z`, capturing any delayed edits inside the lookback safety window.
+- `max(new_wm, wm)`: guarantees the stored watermark never steps backward even if a batch only picks up older lookback revisions below `wm`.
+
+## Common mistakes
+
+- **Using immutable `created_at` / `occurred_at` to extract mutable records:** Symptom: initial inserts arrive, yet status upgrades (`automatic` to `reviewed`, `pending` to `refunded`) never propagate into the warehouse. Fix: filter incremental pulls by `updated_at` (paired with lookback overlap) or switch to WAL CDC.
+- **Adding a lookback window without downstream deduplication:** Symptom: re-reading the last 2 hours on every hourly run triples row counts for events sitting inside the overlap band. Fix: pair every overlapping lookback extract with keyed `MERGE` upserts or `ROW_NUMBER()` deduplication.
+- **Allowing a lookback-only batch to overwrite the watermark backward:** Symptom: an hourly job catches one late record at `11:45Z` while `committed_watermark` was `12:00Z`, sets `watermark = 11:45Z`, and re-triggers wider overlaps on the next run. Fix: advance `committed_watermark = max(committed_watermark, batch_max_ts)`.
+- **Assuming lookback windows capture events delayed past the lookback horizon:** Symptom: mobile clients offline for 48 hours upload events that miss a 2-hour lookback window completely. Fix: match lookback duration to real upstream latency SLAs, or run a wider daily reconciliation sweep alongside frequent hourly syncs.
+
+## Practice
+
+Deduplicate late earthquake revisions, resolve overlapping API lookback windows, and enforce monotonic Python watermark advancement:
+
+- <a href={withBase('/problems/sql-106-late-arriving-quake-revisions/')}>Reconcile Late-Arriving Earthquake Revisions in DuckDB</a>: collapse automatic and reviewed seismic reports to the latest
+  authoritative state.
+- <a href={withBase('/problems/sql-108-api-dedup-overlapping-lookback-window/')}>Deduplicate Overlapping API Lookback Windows in SQL</a>: deduplicate boundary overlaps deterministically with window
+  functions.
+- <a href={withBase('/problems/py-38-watermark-state-checkpoint/')}>Advance Incremental Watermark Checkpoints Across Batches</a>: combine `lookback_seconds` filtering with monotonic checkpoint
+  updates.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="ingestion-watermarks-late-arrivals"
+  questions={[
+    {
+      id: 'q1-event-vs-updated',
+      prompt: 'Why does polling WHERE occurred_at > last_watermark miss post-event edits such as an earthquake changing from automatic to reviewed?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'DuckDB ignores TIMESTAMP comparisons on occurred_at.',
+          explanation: 'SQL filters timestamps accurately; the bug lies in immutable occurred_at values.',
+        },
+        {
+          label: 'B',
+          text: 'occurred_at stays fixed at the original event timestamp even when attributes are revised later, leaving edits behind the stored watermark.',
+          explanation: 'Tracking updated_at or using a generous lookback window with deduplication captures late revisions.',
+        },
+        {
+          label: 'C',
+          text: 'reviewed rows are deleted by SQL automatically.',
+          explanation: 'Edits remain in the source table with an updated modification timestamp.',
+        },
+        {
+          label: 'D',
+          text: 'Event timestamps are stored as booleans.',
+          explanation: 'occurred_at is a standard UTC TIMESTAMP column.',
+        },
+      ],
+    },
+    {
+      id: 'q2-lookback-pair',
+      prompt: 'What must always accompany an overlapping lookback window (extracting from watermark - lookback_seconds)?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Setting the watermark to None after every batch.',
+          explanation: 'Resetting the watermark causes unnecessary full-history reloads.',
+        },
+        {
+          label: 'B',
+          text: 'Dropping the primary key column in staging.',
+          explanation: 'Primary keys are needed to identify overlapping duplicates.',
+        },
+        {
+          label: 'C',
+          text: 'Downstream deduplication (MERGE upsert or ROW_NUMBER() ranking) so re-fetched records do not duplicate in target tables.',
+          explanation: 'Lookback overlaps intentionally re-read boundary rows; deduplication keeps final counts exact.',
+        },
+        {
+          label: 'D',
+          text: 'Disabling transactions.',
+          explanation: 'Atomic writes or staging swaps remain essential.',
+        },
+      ],
+    },
+    {
+      id: 'q3-monotonic-guard',
+      prompt: 'Suppose committed_watermark is 12:00Z, and a 30-minute lookback batch fetches only one late edit with updated_at = 11:50Z. What should the new committed_watermark be?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: '12:00Z, because committed watermarks must never regress backward.',
+          explanation: 'Keeping max(committed_watermark, batch_max_ts) prevents state regression.',
+        },
+        {
+          label: 'B',
+          text: '11:50Z, overwriting the 12:00Z checkpoint.',
+          explanation: 'Stepping backward causes repeated unnecessary re-extraction of already-committed intervals.',
+        },
+        {
+          label: 'C',
+          text: '11:30Z, matching the lookback cutoff.',
+          explanation: 'The lookback cutoff is a query filter, not the persisted high-water mark.',
+        },
+        {
+          label: 'D',
+          text: 'NULL until the next new record arrives.',
+          explanation: 'Setting state to NULL breaks incremental tracking.',
+        },
+      ],
+    },
+    {
+      id: 'q4-inflight-tx',
+      prompt: 'How can a record with updated_at = 14:59:58 be missed by a strict 15:00:00 poll even when using updated_at?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'SQL WHERE clauses round timestamps to whole hours.',
+          explanation: 'Timestamp filters compare down to microseconds.',
+        },
+        {
+          label: 'B',
+          text: 'Primary keys expire after two seconds.',
+          explanation: 'Primary keys do not expire.',
+        },
+        {
+          label: 'C',
+          text: 'UTC offsets reverse alphabetical sorting.',
+          explanation: 'Normalized UTC timestamps order consistently.',
+        },
+        {
+          label: 'D',
+          text: 'An in-flight database transaction assigns updated_at = 14:59:58 before committing at 15:00:04, making the row invisible to the 15:00:00 query.',
+          explanation: 'Adding a small lookback overlap (or tailing WAL commit order via CDC) prevents in-flight transaction blind spots.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (event time stays fixed across later revisions), 2-C (pair lookback overlaps with MERGE or ROW_NUMBER
+    deduplication), 3-A (never regress committed watermarks), 4-D (uncommitted in-flight transactions can assign timestamps earlier than commit visibility).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'dlt Documentation: Incremental Loading with Lag Tolerance',
+      url: 'https://dlthub.com/docs/general-usage/incremental-loading#using-lag-for-late-arriving-data',
+      note: 'Configuring lookback lag windows cleanly in Python incremental resources.',
+    },
+    {
+      title: 'Tyler Akidau: The World Beyond Batch (Streaming 101)',
+      url: 'https://www.oreilly.com/radar/the-world-beyond-batch-streaming-101/',
+      note: 'Foundational distinction between event time, processing time, and watermark completeness.',
+    },
+    {
+      title: 'PostgreSQL MVCC Visibility and Long-Running Transactions',
+      url: 'https://www.postgresql.org/docs/current/mvcc-intro.html',
+      note: 'Explains why uncommitted concurrent transactions remain invisible to snapshot polls until commit.',
+    },
+  ]}
+/>

@@ -1,0 +1,94 @@
+---
+id: py-49-dag-cycle-and-ready-tasks
+title: Detect DAG Cycles and Schedule Ready Tasks
+type: python
+difficulty: beginner
+module: orchestration
+tags:
+  - orchestration
+  - dag
+  - topological-sort
+prompt: Implement get_ready_tasks(dependencies, succeeded) to validate acyclicity in an orchestrator task graph and return sorted tasks whose upstream dependencies all succeeded.
+starterCode: |
+  def get_ready_tasks(
+      dependencies: dict[str, list[str]],
+      succeeded: set[str],
+  ) -> list[str]:
+      # Validate all upstream keys exist and no cycles exist (raise ValueError), then return sorted runnable tasks
+      raise NotImplementedError
+hints:
+  - 'Validate every upstream task referenced in dependencies is present as a key in dependencies.'
+  - 'Run Kahn topological sort or 3-color DFS to detect cycles and raise ValueError before evaluating readiness.'
+  - 'A task is ready when task not in succeeded and set(dependencies[task]).issubset(succeeded).'
+solution: |
+  def get_ready_tasks(
+      dependencies: dict[str, list[str]],
+      succeeded: set[str],
+  ) -> list[str]:
+      for task, upstreams in dependencies.items():
+          for up in upstreams:
+              if up not in dependencies:
+                  raise ValueError(f"Task {task!r} depends on unknown task {up!r}")
+
+      state: dict[str, int] = {}
+
+      def visit(node: str) -> None:
+          st = state.get(node, 0)
+          if st == 1:
+              raise ValueError(f"Cycle detected involving {node!r}")
+          if st == 2:
+              return
+          state[node] = 1
+          for up in dependencies[node]:
+              visit(up)
+          state[node] = 2
+
+      for node in dependencies:
+          if state.get(node, 0) == 0:
+              visit(node)
+
+      ready = [
+          task
+          for task, upstreams in dependencies.items()
+          if task not in succeeded and all(up in succeeded for up in upstreams)
+      ]
+      return sorted(ready)
+tests: |
+  def test_schedules_downstream_tasks_when_upstreams_succeed():
+      dag = {
+          "extract_orders": [],
+          "extract_customers": [],
+          "stage_orders": ["extract_orders"],
+          "build_mart": ["stage_orders", "extract_customers"],
+          "dq_gate": ["build_mart"],
+      }
+      assert get_ready_tasks(dag, set()) == ["extract_customers", "extract_orders"]
+      assert get_ready_tasks(dag, {"extract_orders"}) == ["extract_customers", "stage_orders"]
+      assert get_ready_tasks(dag, {"extract_orders", "extract_customers", "stage_orders"}) == ["build_mart"]
+
+
+  def test_rejects_cycles_and_missing_upstream_nodes():
+      cyclic = {"a": ["b"], "b": ["a"]}
+      raised_cycle = False
+      try:
+          get_ready_tasks(cyclic, set())
+      except ValueError:
+          raised_cycle = True
+      assert raised_cycle
+
+      missing = {"a": ["nonexistent"]}
+      raised_missing = False
+      try:
+          get_ready_tasks(missing, set())
+      except ValueError:
+          raised_missing = True
+      assert raised_missing
+explanation: Orchestrator schedulers reject cyclic or dangling graphs at parse time and trigger only tasks whose entire upstream parent set is marked succeeded.
+---
+
+Implement `get_ready_tasks(dependencies: dict[str, list[str]], succeeded: set[str]) -> list[str]`.
+
+Requirements:
+
+- Validate every upstream ID exists in `dependencies` and the graph is acyclic (raise `ValueError` otherwise).
+- Return all tasks not yet in `succeeded` whose `upstreams` are all present in `succeeded`, sorted alphabetically.

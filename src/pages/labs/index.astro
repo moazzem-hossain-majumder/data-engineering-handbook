@@ -1,23 +1,152 @@
 ---
+import { getCollection } from 'astro:content';
 import HandbookLayout from '../../layouts/HandbookLayout.astro';
+import { withBase } from '../../lib/paths';
+
+const labs = (await getCollection('labs')).sort((a, b) => a.data.labNumber - b.data.labNumber);
+
+const upcomingLabs = [
+  { number: 5, title: 'Kafka producer and consumer with windowed aggregation (Milestone 7)' },
+  {
+    number: 6,
+    title: 'Debezium Postgres CDC into an Iceberg or Delta lake folder (Milestone 7)',
+  },
+  { number: 7, title: 'Terraform S3 bucket and IAM role plan (Milestone 7)' },
+];
 ---
 
 <HandbookLayout title="Local Labs | Data Engineering Handbook">
-  <article class="prose" data-pagefind-body>
+  <article class="prose" data-pagefind-body data-pagefind-filter="type:lab">
     <h1>Local Hands-On Labs</h1>
     <p>
-      Topics that require multi-container networking, persistent databases, or cloud emulation run
-      locally with Docker Compose under <code>/labs</code>. Each lab ships with starter code,
-      infrastructure setup, and a verified solution.
+      Topics that require multi-container networking, persistent databases, or distributed engines
+      run locally with Docker Compose under <code>/labs</code>. Each lab ships with starter code,
+      infrastructure configuration, automated checks, and a verified solution.
     </p>
-    <ul>
-      <li>Postgres ingestion pipeline with Python (Milestone 6)</li>
-      <li>Airflow DAG with retries, backfill, and data quality checks (Milestone 6)</li>
-      <li>dbt project running locally on DuckDB (Milestone 6)</li>
-      <li>PySpark batch job with a skewed join fix (Milestone 6)</li>
-      <li>Kafka producer and consumer with windowed aggregation (Milestone 7)</li>
-      <li>Debezium Postgres CDC into an Iceberg or Delta lake folder (Milestone 7)</li>
-      <li>Terraform S3 bucket and IAM role plan (Milestone 7)</li>
-    </ul>
+
+    {labs.length > 0 && (
+      <section aria-label="Published local labs">
+        <h2>Available Labs</h2>
+        <div class="lab-grid">
+          {labs.map((lab) => {
+            const slug = lab.id.replace(/\.mdx?$/, '');
+            return (
+              <article class="lab-card">
+                <div class="lab-card__top">
+                  <span class="lab-card__num">
+                    Lab {String(lab.data.labNumber).padStart(2, '0')}
+                  </span>
+                  <span class="lab-card__diff">{lab.data.difficulty}</span>
+                </div>
+                <h3>
+                  <a href={withBase(`/labs/${slug}/`)}>{lab.data.title}</a>
+                </h3>
+                <p>{lab.data.summary}</p>
+                <p class="lab-card__meta">
+                  <code>{lab.data.folder}</code> · {lab.data.estimatedMinutes} min
+                </p>
+                <ul class="lab-card__stack" aria-label={`Stack for ${lab.data.title}`}>
+                  {lab.data.stack.map((tech) => (
+                    <li>{tech}</li>
+                  ))}
+                </ul>
+              </article>
+            );
+          })}
+        </div>
+      </section>
+    )}
+
+    <section aria-label="Upcoming local labs">
+      <h2>Upcoming in Milestone 7</h2>
+      <ul>
+        {upcomingLabs
+          .filter((item) => !labs.some((l) => l.data.labNumber === item.number))
+          .map((item) => (
+            <li>
+              Lab {String(item.number).padStart(2, '0')}: {item.title}
+            </li>
+          ))}
+      </ul>
+    </section>
   </article>
 </HandbookLayout>
+
+<style>
+  .lab-grid {
+    display: grid;
+    gap: var(--space-4);
+    margin: var(--space-4) 0 var(--space-6);
+  }
+
+  .lab-card {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    padding: var(--space-5);
+  }
+
+  .lab-card__top {
+    display: flex;
+    justify-content: space-between;
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+    margin-bottom: var(--space-2);
+  }
+
+  .lab-card__num {
+    font-family: var(--font-mono);
+    font-weight: 600;
+    color: var(--accent);
+  }
+
+  .lab-card__diff {
+    text-transform: capitalize;
+  }
+
+  .lab-card h3 {
+    margin: 0 0 var(--space-2);
+    font-size: var(--text-lg);
+  }
+
+  .lab-card h3 a {
+    color: var(--text-primary);
+    text-decoration: none;
+  }
+
+  .lab-card h3 a:hover {
+    color: var(--accent);
+    text-decoration: underline;
+  }
+
+  .lab-card p {
+    margin: 0 0 var(--space-3);
+    font-size: var(--text-sm);
+    color: var(--text-secondary);
+  }
+
+  .lab-card__meta {
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+  }
+
+  .lab-card__stack {
+    list-style: none;
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+    margin: 0;
+    padding: 0;
+  }
+
+  .lab-card__stack li {
+    margin: 0;
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    background: var(--bg-page);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    padding: 0.1rem 0.45rem;
+  }
+</style>

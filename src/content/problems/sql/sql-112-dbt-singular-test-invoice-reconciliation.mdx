@@ -1,0 +1,109 @@
+---
+id: sql-112-dbt-singular-test-invoice-reconciliation
+title: dbt Singular Test Invoice Reconciliation Audit
+type: sql
+difficulty: intermediate
+module: transformation-with-dbt
+tags:
+  - dbt
+  - testing
+  - reconciliation
+  - retail
+datasets:
+  - retail_orders
+  - retail_order_items
+prompt: 'Implement a dbt singular reconciliation audit comparing retail_orders.total against aggregated retail_order_items (SUM(unit_price * quantity)) at the invoice_id grain before summarizing by billing_country. Pre-aggregate retail_order_items by invoice_id, LEFT JOIN from retail_orders o, and mark is_reconciled = (ol.invoice_id IS NOT NULL AND ABS(o.total - COALESCE(ol.lines_total, 0.0)) <= 0.01). Aggregate by billing_country and return billing_country, invoices_checked (COUNT(*)), reconciled_invoices (COUNT(*) FILTER (WHERE is_reconciled)), failed_invoices (COUNT(*) FILTER (WHERE NOT is_reconciled)), header_total (ROUND(SUM(header_total), 2)), lines_total (ROUND(SUM(lines_total), 2)), and max_abs_variance (ROUND(MAX(abs_variance), 2)), ordered by header_total DESC, billing_country ASC.'
+starterCode: |
+  WITH order_lines AS (
+    SELECT
+      invoice_id,
+      SUM(unit_price * quantity) AS lines_total
+    FROM retail_order_items
+    GROUP BY invoice_id
+  )
+  SELECT
+    o.billing_country,
+    COUNT(*) AS invoices_checked,
+    ROUND(SUM(o.total), 2) AS header_total
+  FROM retail_orders o
+  LEFT JOIN order_lines ol
+    ON o.invoice_id = ol.invoice_id
+  -- Add reconciled_invoices, failed_invoices, lines_total, and max_abs_variance
+  GROUP BY o.billing_country;
+hints:
+  - 'In a reconciled CTE, compute COALESCE(ol.lines_total, 0.0) AS lines_total, ABS(o.total - COALESCE(ol.lines_total, 0.0)) AS abs_variance, and (ol.invoice_id IS NOT NULL AND ABS(o.total - COALESCE(ol.lines_total, 0.0)) <= 0.01) AS is_reconciled.'
+  - 'Aggregate by billing_country using COUNT(*) FILTER (WHERE is_reconciled) and COUNT(*) FILTER (WHERE NOT is_reconciled).'
+  - 'Order by header_total DESC, billing_country ASC.'
+expectedQuery: |
+  WITH order_lines AS (
+    SELECT
+      invoice_id,
+      SUM(unit_price * quantity) AS lines_total
+    FROM retail_order_items
+    GROUP BY invoice_id
+  ),
+  reconciled AS (
+    SELECT
+      o.invoice_id,
+      o.billing_country,
+      o.total AS header_total,
+      COALESCE(ol.lines_total, 0.0) AS lines_total,
+      ABS(o.total - COALESCE(ol.lines_total, 0.0)) AS abs_variance,
+      (ol.invoice_id IS NOT NULL AND ABS(o.total - COALESCE(ol.lines_total, 0.0)) <= 0.01) AS is_reconciled
+    FROM retail_orders o
+    LEFT JOIN order_lines ol
+      ON o.invoice_id = ol.invoice_id
+  )
+  SELECT
+    billing_country,
+    COUNT(*) AS invoices_checked,
+    COUNT(*) FILTER (WHERE is_reconciled) AS reconciled_invoices,
+    COUNT(*) FILTER (WHERE NOT is_reconciled) AS failed_invoices,
+    ROUND(SUM(header_total), 2) AS header_total,
+    ROUND(SUM(lines_total), 2) AS lines_total,
+    ROUND(MAX(abs_variance), 2) AS max_abs_variance
+  FROM reconciled
+  GROUP BY billing_country
+  ORDER BY header_total DESC, billing_country ASC;
+orderByMatters: true
+solution: |
+  WITH order_lines AS (
+    SELECT
+      invoice_id,
+      SUM(unit_price * quantity) AS lines_total
+    FROM retail_order_items
+    GROUP BY invoice_id
+  ),
+  reconciled AS (
+    SELECT
+      o.invoice_id,
+      o.billing_country,
+      o.total AS header_total,
+      COALESCE(ol.lines_total, 0.0) AS lines_total,
+      ABS(o.total - COALESCE(ol.lines_total, 0.0)) AS abs_variance,
+      (ol.invoice_id IS NOT NULL AND ABS(o.total - COALESCE(ol.lines_total, 0.0)) <= 0.01) AS is_reconciled
+    FROM retail_orders o
+    LEFT JOIN order_lines ol
+      ON o.invoice_id = ol.invoice_id
+  )
+  SELECT
+    billing_country,
+    COUNT(*) AS invoices_checked,
+    COUNT(*) FILTER (WHERE is_reconciled) AS reconciled_invoices,
+    COUNT(*) FILTER (WHERE NOT is_reconciled) AS failed_invoices,
+    ROUND(SUM(header_total), 2) AS header_total,
+    ROUND(SUM(lines_total), 2) AS lines_total,
+    ROUND(MAX(abs_variance), 2) AS max_abs_variance
+  FROM reconciled
+  GROUP BY billing_country
+  ORDER BY header_total DESC, billing_country ASC;
+explanation: Cross-table financial reconciliation tests verify that every order header matches the sum of its line items within rounding tolerance (0.01), catching orphaned headers, dropped lines, or pricing drift.
+---
+
+Singular dbt tests validate custom multi-table invariants such as invoice header totals matching summed line items (`unit_price * quantity`) within a penny tolerance (`0.01`).
+
+1. Pre-aggregate `retail_order_items` by `invoice_id` to compute `lines_total = SUM(unit_price * quantity)`.
+2. `LEFT JOIN` from `retail_orders o` and evaluate `is_reconciled = (ol.invoice_id IS NOT NULL AND ABS(o.total - COALESCE(ol.lines_total, 0.0)) <= 0.01)` and `abs_variance = ABS(o.total - COALESCE(ol.lines_total, 0.0))`.
+3. Roll up by `billing_country` returning `billing_country`, `invoices_checked`, `reconciled_invoices`, `failed_invoices`, `header_total`, `lines_total`, and `max_abs_variance` (all totals rounded to 2 decimals).
+
+Order by `header_total DESC, billing_country ASC`.

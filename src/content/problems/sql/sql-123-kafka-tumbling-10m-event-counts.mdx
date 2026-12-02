@@ -1,0 +1,67 @@
+---
+id: sql-123-kafka-tumbling-10m-event-counts
+title: Kafka 10-Minute Tumbling Window Event Counts
+type: sql
+difficulty: beginner
+module: streaming
+tags:
+  - streaming
+  - tumbling-window
+  - kafka
+  - github
+datasets:
+  - github_events
+prompt: "Aggregate github_events into non-overlapping 10-minute event-time tumbling windows using window_start = TIME_BUCKET(INTERVAL '10 minutes', created_at) and window_end = window_start + INTERVAL '10 minutes'. Return window_start, window_end, total_events (COUNT(*)), push_events (COUNT(*) FILTER (WHERE event_type = 'PushEvent')), pr_events (COUNT(*) FILTER (WHERE event_type = 'PullRequestEvent')), distinct_actors (COUNT(DISTINCT actor_id)), and total_commits (SUM(COALESCE(commit_count, 0))), ordered by window_start ASC."
+starterCode: |
+  SELECT
+    TIME_BUCKET(INTERVAL '10 minutes', created_at) AS window_start,
+    TIME_BUCKET(INTERVAL '10 minutes', created_at) + INTERVAL '10 minutes' AS window_end,
+    COUNT(*) AS total_events
+  FROM github_events
+  -- Add push_events, pr_events, distinct_actors, and total_commits
+  GROUP BY window_start;
+hints:
+  - "Use TIME_BUCKET(INTERVAL '10 minutes', created_at) to align every created_at timestamp to fixed 10-minute boundaries."
+  - 'Count PushEvent and PullRequestEvent rows via COUNT(*) FILTER (WHERE event_type = ...), and sum COALESCE(commit_count, 0) for total_commits.'
+  - 'Order by window_start ASC.'
+expectedQuery: |
+  SELECT
+    TIME_BUCKET(INTERVAL '10 minutes', created_at) AS window_start,
+    TIME_BUCKET(INTERVAL '10 minutes', created_at) + INTERVAL '10 minutes' AS window_end,
+    COUNT(*) AS total_events,
+    COUNT(*) FILTER (WHERE event_type = 'PushEvent') AS push_events,
+    COUNT(*) FILTER (WHERE event_type = 'PullRequestEvent') AS pr_events,
+    COUNT(DISTINCT actor_id) AS distinct_actors,
+    SUM(COALESCE(commit_count, 0)) AS total_commits
+  FROM github_events
+  GROUP BY window_start
+  ORDER BY window_start ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    TIME_BUCKET(INTERVAL '10 minutes', created_at) AS window_start,
+    TIME_BUCKET(INTERVAL '10 minutes', created_at) + INTERVAL '10 minutes' AS window_end,
+    COUNT(*) AS total_events,
+    COUNT(*) FILTER (WHERE event_type = 'PushEvent') AS push_events,
+    COUNT(*) FILTER (WHERE event_type = 'PullRequestEvent') AS pr_events,
+    COUNT(DISTINCT actor_id) AS distinct_actors,
+    SUM(COALESCE(commit_count, 0)) AS total_commits
+  FROM github_events
+  GROUP BY window_start
+  ORDER BY window_start ASC;
+explanation: Tumbling windows partition a continuous event stream into disjoint fixed-width [window_start, window_end) intervals using event time (created_at) rather than consumer arrival time.
+---
+
+**Tumbling windows** divide a stream into contiguous, non-overlapping fixed intervals (`[15:00, 15:10)`, `[15:10, 15:20)`, ...) keyed by event time (`created_at`).
+
+Align `github_events` using `TIME_BUCKET(INTERVAL '10 minutes', created_at)` and return:
+
+- `window_start`
+- `window_end`: `window_start + INTERVAL '10 minutes'`
+- `total_events`: `COUNT(*)`
+- `push_events`: `COUNT(*) FILTER (WHERE event_type = 'PushEvent')`
+- `pr_events`: `COUNT(*) FILTER (WHERE event_type = 'PullRequestEvent')`
+- `distinct_actors`: `COUNT(DISTINCT actor_id)`
+- `total_commits`: `SUM(COALESCE(commit_count, 0))`
+
+Order by `window_start ASC`.

@@ -1,0 +1,179 @@
+---
+id: py-38-watermark-state-checkpoint
+title: Advance Incremental Watermark Checkpoints Across Batches
+type: python
+difficulty: beginner
+module: ingestion
+tags:
+  - watermark
+  - incremental
+  - checkpoint
+  - ingestion
+prompt: Implement advance_watermark_batches(batches, initial_watermark=None, lookback_seconds=0) to extract eligible records per batch with lookback tolerance, skip empty batches, and advance the watermark monotonically without regression.
+starterCode: |
+  from datetime import datetime, timedelta, timezone
+
+
+  def advance_watermark_batches(
+      batches: list[list[dict[str, object]]],
+      initial_watermark: str | None = None,
+      lookback_seconds: int = 0,
+  ) -> dict[str, object]:
+      # Parse UTC timestamps, apply lookback cutoff, skip empty batches, and advance watermark monotonically
+      raise NotImplementedError
+hints:
+  - 'Normalize ISO timestamps ending in "Z" to "+00:00", parse with datetime.fromisoformat(), and convert naive or offset datetimes to timezone.utc.'
+  - 'When committed_dt is set, compute cutoff = committed_dt - timedelta(seconds=lookback_seconds); keep ts > cutoff when lookback_seconds == 0 else ts >= cutoff.'
+  - 'Only update committed_dt when a batch yields accepted records whose maximum timestamp exceeds committed_dt; never regress state on empty or late-only batches.'
+solution: |
+  from datetime import datetime, timedelta, timezone
+
+
+  def _parse_utc(raw: str) -> datetime:
+      cleaned = raw.strip()
+      if not cleaned:
+          raise ValueError("Timestamp string must not be empty")
+      if cleaned.endswith("Z"):
+          cleaned = cleaned[:-1] + "+00:00"
+      dt = datetime.fromisoformat(cleaned)
+      if dt.tzinfo is None:
+          dt = dt.replace(tzinfo=timezone.utc)
+      return dt.astimezone(timezone.utc)
+
+
+  def _format_utc(dt: datetime) -> str:
+      return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+  def advance_watermark_batches(
+      batches: list[list[dict[str, object]]],
+      initial_watermark: str | None = None,
+      lookback_seconds: int = 0,
+  ) -> dict[str, object]:
+      if isinstance(lookback_seconds, bool) or not isinstance(lookback_seconds, int) or lookback_seconds < 0:
+          raise ValueError(f"lookback_seconds must be a non-negative integer, got {lookback_seconds!r}")
+
+      committed_dt: datetime | None = (
+          _parse_utc(initial_watermark) if initial_watermark is not None else None
+      )
+      accepted_ids: list[str] = []
+      empty_batches_skipped = 0
+      checkpoints: list[str | None] = []
+
+      for batch in batches:
+          if not batch:
+              empty_batches_skipped += 1
+              checkpoints.append(_format_utc(committed_dt) if committed_dt is not None else None)
+              continue
+
+          cutoff: datetime | None = (
+              committed_dt - timedelta(seconds=lookback_seconds)
+              if committed_dt is not None
+              else None
+          )
+
+          batch_accepted: list[tuple[datetime, str]] = []
+          for record in batch:
+              rec_id = record.get("id")
+              if not isinstance(rec_id, str) or not rec_id:
+                  raise ValueError(f"Record missing non-empty string id: {record!r}")
+              rec_ts = _parse_utc(str(record["updated_at"]))
+
+              if cutoff is not None:
+                  if lookback_seconds == 0 and rec_ts <= cutoff:
+                      continue
+                  if lookback_seconds > 0 and rec_ts < cutoff:
+                      continue
+
+              batch_accepted.append((rec_ts, rec_id))
+
+          batch_accepted.sort(key=lambda item: (item[0], item[1]))
+          accepted_ids.extend(rec_id for _, rec_id in batch_accepted)
+
+          if batch_accepted:
+              batch_max_ts = max(ts for ts, _ in batch_accepted)
+              if committed_dt is None or batch_max_ts > committed_dt:
+                  committed_dt = batch_max_ts
+
+          checkpoints.append(_format_utc(committed_dt) if committed_dt is not None else None)
+
+      return {
+          "final_watermark": _format_utc(committed_dt) if committed_dt is not None else None,
+          "accepted_ids": accepted_ids,
+          "empty_batches_skipped": empty_batches_skipped,
+          "checkpoints": checkpoints,
+      }
+tests: |
+  def test_advances_watermark_across_batches_and_skips_empty():
+      batches = [
+          [],
+          [
+              {"id": "r2", "updated_at": "2026-11-28T10:05:00Z"},
+              {"id": "r1", "updated_at": "2026-11-28T10:02:00Z"},
+          ],
+          [],
+          [
+              {"id": "r_stale", "updated_at": "2026-11-28T10:01:00Z"},
+              {"id": "r3", "updated_at": "2026-11-28T10:08:00+00:00"},
+          ],
+      ]
+      res = advance_watermark_batches(batches, initial_watermark="2026-11-28T10:00:00Z")
+      assert res == {
+          "final_watermark": "2026-11-28T10:08:00Z",
+          "accepted_ids": ["r1", "r2", "r3"],
+          "empty_batches_skipped": 2,
+          "checkpoints": [
+              "2026-11-28T10:00:00Z",
+              "2026-11-28T10:05:00Z",
+              "2026-11-28T10:05:00Z",
+              "2026-11-28T10:08:00Z",
+          ],
+      }
+
+
+  def test_lookback_late_batch_does_not_regress_watermark():
+      batches = [
+          [{"id": "a", "updated_at": "2026-11-28T12:00:00Z"}],
+          [{"id": "late", "updated_at": "2026-11-28T11:57:00Z"}],
+          [{"id": "too_old", "updated_at": "2026-11-28T11:50:00Z"}],
+      ]
+      res = advance_watermark_batches(batches, initial_watermark=None, lookback_seconds=300)
+      assert res["accepted_ids"] == ["a", "late"]
+      assert res["final_watermark"] == "2026-11-28T12:00:00Z"
+      assert res["checkpoints"] == [
+          "2026-11-28T12:00:00Z",
+          "2026-11-28T12:00:00Z",
+          "2026-11-28T12:00:00Z",
+      ]
+
+
+  def test_rejects_negative_lookback_and_empty_start_stays_none():
+      res = advance_watermark_batches([[], []], initial_watermark=None)
+      assert res == {
+          "final_watermark": None,
+          "accepted_ids": [],
+          "empty_batches_skipped": 2,
+          "checkpoints": [None, None],
+      }
+
+      raised = False
+      try:
+          advance_watermark_batches([], lookback_seconds=-5)
+      except ValueError:
+          raised = True
+      assert raised
+explanation: Storing a canonical UTC watermark checkpoint and advancing it only when accepted records move forward prevents empty batches or lookback re-extractions from regressing pipeline state.
+---
+
+Implement `advance_watermark_batches(batches: list[list[dict[str, object]]], initial_watermark: str | None = None, lookback_seconds: int = 0) -> dict[str, object]`.
+
+Requirements:
+
+- Validate that `lookback_seconds` is a non-negative `int` (excluding `bool`) and every record has a non-empty string `"id"`, raising `ValueError` otherwise.
+- Parse `"updated_at"` and `initial_watermark` ISO-8601 strings into UTC `datetime` values (treating naive timestamps as UTC) and format output checkpoints as canonical UTC ISO strings ending in `"Z"`.
+- For each batch in order:
+  - If the batch is empty, increment `empty_batches_skipped`, leave the committed watermark unchanged, and record the current checkpoint.
+  - Otherwise, compute `cutoff = committed_watermark - timedelta(seconds=lookback_seconds)` when a committed watermark exists; retain records with `ts > cutoff` (`lookback_seconds == 0`) or `ts >= cutoff` (`lookback_seconds > 0`).
+  - Sort accepted records within the batch by `(parsed_ts, id)` and append their IDs to `accepted_ids`.
+  - Advance the committed watermark only if accepted records exist and their maximum timestamp is strictly greater than the current committed watermark.
+- Return a dict with `"final_watermark"`, `"accepted_ids"`, `"empty_batches_skipped"`, and `"checkpoints"` (one entry per input batch).

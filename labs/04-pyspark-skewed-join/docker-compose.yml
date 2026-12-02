@@ -1,0 +1,12 @@
+services:
+  spark:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      DATA_DIR: /data
+      PYSPARK_PYTHON: python3
+    volumes:
+      - ../../public/data:/data:ro
+      - ./:/app
+    working_dir: /app

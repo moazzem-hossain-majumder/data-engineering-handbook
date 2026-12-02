@@ -1,0 +1,82 @@
+---
+id: sql-114-dbt-intermediate-genre-pivot-mart
+title: dbt Intermediate Genre Revenue Pivot Mart
+type: sql
+difficulty: advanced
+module: transformation-with-dbt
+tags:
+  - dbt
+  - intermediate
+  - pivot
+  - retail
+datasets:
+  - retail_orders
+  - retail_order_items
+  - retail_tracks
+prompt: "Build a dbt mart pivoting annual retail revenue by top music genres from retail_order_items oi, retail_orders o, and retail_tracks t. Group by order_year = CAST(EXTRACT(YEAR FROM o.invoice_at) AS BIGINT) and return order_year, rock_revenue (genre_name = 'Rock'), latin_revenue ('Latin'), metal_revenue ('Metal'), alt_punk_revenue ('Alternative & Punk'), other_revenue (all remaining genres), total_revenue (SUM(oi.unit_price * oi.quantity)), and rock_share_pct (ROUND(100.0 * rock_raw / total_raw, 2)), rounding every revenue column to 2 decimal places, ordered by order_year ASC."
+starterCode: |
+  SELECT
+    CAST(EXTRACT(YEAR FROM o.invoice_at) AS BIGINT) AS order_year,
+    ROUND(SUM(oi.unit_price * oi.quantity), 2) AS total_revenue
+  FROM retail_order_items oi
+  JOIN retail_orders o
+    ON oi.invoice_id = o.invoice_id
+  JOIN retail_tracks t
+    ON oi.track_id = t.track_id
+  -- Add conditional sums for rock_revenue, latin_revenue, metal_revenue, alt_punk_revenue, other_revenue, and rock_share_pct
+  GROUP BY order_year;
+hints:
+  - "Use SUM(CASE WHEN t.genre_name = 'Rock' THEN oi.unit_price * oi.quantity ELSE 0.0 END) inside ROUND(..., 2) for each pivoted genre column."
+  - "Compute other_revenue using t.genre_name NOT IN ('Rock', 'Latin', 'Metal', 'Alternative & Punk')."
+  - 'Compute rock_share_pct using unrounded revenue expressions before ROUND(..., 2) and order by order_year ASC.'
+expectedQuery: |
+  SELECT
+    CAST(EXTRACT(YEAR FROM o.invoice_at) AS BIGINT) AS order_year,
+    ROUND(SUM(CASE WHEN t.genre_name = 'Rock' THEN oi.unit_price * oi.quantity ELSE 0.0 END), 2) AS rock_revenue,
+    ROUND(SUM(CASE WHEN t.genre_name = 'Latin' THEN oi.unit_price * oi.quantity ELSE 0.0 END), 2) AS latin_revenue,
+    ROUND(SUM(CASE WHEN t.genre_name = 'Metal' THEN oi.unit_price * oi.quantity ELSE 0.0 END), 2) AS metal_revenue,
+    ROUND(SUM(CASE WHEN t.genre_name = 'Alternative & Punk' THEN oi.unit_price * oi.quantity ELSE 0.0 END), 2) AS alt_punk_revenue,
+    ROUND(SUM(CASE WHEN t.genre_name NOT IN ('Rock', 'Latin', 'Metal', 'Alternative & Punk') THEN oi.unit_price * oi.quantity ELSE 0.0 END), 2) AS other_revenue,
+    ROUND(SUM(oi.unit_price * oi.quantity), 2) AS total_revenue,
+    ROUND(100.0 * SUM(CASE WHEN t.genre_name = 'Rock' THEN oi.unit_price * oi.quantity ELSE 0.0 END) / SUM(oi.unit_price * oi.quantity), 2) AS rock_share_pct
+  FROM retail_order_items oi
+  JOIN retail_orders o
+    ON oi.invoice_id = o.invoice_id
+  JOIN retail_tracks t
+    ON oi.track_id = t.track_id
+  GROUP BY order_year
+  ORDER BY order_year ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    CAST(EXTRACT(YEAR FROM o.invoice_at) AS BIGINT) AS order_year,
+    ROUND(SUM(CASE WHEN t.genre_name = 'Rock' THEN oi.unit_price * oi.quantity ELSE 0.0 END), 2) AS rock_revenue,
+    ROUND(SUM(CASE WHEN t.genre_name = 'Latin' THEN oi.unit_price * oi.quantity ELSE 0.0 END), 2) AS latin_revenue,
+    ROUND(SUM(CASE WHEN t.genre_name = 'Metal' THEN oi.unit_price * oi.quantity ELSE 0.0 END), 2) AS metal_revenue,
+    ROUND(SUM(CASE WHEN t.genre_name = 'Alternative & Punk' THEN oi.unit_price * oi.quantity ELSE 0.0 END), 2) AS alt_punk_revenue,
+    ROUND(SUM(CASE WHEN t.genre_name NOT IN ('Rock', 'Latin', 'Metal', 'Alternative & Punk') THEN oi.unit_price * oi.quantity ELSE 0.0 END), 2) AS other_revenue,
+    ROUND(SUM(oi.unit_price * oi.quantity), 2) AS total_revenue,
+    ROUND(100.0 * SUM(CASE WHEN t.genre_name = 'Rock' THEN oi.unit_price * oi.quantity ELSE 0.0 END) / SUM(oi.unit_price * oi.quantity), 2) AS rock_share_pct
+  FROM retail_order_items oi
+  JOIN retail_orders o
+    ON oi.invoice_id = o.invoice_id
+  JOIN retail_tracks t
+    ON oi.track_id = t.track_id
+  GROUP BY order_year
+  ORDER BY order_year ASC;
+explanation: Pivoting major product categories into wide mart columns (mirroring dbt_utils.pivot) enables instant executive year-over-year mix comparisons without forcing BI tools to pivot dynamically at query time.
+---
+
+Analytics engineers often model `dbt_utils.pivot`-style wide marts by rolling normalized line items into fixed category columns per time grain.
+
+Join `retail_order_items oi`, `retail_orders o`, and `retail_tracks t`, grouping by `order_year = CAST(EXTRACT(YEAR FROM o.invoice_at) AS BIGINT)`:
+
+- `rock_revenue` (`genre_name = 'Rock'`)
+- `latin_revenue` (`genre_name = 'Latin'`)
+- `metal_revenue` (`genre_name = 'Metal'`)
+- `alt_punk_revenue` (`genre_name = 'Alternative & Punk'`)
+- `other_revenue` (all other genres)
+- `total_revenue` (`SUM(oi.unit_price * oi.quantity)`)
+- `rock_share_pct` (`ROUND(100.0 * rock_raw / total_raw, 2)`)
+
+Round all revenue amounts to 2 decimals and order by `order_year ASC`.

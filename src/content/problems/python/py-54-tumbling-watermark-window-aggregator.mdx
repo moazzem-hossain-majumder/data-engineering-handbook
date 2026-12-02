@@ -1,0 +1,100 @@
+---
+id: py-54-tumbling-watermark-window-aggregator
+title: Route Tumbling Event Windows with Bounded Watermarks
+type: python
+difficulty: intermediate
+module: streaming
+tags:
+  - streaming
+  - watermarks
+  - windowing
+prompt: Implement aggregate_tumbling_windows(events, window_seconds, max_lateness_seconds) to advance event-time watermarks monotonically, accumulate per-window sums, and route events past allowed lateness to a dead-letter count.
+starterCode: |
+  def aggregate_tumbling_windows(
+      events: list[tuple[int, float]],
+      window_seconds: int,
+      max_lateness_seconds: int,
+  ) -> dict[str, object]:
+      # Advance watermark = max(watermark, ts - max_lateness_seconds); drop events whose window_end <= watermark
+      raise NotImplementedError
+hints:
+  - 'For event timestamp ts, compute window_start = (ts // window_seconds) * window_seconds and window_end = window_start + window_seconds.'
+  - 'Before advancing the watermark with the current event (or check ts < watermark? Use standard rule: drop late event if ts < watermark; otherwise include in window and update watermark = max(watermark, ts - max_lateness_seconds)).'
+  - 'Return {"windows": [{"window_start": ws, "window_end": ws + window_seconds, "count": cnt, "total": round(tot, 2)} ...], "late_dropped": dropped, "final_watermark": watermark} sorted by window_start.'
+solution: |
+  def aggregate_tumbling_windows(
+      events: list[tuple[int, float]],
+      window_seconds: int,
+      max_lateness_seconds: int,
+  ) -> dict[str, object]:
+      if window_seconds < 1 or max_lateness_seconds < 0:
+          raise ValueError("window_seconds must be >= 1 and max_lateness_seconds >= 0")
+
+      watermark: int | None = None
+      buckets: dict[int, list[float | int]] = {}
+      late_dropped = 0
+
+      for ts, val in events:
+          if watermark is not None and ts < watermark:
+              late_dropped += 1
+              continue
+
+          candidate_wm = ts - max_lateness_seconds
+          watermark = candidate_wm if watermark is None else max(watermark, candidate_wm)
+
+          ws = (ts // window_seconds) * window_seconds
+          if ws not in buckets:
+              buckets[ws] = [0, 0.0]
+          buckets[ws][0] = int(buckets[ws][0]) + 1
+          buckets[ws][1] = float(buckets[ws][1]) + float(val)
+
+      windows = [
+          {
+              "window_start": ws,
+              "window_end": ws + window_seconds,
+              "count": int(cnt),
+              "total": round(float(tot), 2),
+          }
+          for ws, (cnt, tot) in sorted(buckets.items())
+      ]
+      return {
+          "windows": windows,
+          "late_dropped": late_dropped,
+          "final_watermark": watermark,
+      }
+tests: |
+  def test_accepts_bounded_out_of_order_and_drops_too_late():
+      events = [
+          (105, 10.0),  # wm -> 95
+          (130, 5.0),   # wm -> 120 (allows ts >= 120)
+          (122, 7.5),   # delayed by 8s, still >= wm 120 -> accepted in [120, 180)
+          (118, 99.0),  # delayed below wm 120 -> dropped
+          (185, 3.0),   # wm -> 175
+      ]
+      res = aggregate_tumbling_windows(events, window_seconds=60, max_lateness_seconds=10)
+      assert res["late_dropped"] == 1
+      assert res["final_watermark"] == 175
+      assert res["windows"] == [
+          {"window_start": 60, "window_end": 120, "count": 1, "total": 10.0},
+          {"window_start": 120, "window_end": 180, "count": 2, "total": 12.5},
+          {"window_start": 180, "window_end": 240, "count": 1, "total": 3.0},
+      ]
+
+
+  def test_empty_stream_returns_zero_windows():
+      assert aggregate_tumbling_windows([], window_seconds=60, max_lateness_seconds=5) == {
+          "windows": [],
+          "late_dropped": 0,
+          "final_watermark": None,
+      }
+explanation: Bounded-out-of-orderness watermarks tolerate jitter up to max_lateness_seconds while discarding unboundedly late records instead of pinning window state forever.
+---
+
+Implement `aggregate_tumbling_windows(events: list[tuple[int, float]], window_seconds: int, max_lateness_seconds: int) -> dict[str, object]`.
+
+Requirements:
+
+- Validate `window_seconds >= 1` and `max_lateness_seconds >= 0`.
+- Process `(event_ts, amount)` pairs sequentially: if `watermark is not None and event_ts < watermark`, increment `late_dropped` and skip the record.
+- Otherwise update `watermark = max(watermark, event_ts - max_lateness_seconds)` and accumulate into tumbling window `[(ts // window_seconds) * window_seconds, window_start + window_seconds)`.
+- Return `{"windows": sorted list, "late_dropped": int, "final_watermark": int | None}`.

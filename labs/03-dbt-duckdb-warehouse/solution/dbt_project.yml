@@ -1,0 +1,20 @@
+name: 'retail_warehouse'
+version: '1.0.0'
+config-version: 2
+
+profile: 'retail_duckdb'
+
+model-paths: ['models']
+snapshot-paths: ['snapshots']
+test-paths: ['tests']
+
+clean-targets:
+  - 'target'
+  - 'dbt_packages'
+
+models:
+  retail_warehouse:
+    staging:
+      +materialized: view
+    marts:
+      +materialized: table

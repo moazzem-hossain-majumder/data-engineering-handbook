@@ -1,0 +1,305 @@
+---
+title: Spark Architecture and Execution Model
+description: Trace how Spark driver programs, executors, Catalyst physical plans, narrow transformations, and wide shuffle boundaries compile into stages and tasks.
+track: pipelines
+module: batch-processing
+moduleNumber: 11
+order: 1
+difficulty: beginner
+estimatedMinutes: 20
+prerequisites:
+  - python-for-data
+  - parquet-and-orc-columnar-internals
+tags:
+  - spark
+  - catalyst
+  - stages
+  - tasks
+  - shuffle
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+A 200 GB Parquet aggregation job takes 40 minutes and fails with an executor out-of-memory error even though the final output is only 12 KB. Without understanding how Apache Spark translates your DataFrame chain into a **Driver** plan, **Executors**, **Stages**, and **Tasks**, every query looks like an opaque black box. Once you read the Catalyst physical plan and spot where narrow pipelines break at wide shuffle boundaries, you can shrink I/O, isolate bottlenecks, and predict cluster resource usage before a single job runs.
+
+## Core idea
+
+A Spark application splits orchestration from distributed data processing across two distinct JVM roles coordinated by a cluster manager (Kubernetes, YARN, or Databricks):
+
+- **Driver:** Holds your `SparkSession`, constructs the logical DAG of transformations, invokes the **Catalyst optimizer** and **Tungsten** whole-stage code generator, schedules tasks onto executors, and receives small aggregated results (such as `.collect()` or broadcast lookup tables).
+- **Executors:** Long-lived worker processes with dedicated CPU cores (task slots) and memory pools. Executors read Parquet splits from object storage, run serialized tasks in parallel, spill intermediate sort buffers to local disk when memory fills, and exchange shuffle blocks across the network.
+
+Between your Python code and executor CPU cores, **Catalyst** compiles every DataFrame or SQL query through four phases:
+
+1. **Analysis:** Resolves table paths, column names, and data types against the catalog.
+2. **Logical Optimization:** Applies rule-based rewrites such as **predicate pushdown** (pushing `WHERE` filters into the Parquet scan), **column pruning** (reading only referenced columns), and constant folding.
+3. **Physical Planning:** Chooses concrete execution operators (BroadcastHashJoin vs SortMergeJoin, HashAggregate) using table statistics and cost estimates.
+4. **Code Generation (Tungsten):** Emits compact Java bytecode that fuses pipelined operations inside tight loops over off-heap memory, cutting JVM object allocation overhead.
+
+```mermaid
+flowchart LR
+  Driver["Driver (SparkSession + Catalyst Optimizer)"] -->|"Schedules Stage 0"| S0["Stage 0: Narrow Scan + Filter Tasks"]
+  S0 -->|"Exchange (Wide Shuffle Write/Read)"| S1["Stage 1: Hash Aggregate Tasks"]
+  S1 -->|"Returns 5 summary rows"| Driver
+```
+
+The single most important boundary in Spark execution is **narrow vs. wide dependencies**:
+
+- **Narrow transformations** (`select`, `filter`, `withColumn`, `drop`): Each output partition depends on at most one upstream partition. Spark pipelines consecutive narrow steps inside a single **Stage**, keeping records in CPU cache without touching network or shuffle disk.
+- **Wide transformations** (`groupBy`, `join`, `repartition`, `distinct`, `orderBy`): Output partitions require records scattered across multiple upstream partitions. Spark inserts an **Exchange** operator (a shuffle boundary). Upstream tasks write sorted shuffle files to local disk, downstream tasks fetch matching key ranges over the network, and Spark cuts a brand-new **Stage** for every shuffle boundary.
+
+```python
+# Illustrative PySpark code (do not run in local system Python without Spark)
+summary = (
+    spark.read.parquet("s3://lake/nyc_yellow_taxi/")
+    .select("pu_location_id", "trip_distance", "total_amount")
+    .filter("trip_distance > 0 AND total_amount > 0")
+    .groupBy("pu_location_id")
+    .count()
+)
+summary.explain("formatted")  # Reveals FileScan, Filter, and Exchange hashpartitioning
+```
+
+Inside each stage, Spark launches one **Task** per partition. A stage with 200 partitions running on 4 executors with 4 cores each (16 total slots) executes 16 tasks concurrently across 13 scheduling waves.
+
+## Worked example
+
+First, inspect how column pruning, filter pushdown, and a wide `GROUP BY` + join compile cleanly on `nyc_yellow_taxi` and `nyc_taxi_zones` in DuckDB:
+
+```sql
+WITH filtered_trips AS (
+  SELECT pu_location_id, total_amount, trip_distance
+  FROM nyc_yellow_taxi
+  WHERE trip_distance > 0 AND total_amount > 0
+)
+SELECT
+  z.borough,
+  COUNT(*) AS trip_count,
+  ROUND(SUM(t.total_amount), 2) AS gross_revenue,
+  ROUND(AVG(t.trip_distance), 2) AS avg_miles
+FROM filtered_trips t
+JOIN nyc_taxi_zones z
+  ON t.pu_location_id = z.location_id
+GROUP BY z.borough
+ORDER BY gross_revenue DESC
+LIMIT 5;
+```
+
+DuckDB output:
+
+```text
+borough   | trip_count | gross_revenue | avg_miles
+----------+------------+---------------+----------
+Manhattan |      34702 |     789704.50 |      2.30
+Queens    |       3492 |     252070.39 |     12.90
+Brooklyn  |        295 |      10127.66 |      6.23
+Unknown   |        121 |       3667.13 |      3.47
+Bronx     |         73 |       2563.09 |      7.12
+```
+
+Notice how `filtered_trips` projects only 3 of the 13 taxi columns and drops zero-distance/non-positive trips before joining and aggregating. Next, measure the physical Parquet column pruning savings and simulate an 8-partition wide hash shuffle (`hash(pu_location_id) % 8`) on `nyc_yellow_taxi.parquet` using PyArrow:
+
+```python
+import os
+import pyarrow.parquet as pq
+
+data_dir = os.environ.get("DATA_DIR", "public/data")
+pf = pq.ParquetFile(os.path.join(data_dir, "nyc_yellow_taxi.parquet"))
+rg = pf.metadata.row_group(0)
+needed = {"pu_location_id", "trip_distance", "total_amount"}
+
+full_bytes = sum(rg.column(i).total_compressed_size for i in range(rg.num_columns))
+pruned_bytes = sum(
+    rg.column(i).total_compressed_size
+    for i in range(rg.num_columns)
+    if rg.column(i).path_in_schema in needed
+)
+
+pruned_tbl = pf.read(columns=sorted(needed))
+buckets = [0] * 8
+for pid in pruned_tbl["pu_location_id"].to_pylist():
+    if pid is not None:
+        buckets[int(pid) % 8] += 1
+
+print(f"Full compressed bytes={full_bytes}, pruned bytes={pruned_bytes} ({100 * pruned_bytes / full_bytes:.1f}%)")
+print("8-partition shuffle counts:", buckets)
+```
+
+Python output:
+
+```text
+Full compressed bytes=634633, pruned bytes=164374 (25.9%)
+8-partition shuffle counts: [1861, 4404, 7791, 3206, 7719, 4257, 5760, 4480]
+```
+
+Two core architecture lessons appear directly in those measurements:
+
+- **Projection pushdown cuts I/O by 74.1%:** Reading only `pu_location_id`, `trip_distance`, and `total_amount` fetches `164,374` compressed bytes instead of `634,633` before Stage 0 ever deserializes a row.
+- **Wide shuffles expose uneven partition work:** Routing `39,478` taxi rows across 8 hash partitions sends `7,791` rows to task 2 versus only `1,861` rows to task 0, setting up the task-duration imbalance analyzed in later skew lessons.
+
+## Common mistakes
+
+- **Calling `.collect()` on large unaggregated DataFrames:** Symptom: executors finish fine, then the Driver crashes with `OutOfMemoryError` or `spark.driver.maxResultSize` exceeded. Fix: aggregate or filter on executors first, write results to Parquet via `.write.parquet(...)`, or cap inspection calls with `.limit(20).collect()`.
+- **Triggering repeated actions inside a Python loop without caching:** Symptom: a loop calling `.count()`, `.show()`, and `.write()` re-reads source Parquet files and repeats upstream shuffles three separate times. Fix: persist shared intermediates only when multiple actions reuse them, or fold metrics into a single aggregation pass.
+- **Ignoring `Exchange` boundaries in `.explain("formatted")`:** Symptom: pipeline runtime balloons because an unneeded `.repartition()` before `.groupBy("pu_location_id")` shuffles the entire dataset twice. Fix: inspect the physical plan and let `groupBy` or `join` perform one hash shuffle directly on the target key.
+- **Using `SELECT *` before wide transformations:** Symptom: shuffle write bytes triple because unused wide string columns travel across the network between stages. Fix: project only required columns immediately after reading source tables.
+
+## Practice
+
+Apply column projection, cost estimation, and stage/partition analysis across these exercises:
+
+- <a href={withBase('/problems/sql-115-duckdb-parquet-projection-zone-summary/')}>Summarize NYC Taxi Zones with Column Projection</a>: prune unused Parquet columns and aggregate trips per pickup zone
+  cleanly.
+- <a href={withBase('/problems/py-48-broadcast-vs-shuffle-cost-estimator/')}>Choose Broadcast Hash vs Sort-Merge Join Plan</a>: compare network shuffle costs across executor counts in Python.
+- <a href={withBase('/labs/04-pyspark-skewed-join/')}>Lab 04: PySpark Batch Job with a Skewed Join Fix</a>: inspect Spark stages and fix skewed shuffle partitions in a live Dockerized PySpark runner.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="batch-spark-architecture"
+  questions={[
+    {
+      id: 'q1-stage-boundary',
+      prompt: 'Which DataFrame operation forces Spark to insert an Exchange operator and start a new Stage?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'df.filter(F.col("trip_distance") > 0)',
+          explanation: 'Filtering inspects each partition independently as a narrow transformation.',
+        },
+        {
+          label: 'B',
+          text: 'df.withColumn("fare_cents", F.col("fare_amount") * 100)',
+          explanation: 'Row-level column arithmetic pipelines cleanly inside the current stage.',
+        },
+        {
+          label: 'C',
+          text: 'df.groupBy("pu_location_id").sum("total_amount")',
+          explanation: 'Grouping by a non-partitioned key requires shuffling matching keys across executors, creating a wide stage boundary.',
+        },
+        {
+          label: 'D',
+          text: 'df.select("pu_location_id", "total_amount")',
+          explanation: 'Column projection is narrow and enables Catalyst column pruning at scan time.',
+        },
+      ],
+    },
+    {
+      id: 'q2-driver-oom',
+      prompt: 'Why does calling df.collect() on a 50 GB unaggregated table crash the Spark Driver even when executors have plenty of RAM?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'collect() ships every partition row over the network into a single Python list inside the Driver JVM and Python process.',
+          explanation: 'Only the Driver gathers collect() output; large outputs must be written directly from executors to distributed storage.',
+        },
+        {
+          label: 'B',
+          text: 'collect() disables Parquet compression on disk.',
+          explanation: 'Storage codecs on disk are unrelated to Driver heap limits.',
+        },
+        {
+          label: 'C',
+          text: 'collect() always triggers a Sort-Merge Join.',
+          explanation: 'collect() is an action that gathers existing partitions rather than adding a join.',
+        },
+        {
+          label: 'D',
+          text: 'collect() drops Catalyst predicate pushdown.',
+          explanation: 'Catalyst optimizes the plan normally before executing the collect action.',
+        },
+      ],
+    },
+    {
+      id: 'q3-catalyst-order',
+      prompt: 'What does Catalyst Logical Optimization perform before picking concrete physical join operators?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Spills hash buckets to executor SSDs.',
+          explanation: 'Disk spilling occurs dynamically at runtime inside executor tasks.',
+        },
+        {
+          label: 'B',
+          text: 'Pushes filters down toward FileScan and prunes unused columns from the logical plan.',
+          explanation: 'Predicate pushdown and column pruning minimize read and shuffle volume before physical join selection.',
+        },
+        {
+          label: 'C',
+          text: 'Compiles Java bytecode directly from raw CSV text.',
+          explanation: 'Tungsten whole-stage code generation occurs after physical plan selection.',
+        },
+        {
+          label: 'D',
+          text: 'Allocates Kubernetes pods dynamically.',
+          explanation: 'Cluster resource allocation is handled by the cluster manager and dynamic allocation scheduler.',
+        },
+      ],
+    },
+    {
+      id: 'q4-tasks-waves',
+      prompt: 'A stage has 100 partitions and runs on 5 executors with 4 cores each (20 total slots). Roughly how many scheduling waves are needed if tasks take equal time?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: '1 wave',
+          explanation: '20 slots can only execute 20 tasks simultaneously.',
+        },
+        {
+          label: 'B',
+          text: '20 waves',
+          explanation: '20 is the slot count, not the wave count.',
+        },
+        {
+          label: 'C',
+          text: '100 waves',
+          explanation: '100 tasks run 20 at a time, not 1 at a time.',
+        },
+        {
+          label: 'D',
+          text: '5 waves (100 partitions divided by 20 concurrent task slots)',
+          explanation: 'Each wave finishes 20 tasks concurrently across the 20 executor cores.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-C (groupBy triggers a wide Exchange stage boundary), 2-A (collect pulls all rows into the Driver), 3-B (Catalyst
+    pushes predicates and prunes columns during logical optimization), 4-D (100 tasks across 20 slots require 5 waves).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Apache Spark Documentation: Cluster Mode Overview',
+      url: 'https://spark.apache.org/docs/latest/cluster-overview.html',
+      note: 'Official breakdown of Driver, Cluster Manager, Executors, Tasks, and application scheduling.',
+    },
+    {
+      title: 'Databricks: Spark SQL Catalyst Optimizer Internals',
+      url: 'https://www.databricks.com/blog/2015/04/13/deep-dive-into-spark-sqls-catalyst-optimizer.html',
+      note: 'Canonical walkthrough of Catalyst logical trees, rule optimization, physical planning, and code generation.',
+    },
+    {
+      title: 'Apache Spark Documentation: Tuning Spark',
+      url: 'https://spark.apache.org/docs/latest/tuning.html',
+      note: 'Practical guidance on serialization, memory regions, task parallelism, and garbage collection.',
+    },
+  ]}
+/>

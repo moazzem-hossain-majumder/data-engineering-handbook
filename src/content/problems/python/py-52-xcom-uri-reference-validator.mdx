@@ -1,0 +1,87 @@
+---
+id: py-52-xcom-uri-reference-validator
+title: Validate XCom Storage URI Handoffs vs Payload Bloat
+type: python
+difficulty: intermediate
+module: orchestration
+tags:
+  - airflow
+  - xcom
+  - orchestration
+prompt: Implement validate_xcom_handoff(payload, max_inline_bytes=4096) to reject raw inline datasets or local temp paths and verify structured object-storage URI references.
+starterCode: |
+  import json
+
+
+  def validate_xcom_handoff(
+      payload: object,
+      max_inline_bytes: int = 4096,
+  ) -> dict[str, object]:
+      # Validate payload JSON size <= max_inline_bytes and require valid s3://, gs://, or abfs:// URI references
+      raise NotImplementedError
+hints:
+  - 'Serialize payload with json.dumps(payload, separators=(",", ":")) and raise ValueError if len(encoded) > max_inline_bytes.'
+  - 'Require payload to be a dict containing a non-empty string "uri" starting with "s3://", "gs://", or "abfs://" (rejecting /tmp or local file paths).'
+  - 'Require "row_count" to be a non-negative integer (not bool) and return {"uri": uri, "row_count": row_count, "payload_bytes": len(encoded)}.'
+solution: |
+  import json
+
+  ALLOWED_SCHEMES = ("s3://", "gs://", "abfs://")
+
+
+  def validate_xcom_handoff(
+      payload: object,
+      max_inline_bytes: int = 4096,
+  ) -> dict[str, object]:
+      if not isinstance(payload, dict):
+          raise ValueError("XCom handoff payload must be a metadata dictionary")
+
+      serialized = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+      if len(serialized) > max_inline_bytes:
+          raise ValueError(
+              f"XCom payload size {len(serialized)} bytes exceeds inline limit {max_inline_bytes}"
+          )
+
+      uri = payload.get("uri")
+      if not isinstance(uri, str) or not any(uri.startswith(s) for s in ALLOWED_SCHEMES):
+          raise ValueError(f"XCom uri must use one of {ALLOWED_SCHEMES}, got {uri!r}")
+
+      remainder = uri.split("://", 1)[1]
+      if "/" not in remainder or not remainder.split("/", 1)[1]:
+          raise ValueError(f"XCom uri must include bucket and object key, got {uri!r}")
+
+      row_count = payload.get("row_count")
+      if isinstance(row_count, bool) or not isinstance(row_count, int) or row_count < 0:
+          raise ValueError(f"row_count must be a non-negative integer, got {row_count!r}")
+
+      return {"uri": uri, "row_count": row_count, "payload_bytes": len(serialized)}
+tests: |
+  def test_accepts_compact_cloud_uri_references():
+      res = validate_xcom_handoff({"uri": "s3://data-lake/bronze/taxi/dt=2024-01-15.parquet", "row_count": 39478})
+      assert res["uri"] == "s3://data-lake/bronze/taxi/dt=2024-01-15.parquet"
+      assert res["row_count"] == 39478
+      assert res["payload_bytes"] < 200
+
+
+  def test_rejects_oversized_inline_data_and_local_paths():
+      for bad in [
+          {"uri": "/tmp/local_file.parquet", "row_count": 10},
+          {"uri": "s3://bucket-only", "row_count": 10},
+          {"uri": "s3://bucket/key.parquet", "row_count": 5000, "rows": list(range(2000))},
+      ]:
+          raised = False
+          try:
+              validate_xcom_handoff(bad, max_inline_bytes=1024)
+          except ValueError:
+              raised = True
+          assert raised
+explanation: Storing large DataFrames directly in Airflow XCom fills the orchestrator metadata database; tasks should pass only compact cloud object URIs and row counts.
+---
+
+Implement `validate_xcom_handoff(payload: object, max_inline_bytes: int = 4096) -> dict[str, object]`.
+
+Requirements:
+
+- Reject non-dict payloads or serialized JSON exceeding `max_inline_bytes` with `ValueError`.
+- Require `"uri"` to begin with `"s3://"`, `"gs://"`, or `"abfs://"` and include both bucket and non-empty object key.
+- Require `"row_count"` to be a non-negative integer (not `bool`), returning `{"uri": str, "row_count": int, "payload_bytes": int}`.

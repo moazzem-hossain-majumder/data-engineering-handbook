@@ -1,0 +1,295 @@
+---
+title: Jinja Macros and Packages
+description: Eliminate repetitive SQL with reusable Jinja macros and dbt-utils helpers while avoiding parse-vs-execute phase traps around run_query().
+track: pipelines
+module: transformation-with-dbt
+moduleNumber: 10
+order: 6
+difficulty: advanced
+estimatedMinutes: 20
+prerequisites:
+  - materializations-and-incremental-strategies
+tags:
+  - dbt
+  - jinja
+  - macros
+  - dbt-utils
+  - execute-phase
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+An analytics engineer copies the same 15-line `CASE WHEN genre_name = ...` pivot block and `MD5(CONCAT_WS('|', ...))` surrogate key formula across nine SQL models. When a new genre launches or a null-handling fix arrives, three models get updated and six drift quietly out of sync. Even trickier, someone writes a dynamic Jinja macro calling `run_query()` to fetch distinct genres from the warehouse, and CI fails during `dbt parse` because `run_query()` returned `None` before execution began! Mastering Jinja macros, `dbt-utils`, and dbt's two-phase `parse` vs. `execute` lifecycle lets you write DRY, maintainable SQL safely.
+
+## Core idea
+
+dbt compiles every `.sql` model file using Jinja before sending pure SQL to the warehouse across **two distinct phases**:
+
+1. **Parse Phase (`execute == False`):** dbt evaluates Jinja in every model strictly to extract `ref()`, `source()`, and `config()` edges and build the DAG. **No warehouse queries execute during parsing**, so `run_query()` returns `None`!
+2. **Execute Phase (`execute == True`):** Once the DAG is constructed, dbt re-renders selected models in topological order with live warehouse connectivity so `run_query()` returns real database rows.
+
+Always guard warehouse-introspecting Jinja with `{% if execute %}`:
+
+```jinja
+{% set genres_query %}
+  SELECT DISTINCT genre_name FROM {{ ref('stg_retail_tracks') }} ORDER BY 1
+{% endset %}
+
+{% if execute %}
+  {% set genres = run_query(genres_query).columns[0].values() %}
+{% else %}
+  {% set genres = [] %}
+{% endif %}
+
+SELECT
+  {{ dbt_utils.generate_surrogate_key(['billing_country']) }} AS country_sk,
+  billing_country
+  {% for genre in genres %},
+  ROUND(SUM(CASE WHEN genre_name = '{{ genre }}' THEN line_total ELSE 0 END), 2) AS {{ genre | lower | replace(' ', '_') }}_rev
+  {% endfor %}
+FROM {{ ref('int_order_items_enriched') }}
+GROUP BY 1, 2
+```
+
+**Packages (`packages.yml` and `dbt-utils`):** Instead of reinventing hashing, pivoting, or date spines in raw Jinja, install vetted packages via `packages.yml` and `dbt deps`:
+
+- **`dbt_utils.generate_surrogate_key(['col_a', 'col_b'])`:** Handles `NULL` coercion (`COALESCE(CAST(col AS VARCHAR), '_dbt_utils_surrogate_key_null_')`) and separator concatenation before `MD5`, avoiding SQL `CONCAT` null-poisoning and separator collision bugs (`'ab' + 'c'` vs `'a' + 'bc'`).
+- **`dbt_utils.pivot(...)` & `dbt_utils.date_spine(...)`:** Generate dynamic cross-tab columns and contiguous calendar date dimensions across Postgres, DuckDB, Snowflake, and BigQuery uniformly.
+- **`dbt-codegen`:** Scaffolds `_sources.yml` and base `stg_*` SQL skeletons directly from warehouse metadata.
+
+```mermaid
+flowchart LR
+  File["Jinja + SQL Model (.sql)"] -->|"Phase 1: Parse (execute=False)"| DAG["Extract ref() / source() DAG (run_query skipped)"]
+  DAG -->|"Phase 2: Execute (execute=True)"| Live["Run run_query(), expand loops & macros"]
+  Live -->|"Pure Compiled SQL"| WH["Execute on DuckDB / Warehouse"]
+```
+
+## Worked example
+
+First, run the exact compiled SQL produced by `dbt_utils.generate_surrogate_key` + genre pivoting in DuckDB over `retail_order_items`, `retail_orders`, and `retail_tracks`, rolling up top music genre revenue per `billing_country`:
+
+```sql
+SELECT
+  MD5(CONCAT_WS('|', COALESCE(CAST(o.billing_country AS VARCHAR), '_null_'))) AS country_sk,
+  o.billing_country,
+  ROUND(SUM(CASE WHEN t.genre_name = 'Rock' THEN oi.unit_price * oi.quantity ELSE 0 END), 2) AS rock_rev,
+  ROUND(SUM(CASE WHEN t.genre_name = 'Latin' THEN oi.unit_price * oi.quantity ELSE 0 END), 2) AS latin_rev,
+  ROUND(SUM(CASE WHEN t.genre_name = 'Metal' THEN oi.unit_price * oi.quantity ELSE 0 END), 2) AS metal_rev,
+  ROUND(SUM(oi.unit_price * oi.quantity), 2) AS total_rev
+FROM retail_order_items oi
+JOIN retail_orders o ON oi.invoice_id = o.invoice_id
+JOIN retail_tracks t ON oi.track_id = t.track_id
+GROUP BY o.billing_country
+ORDER BY total_rev DESC
+LIMIT 5;
+```
+
+DuckDB output:
+
+```text
+country_sk                       | billing_country | rock_rev | latin_rev | metal_rev | total_rev
+---------------------------------+-----------------+----------+-----------+-----------+----------
+f75d91cdd36b85cc4a8dfeca4f24fa14 | USA             |   155.43 |     90.09 |     63.36 |    523.06
+445d337b5cd5de476f99333df6b0c2a7 | Canada          |   105.93 |     59.40 |     39.60 |    303.96
+0309a6c666a7a803fdb9db95de71cf01 | France          |    64.35 |     25.74 |     19.80 |    195.10
+42537f0fb56e31e20ab9c2305752087d | Brazil          |    80.19 |     52.47 |     14.85 |    190.10
+d8b00929dec65d422303256336ada04f | Germany         |    61.38 |     17.82 |     24.75 |    156.48
+```
+
+Notice `COALESCE(..., '_null_')` and `CONCAT_WS('|', ...)` ensure deterministic surrogate keys even when multi-column composite inputs include nullable attributes.
+
+Second, simulate dbt's `parse` (`execute=False`) vs. `execute` (`execute=True`) rendering lifecycle in pure Python to see why guarding `run_query()` keeps manifest compilation clean:
+
+```python
+def render_pivot_sql(execute_flag: bool, run_query_fn) -> str:
+    if execute_flag:
+        genres = run_query_fn("SELECT DISTINCT genre_name FROM retail_tracks")
+    else:
+        genres = []
+    cols = ", ".join(
+        f"SUM(CASE WHEN genre_name = '{g}' THEN amt END) AS {g.lower()}_amt"
+        for g in genres
+    )
+    return f"SELECT billing_country{', ' + cols if cols else ''} FROM stg_sales GROUP BY 1"
+
+
+mock_db = lambda sql: ["Rock", "Latin", "Metal"]
+print("parse_phase:", render_pivot_sql(False, mock_db))
+print("exec_phase:", render_pivot_sql(True, mock_db))
+```
+
+Python output:
+
+```text
+parse_phase: SELECT billing_country FROM stg_sales GROUP BY 1
+exec_phase: SELECT billing_country, SUM(CASE WHEN genre_name = 'Rock' THEN amt END) AS rock_amt, SUM(CASE WHEN genre_name = 'Latin' THEN amt END) AS latin_amt, SUM(CASE WHEN genre_name = 'Metal' THEN amt END) AS metal_amt FROM stg_sales GROUP BY 1
+```
+
+During `parse_phase`, `render_pivot_sql` avoids touching the database (`execute_flag=False`) and still emits valid SQL for graph extraction; during `exec_phase`, it expands all pivoted columns dynamically.
+
+## Common mistakes
+
+- **Calling `run_query(...).columns[0]` without an `{% if execute %}` guard:** Symptom: `dbt compile`, `dbt parse`, or `dbt ls` crashes with `'NoneType' object has no attribute 'columns'` because `run_query()` returns `None` during parse phase. Fix: wrap every `run_query()` lookup in `{% if execute %} ... {% else %} ... {% endif %}`.
+- **Building surrogate keys with raw `MD5(col_a || col_b)` without delimiter or `COALESCE`:** Symptom: `('ab', 'c')` and `('a', 'bc')` collide to the same MD5 hash, and any `NULL` column turns the entire concatenated string (and key) into `NULL` in standard SQL! Fix: use `dbt_utils.generate_surrogate_key(['col_a', 'col_b'])` so nulls and delimiters are handled consistently.
+- **Over-abstracting business SQL inside deeply nested Jinja loops:** Symptom: debugging a failing query inside `target/compiled/` reveals 400 lines of unreadable generated SQL that nobody understands during an outage. Fix: reserve Jinja macros for repetitive structural boilerplate (pivots, currency conversion, surrogate keys) and keep core business joins in plain, readable SQL.
+- **Installing unpinned package versions in `packages.yml`:** Symptom: a minor upgrade in `dbt-utils` changes macro signatures or SQL output mid-sprint, breaking CI builds unexpectedly. Fix: pin explicit major/minor version ranges in `packages.yml` (`version: [">=1.1.0", "<1.4.0"]`) and commit `package-lock.yml`.
+
+## Practice
+
+Build compiled genre pivot marts and inspect how Jinja manifest changes propagate across CI builds:
+
+- <a href={withBase('/problems/sql-114-dbt-intermediate-genre-pivot-mart/')}>Build a Compiled Genre Pivot Revenue Mart in DuckDB</a>: pivot music genres by country alongside deterministic surrogate
+  keys.
+- <a href={withBase('/problems/py-43-dbt-jinja-manifest-stale-models/')}>Compute dbt Slim CI state:modified+ Stale Model Impact</a>: detect compiled SQL hash changes caused by macro or model edits
+  across manifests.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="dbt-jinja-macros-packages"
+  questions={[
+    {
+      id: 'q1-execute-guard',
+      prompt: 'Why does dbt fail during dbt compile or dbt ls if a model calls run_query(sql).columns[0] outside an {% if execute %} block?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Jinja prohibits SQL queries inside strings.',
+          explanation: 'String query definitions work fine; the crash happens when calling .columns on None during parsing.',
+        },
+        {
+          label: 'B',
+          text: 'During the initial parse phase execute is False and run_query() returns None instead of an Agate table, raising an attribute error.',
+          explanation: 'Guarding run_query() with {% if execute %} lets dbt parse DAG edges cleanly before executing warehouse queries.',
+        },
+        {
+          label: 'C',
+          text: 'dbt-utils blocks run_query() in production.',
+          explanation: 'dbt-utils itself relies on {% if execute %} internally for macros like get_column_values.',
+        },
+        {
+          label: 'D',
+          text: 'DuckDB does not support SELECT DISTINCT.',
+          explanation: 'DuckDB supports SELECT DISTINCT cleanly during the execute phase.',
+        },
+      ],
+    },
+    {
+      id: 'q2-surrogate-key-null',
+      prompt: "What two bugs does dbt_utils.generate_surrogate_key(['a', 'b']) prevent compared to naive MD5(a || b)?",
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'It eliminates the need for warehouse primary keys and unique tests.',
+          explanation: 'You should still attach unique and not_null tests to surrogate keys.',
+        },
+        {
+          label: 'B',
+          text: 'It converts MD5 into SHA-512 automatically.',
+          explanation: 'generate_surrogate_key defaults to MD5 across SQL adapters.',
+        },
+        {
+          label: 'C',
+          text: 'It prevents NULL values from turning the whole concatenated hash NULL and inserts a delimiter so ("ab", "c") never collides with ("a", "bc").',
+          explanation: 'Explicit null tokens and delimiters guarantee collision-free deterministic hashing.',
+        },
+        {
+          label: 'D',
+          text: 'It bypasses Jinja compilation.',
+          explanation: 'generate_surrogate_key is itself a Jinja macro compiled into SQL.',
+        },
+      ],
+    },
+    {
+      id: 'q3-target-compiled',
+      prompt: 'Where should you inspect the exact warehouse SQL generated after dbt expands all Jinja macros, loops, and ref() calls?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Under target/compiled/ (and target/run/) after running dbt compile or dbt run.',
+          explanation: 'Inspecting target/compiled/ shows the literal SQL sent to DuckDB or your cloud warehouse.',
+        },
+        {
+          label: 'B',
+          text: 'Inside packages.yml.',
+          explanation: 'packages.yml only declares external package dependencies.',
+        },
+        {
+          label: 'C',
+          text: 'Inside dbt_project.yml.',
+          explanation: 'dbt_project.yml holds project configuration, not compiled query outputs.',
+        },
+        {
+          label: 'D',
+          text: 'Inside profiles.yml.',
+          explanation: 'profiles.yml stores adapter connection settings.',
+        },
+      ],
+    },
+    {
+      id: 'q4-macro-restraint',
+      prompt: 'When should a team stop writing custom Jinja macros and keep SQL explicit?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Never, because every SQL query should be generated from YAML.',
+          explanation: 'Over-templated SQL hurts readability and slows incident debugging.',
+        },
+        {
+          label: 'B',
+          text: 'Whenever using ref() or source().',
+          explanation: 'ref() and source() are core dbt primitives used everywhere.',
+        },
+        {
+          label: 'C',
+          text: 'When running on DuckDB.',
+          explanation: 'DuckDB supports Jinja macros cleanly.',
+        },
+        {
+          label: 'D',
+          text: 'When complex multi-table business rules become obscure behind nested loops, making compiled SQL hard to read, review, and debug.',
+          explanation: 'Use macros for mechanical structural reuse and keep domain business logic transparent.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (guard run_query with execute check during parse phase), 2-C (generate_surrogate_key handles NULLs and delimiters
+    safely), 3-A (inspect pure compiled SQL under target/compiled/), 4-D (avoid hiding domain business logic behind opaque Jinja loops).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'dbt Labs: Jinja Context Reference (execute & run_query)',
+      url: 'https://docs.getdbt.com/reference/dbt-jinja-functions/execute',
+      note: 'Official explanation of parse-phase vs execute-phase behavior for run_query() macros.',
+    },
+    {
+      title: 'dbt-labs/dbt-utils',
+      url: 'https://github.com/dbt-labs/dbt-utils',
+      note: 'Source code for generate_surrogate_key, pivot, date_spine, and cross-database SQL helpers.',
+    },
+    {
+      title: 'dbt Labs: Packages & Package Lock Management',
+      url: 'https://docs.getdbt.com/docs/build/packages',
+      note: 'How to pin package versions in packages.yml and commit reproducible package-lock.yml files.',
+    },
+  ]}
+/>

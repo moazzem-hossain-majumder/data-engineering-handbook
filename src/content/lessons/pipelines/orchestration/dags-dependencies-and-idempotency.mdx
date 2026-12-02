@@ -1,0 +1,300 @@
+---
+title: DAGs, Dependencies, and Idempotency
+description: Structure pipeline tasks as acyclic dependency graphs, reason accurately about data interval semantics (logical_date vs execution time), and enforce idempotent partition boundaries.
+track: pipelines
+module: orchestration
+moduleNumber: 12
+order: 1
+difficulty: beginner
+estimatedMinutes: 15
+prerequisites:
+  - ingestion
+  - transformation-with-dbt
+tags:
+  - dag
+  - orchestration
+  - logical-date
+  - data-interval
+  - idempotency
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+A standalone `cron` entry runs `extract.py` at 01:00 AM, `dbt_build.sh` at 01:20 AM, and `publish_marts.py` at 01:45 AM. On Tuesday morning, an upstream API slows down and `extract.py` finishes at 01:35 AM, so `dbt_build.sh` transforms half-written staging files and `publish_marts.py` ships empty executive dashboards. Replacing wall-clock guesswork with a **Directed Acyclic Graph (DAG)** ensures downstream steps never launch until upstream dependencies succeed, while explicit **data intervals** let you replay any failed day safely without duplicating rows.
+
+## Core idea
+
+An orchestrator models a pipeline as a **Directed Acyclic Graph (DAG)**: nodes are individual tasks and directed edges express execution dependencies (`extract >> stage >> transform >> quality_gate`). Because the graph contains no cycles, the scheduler can evaluate topological readiness continuously via in-degree tracking: any task whose upstream parents have all succeeded becomes eligible for execution.
+
+Two mental shifts separate reliable orchestrated pipelines from brittle cron scripts:
+
+1. **Data Interval Semantics (`logical_date` vs wall-clock execution time):** In batch orchestrators such as Apache Airflow, a daily DAG scheduled for `2024-01-15` actually triggers shortly _after_ the interval closes, at `2024-01-16T00:00:00Z`. The run covers the half-open slice `[data_interval_start, data_interval_end)` equals `[2024-01-15 00:00:00, 2024-01-16 00:00:00)`. Using `logical_date` (or explicit `data_interval_start` / `data_interval_end` parameters) instead of `datetime.now()` or `CURRENT_DATE` guarantees that re-running Tuesday's failed job on Friday processes Tuesday's exact slice.
+2. **Idempotent Run Boundaries:** Running the same task instance twice for the same `[interval_start, interval_end)` must yield identical target state. Parameterize every SQL `DELETE + INSERT`, warehouse `MERGE`, or object-storage prefix write (`s3://lake/trips/dt=2024-01-15/`) strictly by the interval bounds supplied by the orchestrator.
+
+```mermaid
+flowchart LR
+  Ext["extract_trips (interval_start..end)"] --> Stage["stage_trips (partition overwrite)"]
+  Dim["refresh_dim_zones (lookup)"] --> Fact["build_fact_trips (join)"]
+  Stage --> Fact
+  Fact --> Gate["dq_gate (row_count and null checks)"]
+```
+
+```python
+# Illustrative Airflow-style boundary binding (not executed locally without Airflow)
+def extract_slice(data_interval_start: str, data_interval_end: str) -> str:
+    query = """
+        SELECT * FROM source_trips
+        WHERE pickup_at >= %(start)s AND %(end)s > pickup_at
+    """
+    return write_partition(query, start=data_interval_start, end=data_interval_end)
+```
+
+Notice the strict half-open boundary `[start, end)` expressed as `pickup_at >= start` and `end > pickup_at`. An event stamped exactly at `2024-01-16 00:00:00` belongs exclusively to the `2024-01-16` run, never double-counted at the tail of `2024-01-15`.
+
+## Worked example
+
+First, verify half-open `[data_interval_start, data_interval_end)` partition slicing across three consecutive daily runs on `nyc_yellow_taxi` in DuckDB:
+
+```sql
+WITH logical_runs AS (
+  SELECT DATE '2024-01-15' AS interval_start, TIMESTAMP '2024-01-15 00:00:00' AS win_start, TIMESTAMP '2024-01-16 00:00:00' AS win_end
+  UNION ALL
+  SELECT DATE '2024-01-16', TIMESTAMP '2024-01-16 00:00:00', TIMESTAMP '2024-01-17 00:00:00'
+  UNION ALL
+  SELECT DATE '2024-01-17', TIMESTAMP '2024-01-17 00:00:00', TIMESTAMP '2024-01-18 00:00:00'
+)
+SELECT
+  r.interval_start AS logical_date,
+  r.win_end AS scheduled_run_after,
+  COUNT(t.pickup_at) AS trips,
+  ROUND(SUM(t.total_amount), 2) AS gross_revenue
+FROM logical_runs r
+JOIN nyc_yellow_taxi t
+  ON t.pickup_at >= r.win_start
+ AND r.win_end > t.pickup_at
+GROUP BY r.interval_start, r.win_end
+ORDER BY r.interval_start;
+```
+
+DuckDB output:
+
+```text
+logical_date | scheduled_run_after | trips | gross_revenue
+-------------+---------------------+-------+--------------
+2024-01-15   | 2024-01-16 00:00:00 |   997 |      28254.92
+2024-01-16   | 2024-01-17 00:00:00 |  1260 |      37023.71
+2024-01-17   | 2024-01-18 00:00:00 |  1450 |      39776.15
+```
+
+Every `logical_date` row sums a disjoint 24-hour slice triggered only after `scheduled_run_after` passes. Next, implement a pure-Python topological wave scheduler that detects cyclic graphs and yields ready task batches tier by tier:
+
+```python
+dag = {
+    "extract_trips": [],
+    "stage_trips": ["extract_trips"],
+    "dim_zones": [],
+    "fact_trips": ["stage_trips", "dim_zones"],
+    "dq_gate": ["fact_trips"],
+}
+
+
+def schedule_waves(graph: dict[str, list[str]]) -> list[list[str]]:
+    remaining = {node: set(deps) for node, deps in graph.items()}
+    waves = []
+    while remaining:
+        ready = sorted(node for node, deps in remaining.items() if not deps)
+        if not ready:
+            raise ValueError(f"Cycle detected among tasks: {sorted(remaining)}")
+        waves.append(ready)
+        for node in ready:
+            remaining.pop(node)
+        for deps in remaining.values():
+            deps.difference_update(ready)
+    return waves
+
+
+print("Waves:", schedule_waves(dag))
+try:
+    schedule_waves({"a": ["b"], "b": ["a"]})
+except ValueError as err:
+    print("Cycle check:", err)
+```
+
+Python output:
+
+```text
+Waves: [['dim_zones', 'extract_trips'], ['stage_trips'], ['fact_trips'], ['dq_gate']]
+Cycle check: Cycle detected among tasks: ['a', 'b']
+```
+
+Key mechanics illustrated above:
+
+- **Parallel root scheduling:** Both `dim_zones` and `extract_trips` have zero unmet dependencies, so Wave 1 runs them concurrently while `fact_trips` waits until both `stage_trips` and `dim_zones` finish.
+- **Fail-fast cycle rejection:** If an engineer accidentally wires `a -> b -> a`, no node ever reaches zero unmet dependencies, causing `schedule_waves` to abort cleanly instead of deadlocking forever.
+- **Deterministic boundary coverage:** Half-open bounds (`ts >= win_start AND win_end > ts`) align every daily task run to an unambiguous non-overlapping slice.
+
+## Common mistakes
+
+- **Using `CURRENT_DATE` or `datetime.utcnow()` inside task SQL/Python:** Symptom: re-running last Sunday's failed DAG run on Wednesday loads Wednesday's records into Sunday's partition. Fix: always pass explicit `data_interval_start` and `data_interval_end` context parameters into queries and target paths.
+- **Using inclusive `BETWEEN start AND end` on timestamp windows:** Symptom: records landing right at `00:00:00` match both consecutive daily runs, silently inflating totals. Fix: enforce half-open intervals `ts >= interval_start AND interval_end > ts`.
+- **Treating DAG `start_date` as the current clock time (`datetime.now()`):** Symptom: the scheduler sees a shifting `start_date` on every parse loop and never schedules historical or current intervals reliably. Fix: always hardcode a static UTC `start_date` in the past.
+- **Appending without clearing the target partition first:** Symptom: task retries after partial failures double rows inside the partition. Fix: use atomic `DELETE + INSERT`, `INSERT OVERWRITE`, or object-prefix replacement scoped to the exact interval.
+
+## Practice
+
+Apply topological task scheduling, half-open interval completeness audits, and idempotent Airflow DAG patterns in these exercises:
+
+- <a href={withBase('/problems/py-49-dag-cycle-and-ready-tasks/')}>Detect DAG Cycles and Schedule Ready Tasks</a>: validate graph acyclicity and compute ready execution batches.
+- <a href={withBase('/problems/sql-121-backfill-interval-boundary-completeness/')}>DAG Data-Interval Boundary Completeness Check</a>: verify full half-open interval coverage with zero missing rows.
+- <a href={withBase('/labs/02-airflow-retries-backfill-dq/')}>Lab 02: Airflow DAG with Retries, Backfill, and Data Quality Checks</a>: build and test an idempotent daily TaskFlow pipeline.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="orchestration-dags-idempotency"
+  questions={[
+    {
+      id: 'q1-logical-date-vs-execution',
+      prompt: 'For a daily batch DAG with logical_date 2024-01-15 covering [2024-01-15 00:00, 2024-01-16 00:00), when does the orchestrator normally start executing the run?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'At 2024-01-15 00:00:00 before any events for January 15 exist.',
+          explanation: 'Running at the start of the day would miss all 24 hours of events for that day.',
+        },
+        {
+          label: 'B',
+          text: 'Shortly after 2024-01-16 00:00:00 once the entire 2024-01-15 data interval has closed.',
+          explanation: 'Batch runs trigger after data_interval_end so all records inside [start, end) are available.',
+        },
+        {
+          label: 'C',
+          text: 'Only when manually triggered by an operator.',
+          explanation: 'Scheduled DAGs launch automatically at the close of each data interval.',
+        },
+        {
+          label: 'D',
+          text: 'On the first day of the following month.',
+          explanation: 'Daily intervals close every 24 hours rather than monthly.',
+        },
+      ],
+    },
+    {
+      id: 'q2-half-open-bounds',
+      prompt: 'Why should orchestrated interval queries use pickup_at >= start AND pickup_at < end instead of BETWEEN?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'SQL engines reject BETWEEN on TIMESTAMP literals.',
+          explanation: 'SQL supports BETWEEN on timestamps, which is why boundary overlap happens silently.',
+        },
+        {
+          label: 'B',
+          text: 'Half-open intervals skip midnight records completely.',
+          explanation: 'A midnight record belongs to the next interval via >= start.',
+        },
+        {
+          label: 'C',
+          text: 'Half-open intervals prevent an event stamped exactly at the boundary timestamp from matching two consecutive runs.',
+          explanation: 'Adjacent [t0, t1) and [t1, t2) windows partition the timeline cleanly without overlap or gaps.',
+        },
+        {
+          label: 'D',
+          text: 'BETWEEN disables partition pruning.',
+          explanation: 'Both forms allow range pruning; half-open prevents duplicate boundary accounting.',
+        },
+      ],
+    },
+    {
+      id: 'q3-cycle-detection',
+      prompt: 'What happens during topological scheduling if task B depends on task A and task A also depends on task B?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Neither task ever reaches zero unmet dependencies, so the scheduler rejects the graph as cyclic.',
+          explanation: 'DAGs must be acyclic; cyclic dependencies create unresolvable deadlocks.',
+        },
+        {
+          label: 'B',
+          text: 'Both tasks execute simultaneously in Wave 1.',
+          explanation: 'Tasks with unmet dependencies cannot enter the ready queue.',
+        },
+        {
+          label: 'C',
+          text: 'The orchestrator drops task B silently.',
+          explanation: 'Orchestrators fail DAG parsing on cycles rather than dropping nodes silently.',
+        },
+        {
+          label: 'D',
+          text: 'Task A executes twice automatically.',
+          explanation: 'Cycles prevent topological ordering altogether.',
+        },
+      ],
+    },
+    {
+      id: 'q4-idempotency-retry',
+      prompt: 'Which write strategy keeps a daily partition task idempotent when retried after a partial failure?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Plain INSERT INTO target SELECT ... filtered by CURRENT_DATE.',
+          explanation: 'Plain INSERT duplicates partial rows on retry and CURRENT_DATE breaks replays.',
+        },
+        {
+          label: 'B',
+          text: 'Logging row counts without writing output.',
+          explanation: 'Skipping writes does not materialize the partition.',
+        },
+        {
+          label: 'C',
+          text: 'Running TRUNCATE TABLE target before loading one day.',
+          explanation: 'Truncating the whole table wipes out all unrelated historical partitions.',
+        },
+        {
+          label: 'D',
+          text: 'Atomically replacing only the partition matching [data_interval_start, data_interval_end).',
+          explanation: 'Scoped partition replacement guarantees identical target state across any number of retries.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (runs launch after data_interval_end), 2-C (half-open intervals prevent boundary duplicates), 3-A (cycles violate
+    acyclic graph requirements), 4-D (atomic partition replacement scoped to the interval ensures idempotency).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Apache Airflow Documentation: DAG Runs and Data Intervals',
+      url: 'https://airflow.apache.org/docs/apache-airflow/stable/core-concepts/dag-run.html',
+      note: 'Detailed reference on logical_date, data_interval_start, data_interval_end, and execution timing.',
+    },
+    {
+      title: 'Maxime Beauchemin: Functional Data Engineering',
+      url: 'https://maximebeauchemin.medium.com/functional-data-engineering-a-modern-paradigm-for-batch-data-processing-2327ec32c42a',
+      note: 'Foundational essay connecting pure deterministic tasks, immutable partitions, and safe retries.',
+    },
+    {
+      title: 'Kahn Topological Sort Algorithm Reference',
+      url: 'https://en.wikipedia.org/wiki/Topological_sorting',
+      note: 'Classic in-degree zero ordering algorithm used by workflow schedulers to validate and stage DAGs.',
+    },
+  ]}
+/>

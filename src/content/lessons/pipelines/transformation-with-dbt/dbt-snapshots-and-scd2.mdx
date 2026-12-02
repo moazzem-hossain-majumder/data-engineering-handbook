@@ -1,0 +1,336 @@
+---
+title: dbt Snapshots and SCD Type 2
+description: Capture historical attribute changes automatically using dbt snapshots (timestamp vs check strategies), dbt_valid_from/dbt_valid_to windows, and hard-delete tracking.
+track: pipelines
+module: transformation-with-dbt
+moduleNumber: 10
+order: 4
+difficulty: intermediate
+estimatedMinutes: 20
+prerequisites:
+  - materializations-and-incremental-strategies
+  - slowly-changing-dimensions-0-to-6
+tags:
+  - dbt
+  - snapshots
+  - scd-type-2
+  - hard-deletes
+  - history
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+An operations Postgres table (`countries` or `customer_tiers`) overwrites `income_tier` in place whenever a country or subscriber moves up a bracket, leaving zero audit trail of what bracket applied last year. Writing hand-rolled SCD Type 2 `MERGE` SQL with surrogate keys, open-ended `valid_to` ranges, and deletion checks from scratch is error-prone and tedious. **dbt snapshots** automate SCD Type 2 tracking out of the box: each `dbt snapshot` run diffs current source state against the snapshot table, closes expired rows with `dbt_valid_to`, opens new version rows with `dbt_valid_from`, and preserves exact point-in-time history without touching upstream OLTP schemas.
+
+## Core idea
+
+dbt snapshots live under `snapshots/*.sql` and wrap a standard `SELECT` statement inside a `{% snapshot ... %}` block configured with one of two change-detection strategies:
+
+1. **`timestamp` strategy (Preferred when reliable):** Compares a reliable `updated_at` column against the snapshot's existing `dbt_updated_at`. Fast and immune to silent column additions when you want any update timestamp bump to open a new version.
+2. **`check` strategy:** Compares explicit columns (`check_cols=['gdp_per_capita_tier']` or `check_cols='all'`) between source and active snapshot rows (`dbt_valid_to IS NULL`). Essential when upstream sources lack an `updated_at` column or silently mutate fields without bumping timestamps:
+
+```jinja
+{% snapshot snap_world_bank_tiers %}
+{{
+  config(
+    target_schema='snapshots',
+    unique_key='country_code',
+    strategy='check',
+    check_cols=['gdp_tier'],
+    invalidate_hard_deletes=True
+  )
+}}
+
+SELECT
+  country_code,
+  country_name,
+  gdp_tier
+FROM {{ ref('stg_world_bank_tiers') }}
+{% endsnapshot %}
+```
+
+Every dbt snapshot table manages four system metadata columns automatically:
+
+- **`dbt_scd_id`:** Unique hash key per version row.
+- **`dbt_updated_at`:** Timestamp of the change or snapshot run.
+- **`dbt_valid_from`:** Inclusive start timestamp (`>=`) when this version became active.
+- **`dbt_valid_to`:** Exclusive end timestamp (`<`), set to `NULL` on the currently active row (`WHERE dbt_valid_to IS NULL`).
+
+**Handling hard deletes (`invalidate_hard_deletes=True`):** By default, if a record vanishes from the source table (`DELETE FROM ...`), dbt leaves its last snapshot row open (`dbt_valid_to IS NULL`) forever! Enabling `invalidate_hard_deletes=True` directs dbt to close missing keys by setting `dbt_valid_to = current_snapshot_ts` so deleted entities drop out of `WHERE dbt_valid_to IS NULL` views cleanly. Always snapshot **raw sources or thin 1:1 cleaned staging views**, never heavily joined downstream marts, so upstream join changes do not accidentally multiply snapshot rows!
+
+```mermaid
+flowchart LR
+  Src["Source / Thin Staging (unique_key)"] -->|"dbt snapshot"| Diff{"Changed vs dbt_valid_to IS NULL?"}
+  Diff -->|"Unchanged"| Keep["Leave open row untouched"]
+  Diff -->|"Attribute changed"| CloseOpen["Set old dbt_valid_to = run_ts; insert new row (NULL)"]
+  Diff -->|"Missing from source (hard delete)"| Invalidate["If invalidate_hard_deletes=True: set dbt_valid_to = run_ts"]
+```
+
+## Worked example
+
+First, derive annual `gdp_tier` classifications on `world_bank_indicators` (`High Tier >= 12000`, `Upper-Mid Tier >= 4000`, `Lower-Mid Tier >= 1200`, `Low Tier`) in DuckDB and compress consecutive unchanged years into SCD Type 2 `dbt_valid_from` / `dbt_valid_to` intervals for China (`CHN`) and Romania (`ROU`):
+
+```sql
+WITH tiers AS (
+  SELECT
+    country_code,
+    country_name,
+    year,
+    CASE
+      WHEN gdp_usd / population >= 12000 THEN 'High Tier'
+      WHEN gdp_usd / population >= 4000 THEN 'Upper-Mid Tier'
+      WHEN gdp_usd / population >= 1200 THEN 'Lower-Mid Tier'
+      ELSE 'Low Tier'
+    END AS gdp_tier
+  FROM world_bank_indicators
+  WHERE gdp_usd IS NOT NULL AND population > 0
+),
+flagged AS (
+  SELECT
+    *,
+    CASE
+      WHEN LAG(gdp_tier) OVER (PARTITION BY country_code ORDER BY year) IS DISTINCT FROM gdp_tier
+      THEN 1 ELSE 0
+    END AS changed
+  FROM tiers
+),
+streaks AS (
+  SELECT
+    *,
+    SUM(changed) OVER (PARTITION BY country_code ORDER BY year) AS streak_id
+  FROM flagged
+),
+scd2 AS (
+  SELECT
+    country_code,
+    country_name,
+    gdp_tier,
+    MIN(year) AS dbt_valid_from,
+    LEAD(MIN(year)) OVER (PARTITION BY country_code ORDER BY MIN(year)) AS dbt_valid_to
+  FROM streaks
+  GROUP BY country_code, country_name, streak_id, gdp_tier
+)
+SELECT
+  country_code,
+  country_name,
+  gdp_tier,
+  dbt_valid_from,
+  dbt_valid_to,
+  dbt_valid_to IS NULL AS is_current
+FROM scd2
+WHERE country_code IN ('CHN', 'ROU')
+ORDER BY country_code, dbt_valid_from;
+```
+
+DuckDB output:
+
+```text
+country_code | country_name | gdp_tier       | dbt_valid_from | dbt_valid_to | is_current
+-------------+--------------+----------------+----------------+--------------+-----------
+CHN          | China        | Upper-Mid Tier |           2015 |         2021 | False
+CHN          | China        | High Tier      |           2021 |         None | True
+ROU          | Romania      | Upper-Mid Tier |           2015 |         2018 | False
+ROU          | Romania      | High Tier      |           2018 |         None | True
+```
+
+Both China (in `2021`) and Romania (in `2018`) crossed above `$12,000` GDP per capita, closing their initial `Upper-Mid Tier` row (`dbt_valid_to` set to the transition year) and opening a new current `High Tier` version with `dbt_valid_to = NULL`.
+
+Second, simulate dbt's `check` strategy with `invalidate_hard_deletes=True` in Python across one updated country (`CHN`) and one hard-deleted key (`XYZ`):
+
+```python
+snap = [
+    {"country": "CHN", "tier": "Upper-Mid", "dbt_valid_from": "2020-01-01", "dbt_valid_to": None},
+    {"country": "XYZ", "tier": "Low", "dbt_valid_from": "2020-01-01", "dbt_valid_to": None},
+]
+source_rows = {"CHN": "High"}
+run_ts = "2021-01-01"
+
+for row in snap:
+    if row["dbt_valid_to"] is not None:
+        continue
+    k = row["country"]
+    if k not in source_rows:
+        row["dbt_valid_to"] = run_ts
+    elif source_rows[k] != row["tier"]:
+        row["dbt_valid_to"] = run_ts
+        snap.append({"country": k, "tier": source_rows[k], "dbt_valid_from": run_ts, "dbt_valid_to": None})
+
+for r in snap:
+    print(r)
+```
+
+Python output:
+
+```text
+{'country': 'CHN', 'tier': 'Upper-Mid', 'dbt_valid_from': '2020-01-01', 'dbt_valid_to': '2021-01-01'}
+{'country': 'XYZ', 'tier': 'Low', 'dbt_valid_from': '2020-01-01', 'dbt_valid_to': '2021-01-01'}
+{'country': 'CHN', 'tier': 'High', 'dbt_valid_from': '2021-01-01', 'dbt_valid_to': None}
+```
+
+`CHN` opens a new `High` record while `XYZ` closes cleanly (`dbt_valid_to = '2021-01-01'`) without inserting a phantom deleted row.
+
+## Common mistakes
+
+- **Running `dbt snapshot` against a heavily joined downstream mart instead of raw source data:** Symptom: changing a join rule or adding a column in a downstream model alters historical snapshot inputs and triggers spurious SCD Type 2 versions for thousands of unchanged entities. Fix: point snapshots strictly at raw `source()` tables (or minimal deduplication wrappers), and build downstream dimensional models using `ref('snap_*')`.
+- **Forgetting `invalidate_hard_deletes=True` on tables where source rows can be deleted:** Symptom: cancelled or purged accounts vanish from the source table while remaining forever active (`dbt_valid_to IS NULL`) in the snapshot dimension. Fix: enable `invalidate_hard_deletes=True` whenever the snapshot query represents a full current-state extract.
+- **Snapshotting rapidly changing noisy columns with `check_cols='all'`:** Symptom: including `last_seen_at` or `login_count` in `check_cols='all'` writes millions of useless daily SCD2 rows. Fix: pass an explicit list (`check_cols=['tier', 'country_status']`) tracking only attributes whose historical values actually matter.
+- **Never taking snapshots frequently enough relative to source mutation rate:** Symptom: running `dbt snapshot` once daily on a table whose status flips `pending -> processing -> shipped` in two hours misses intermediate states permanently. Fix: align snapshot frequency to source change cadence, or switch to WAL CDC when every intra-day transition must be recorded.
+
+## Practice
+
+Build SCD Type 2 tier snapshots over World Bank country data in DuckDB and practice running `dbt snapshot` locally:
+
+- <a href={withBase('/problems/sql-113-dbt-snapshot-world-bank-tiers/')}>Track World Bank Country Tier Transitions as SCD2 Snapshots</a>: detect tier changes and emit `dbt_valid_from` and
+  `dbt_valid_to` intervals cleanly.
+- <a href={withBase('/labs/03-dbt-duckdb-warehouse/')}>Lab 03: End-to-End dbt Core and DuckDB Warehouse</a>: execute `dbt snapshot`, inspect `dbt_scd_id` columns, and join snapshot history into marts.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="dbt-snapshots-scd2"
+  questions={[
+    {
+      id: 'q1-check-vs-timestamp',
+      prompt: 'When should you configure strategy="check" instead of strategy="timestamp" on a dbt snapshot?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Whenever the source table has more than 1,000 rows.',
+          explanation: 'Row volume favors timestamp if a reliable updated_at column exists.',
+        },
+        {
+          label: 'B',
+          text: 'When the source table has no reliable updated_at timestamp column, or when you only want to track changes on specific columns.',
+          explanation: 'The check strategy compares explicit check_cols directly rather than trusting an updated_at column.',
+        },
+        {
+          label: 'C',
+          text: 'When you want dbt to overwrite history in place (SCD Type 1).',
+          explanation: 'dbt snapshots always preserve SCD Type 2 history.',
+        },
+        {
+          label: 'D',
+          text: 'When running on DuckDB instead of Postgres.',
+          explanation: 'Both timestamp and check strategies work across supported dbt adapters.',
+        },
+      ],
+    },
+    {
+      id: 'q2-hard-deletes',
+      prompt: 'What happens by default in dbt snapshots when a customer row is physically deleted from the source table if invalidate_hard_deletes is NOT enabled?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'dbt deletes all historical snapshot rows for that customer.',
+          explanation: 'Snapshots never purge historical SCD2 versions on hard deletes.',
+        },
+        {
+          label: 'B',
+          text: 'dbt raises a fatal compilation error.',
+          explanation: 'Missing keys are ignored quietly unless invalidate_hard_deletes=True is set.',
+        },
+        {
+          label: 'C',
+          text: 'The customer latest snapshot row stays open forever with dbt_valid_to = NULL as if still active.',
+          explanation: 'Enabling invalidate_hard_deletes=True closes disappeared rows by setting dbt_valid_to to the snapshot run timestamp.',
+        },
+        {
+          label: 'D',
+          text: 'dbt converts the snapshot into a view.',
+          explanation: 'Snapshots remain physical SCD Type 2 tables.',
+        },
+      ],
+    },
+    {
+      id: 'q3-snapshot-source',
+      prompt: 'Why does dbt Labs recommend snapshotting raw sources (or minimal deduplicated source extracts) rather than downstream mart models?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Keeping snapshots at the source boundary insulates historical capture from downstream SQL refactors and business logic edits.',
+          explanation: 'If you refactor downstream models later, raw snapshots remain clean, intact, and ready to rebuild marts.',
+        },
+        {
+          label: 'B',
+          text: 'Snapshots cannot use ref() syntax.',
+          explanation: 'Snapshots support ref(), yet source-level capture prevents accidental version churn from downstream edits.',
+        },
+        {
+          label: 'C',
+          text: 'Raw tables never need a unique_key.',
+          explanation: 'Every snapshot requires a unique_key.',
+        },
+        {
+          label: 'D',
+          text: 'Downstream marts lack dbt_valid_to columns.',
+          explanation: 'dbt adds dbt_valid_from and dbt_valid_to regardless of upstream input.',
+        },
+      ],
+    },
+    {
+      id: 'q4-point-in-time-join',
+      prompt: 'How do you filter a dbt snapshot table to retrieve only the currently active version of every entity?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'WHERE dbt_valid_from IS NULL',
+          explanation: 'dbt_valid_from is always populated with the activation timestamp.',
+        },
+        {
+          label: 'B',
+          text: 'WHERE dbt_scd_id = 1',
+          explanation: 'dbt_scd_id is a hash string per version, not an integer counter.',
+        },
+        {
+          label: 'C',
+          text: 'WHERE dbt_updated_at IS NULL',
+          explanation: 'dbt_updated_at is always non-null.',
+        },
+        {
+          label: 'D',
+          text: 'WHERE dbt_valid_to IS NULL',
+          explanation: 'Active snapshot rows carry dbt_valid_to = NULL until superseded or invalidated.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (use check strategy without reliable updated_at), 2-C (invalidate_hard_deletes closes disappeared rows), 3-A
+    (snapshot raw sources to protect history from downstream SQL edits), 4-D (current rows have dbt_valid_to IS NULL).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'dbt Labs: Snapshots Reference & Strategies',
+      url: 'https://docs.getdbt.com/docs/build/snapshots',
+      note: 'Complete documentation on timestamp vs check strategies, hard deletes, and snapshot metadata columns.',
+    },
+    {
+      title: 'dbt Labs: Snapshot Best Practices',
+      url: 'https://docs.getdbt.com/best-practices/how-we-structure/4-marts',
+      note: 'Where snapshots sit in the project DAG and how marts consume point-in-time dimensions.',
+    },
+    {
+      title: 'Kimball Group: Type 2 Slowly Changing Dimensions',
+      url: 'https://www.kimballgroup.com/data-warehouse-business-intelligence-resources/kimball-techniques/dimensional-modeling-techniques/',
+      note: 'Foundational dimensional modeling rules behind valid_from and valid_to temporal ranges.',
+    },
+  ]}
+/>

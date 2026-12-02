@@ -1,0 +1,86 @@
+---
+id: sql-128-late-data-watermark-drop-count
+title: Event-Time Watermark Late-Data Drop Rate Audit
+type: sql
+difficulty: advanced
+module: streaming
+tags:
+  - streaming
+  - watermarks
+  - late-data
+  - earthquakes
+datasets:
+  - usgs_earthquakes
+prompt: "Simulate consuming usgs_earthquakes in deterministic feed arrival order (ORDER BY id ASC) under a bounded-out-of-orderness watermark allowing 7 days of lateness. Compute high_watermark = MAX(occurred_at) OVER (ORDER BY id ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) and extract network_code = REGEXP_EXTRACT(id, '^[a-z]+'). Classify each event as dropped late when occurred_at < high_watermark - INTERVAL '7 days' (otherwise accepted). Aggregate by network_code returning network_code, total_events (COUNT(*)), accepted_events, dropped_late_events, and drop_rate_pct (ROUND(100.0 * dropped_late_events / total_events, 2)), ordered by total_events DESC, network_code ASC."
+starterCode: |
+  WITH feed_watermarks AS (
+    SELECT
+      REGEXP_EXTRACT(id, '^[a-z]+') AS network_code,
+      occurred_at,
+      MAX(occurred_at) OVER (
+        ORDER BY id ASC
+        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+      ) AS high_watermark
+    FROM usgs_earthquakes
+  )
+  SELECT
+    network_code,
+    COUNT(*) AS total_events
+  FROM feed_watermarks
+  -- Add accepted_events, dropped_late_events, and drop_rate_pct using high_watermark - INTERVAL '7 days'
+  GROUP BY network_code;
+hints:
+  - "Use COUNT(*) FILTER (WHERE occurred_at >= high_watermark - INTERVAL '7 days') for accepted_events and COUNT(*) FILTER (WHERE occurred_at < high_watermark - INTERVAL '7 days') for dropped_late_events."
+  - 'Compute drop_rate_pct = ROUND(100.0 * dropped_late_events / total_events, 2).'
+  - 'Order by total_events DESC, network_code ASC.'
+expectedQuery: |
+  WITH feed_watermarks AS (
+    SELECT
+      REGEXP_EXTRACT(id, '^[a-z]+') AS network_code,
+      occurred_at,
+      MAX(occurred_at) OVER (
+        ORDER BY id ASC
+        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+      ) AS high_watermark
+    FROM usgs_earthquakes
+  )
+  SELECT
+    network_code,
+    COUNT(*) AS total_events,
+    COUNT(*) FILTER (WHERE occurred_at >= high_watermark - INTERVAL '7 days') AS accepted_events,
+    COUNT(*) FILTER (WHERE occurred_at < high_watermark - INTERVAL '7 days') AS dropped_late_events,
+    ROUND(100.0 * COUNT(*) FILTER (WHERE occurred_at < high_watermark - INTERVAL '7 days') / COUNT(*), 2) AS drop_rate_pct
+  FROM feed_watermarks
+  GROUP BY network_code
+  ORDER BY total_events DESC, network_code ASC;
+orderByMatters: true
+solution: |
+  WITH feed_watermarks AS (
+    SELECT
+      REGEXP_EXTRACT(id, '^[a-z]+') AS network_code,
+      occurred_at,
+      MAX(occurred_at) OVER (
+        ORDER BY id ASC
+        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+      ) AS high_watermark
+    FROM usgs_earthquakes
+  )
+  SELECT
+    network_code,
+    COUNT(*) AS total_events,
+    COUNT(*) FILTER (WHERE occurred_at >= high_watermark - INTERVAL '7 days') AS accepted_events,
+    COUNT(*) FILTER (WHERE occurred_at < high_watermark - INTERVAL '7 days') AS dropped_late_events,
+    ROUND(100.0 * COUNT(*) FILTER (WHERE occurred_at < high_watermark - INTERVAL '7 days') / COUNT(*), 2) AS drop_rate_pct
+  FROM feed_watermarks
+  GROUP BY network_code
+  ORDER BY total_events DESC, network_code ASC;
+explanation: When one upstream source (such as the 'ak' prefix arriving first in id order) advances a global event-time watermark far ahead, slower regional partitions suffer massive late-data drops unless watermarks are tracked per key or per Kafka partition.
+---
+
+In streaming joins and aggregations, a **global watermark** advances with the fastest upstream producer. If one regional seismic network (`ak...`) arrives first and pushes `high_watermark` to April, events arriving later from `ci...` or `us...` fall behind `high_watermark - INTERVAL '7 days'` and get dropped as late data.
+
+1. Scan `usgs_earthquakes` ordered by `id ASC` and track running `high_watermark = MAX(occurred_at) OVER (ORDER BY id ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)`.
+2. Extract `network_code = REGEXP_EXTRACT(id, '^[a-z]+')`.
+3. Aggregate by `network_code` returning `network_code`, `total_events`, `accepted_events` (`occurred_at >= high_watermark - INTERVAL '7 days'`), `dropped_late_events` (`occurred_at < high_watermark - INTERVAL '7 days'`), and `drop_rate_pct`.
+
+Order by `total_events DESC, network_code ASC`.

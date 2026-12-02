@@ -1,0 +1,87 @@
+---
+id: sql-118-broadcast-small-dimension-revenue
+title: Broadcast Dimension Join for Borough Corridor Flows
+type: sql
+difficulty: intermediate
+module: batch-processing
+tags:
+  - batch-processing
+  - broadcast-join
+  - spark
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+  - nyc_taxi_zones
+prompt: "Simulate broadcasting the compact 265-row nyc_taxi_zones lookup table twice (for pickup pu and dropoff dz) onto nyc_yellow_taxi without shuffling the fact table. Pre-filter dim_zones to borough NOT IN ('Unknown', 'N/A'), filter trips to fare_amount > 0, and join both pu_location_id = pu.location_id and do_location_id = dz.location_id. Group by pickup_borough (pu.borough) and pickup_service_zone (pu.service_zone) to return pickup_borough, pickup_service_zone, total_trips (COUNT(*)), intra_borough_trips (COUNT(*) FILTER (WHERE pu.borough = dz.borough)), cross_borough_trips (COUNT(*) FILTER (WHERE pu.borough <> dz.borough)), and total_revenue (ROUND(SUM(t.total_amount), 2)), ordered by total_revenue DESC, pickup_borough ASC, pickup_service_zone ASC."
+starterCode: |
+  WITH dim_zones AS (
+    SELECT location_id, borough, service_zone
+    FROM nyc_taxi_zones
+    WHERE borough NOT IN ('Unknown', 'N/A')
+  )
+  SELECT
+    pu.borough AS pickup_borough,
+    pu.service_zone AS pickup_service_zone,
+    COUNT(*) AS total_trips
+  FROM nyc_yellow_taxi t
+  JOIN dim_zones pu
+    ON t.pu_location_id = pu.location_id
+  -- Also broadcast-join dim_zones as dz on t.do_location_id = dz.location_id, filter t.fare_amount > 0, and add intra/cross borough counts and total_revenue
+  GROUP BY pu.borough, pu.service_zone;
+hints:
+  - 'Join dim_zones twice: pu ON t.pu_location_id = pu.location_id and dz ON t.do_location_id = dz.location_id (avoiding the reserved word "do" as an alias).'
+  - 'Filter WHERE t.fare_amount > 0 and count intra_borough_trips (pu.borough = dz.borough) vs cross_borough_trips (pu.borough <> dz.borough).'
+  - 'Round total_revenue to 2 decimals and order by total_revenue DESC, pickup_borough ASC, pickup_service_zone ASC.'
+expectedQuery: |
+  WITH dim_zones AS (
+    SELECT location_id, borough, service_zone
+    FROM nyc_taxi_zones
+    WHERE borough NOT IN ('Unknown', 'N/A')
+  )
+  SELECT
+    pu.borough AS pickup_borough,
+    pu.service_zone AS pickup_service_zone,
+    COUNT(*) AS total_trips,
+    COUNT(*) FILTER (WHERE pu.borough = dz.borough) AS intra_borough_trips,
+    COUNT(*) FILTER (WHERE pu.borough <> dz.borough) AS cross_borough_trips,
+    ROUND(SUM(t.total_amount), 2) AS total_revenue
+  FROM nyc_yellow_taxi t
+  JOIN dim_zones pu
+    ON t.pu_location_id = pu.location_id
+  JOIN dim_zones dz
+    ON t.do_location_id = dz.location_id
+  WHERE t.fare_amount > 0
+  GROUP BY pu.borough, pu.service_zone
+  ORDER BY total_revenue DESC, pickup_borough ASC, pickup_service_zone ASC;
+orderByMatters: true
+solution: |
+  WITH dim_zones AS (
+    SELECT location_id, borough, service_zone
+    FROM nyc_taxi_zones
+    WHERE borough NOT IN ('Unknown', 'N/A')
+  )
+  SELECT
+    pu.borough AS pickup_borough,
+    pu.service_zone AS pickup_service_zone,
+    COUNT(*) AS total_trips,
+    COUNT(*) FILTER (WHERE pu.borough = dz.borough) AS intra_borough_trips,
+    COUNT(*) FILTER (WHERE pu.borough <> dz.borough) AS cross_borough_trips,
+    ROUND(SUM(t.total_amount), 2) AS total_revenue
+  FROM nyc_yellow_taxi t
+  JOIN dim_zones pu
+    ON t.pu_location_id = pu.location_id
+  JOIN dim_zones dz
+    ON t.do_location_id = dz.location_id
+  WHERE t.fare_amount > 0
+  GROUP BY pu.borough, pu.service_zone
+  ORDER BY total_revenue DESC, pickup_borough ASC, pickup_service_zone ASC;
+explanation: Replicating a sub-megabyte dimension table to every worker allows multi-key role-playing joins (pickup and dropoff zones) in a single map-side scan without shuffling the large fact table.
+---
+
+Because `nyc_taxi_zones` holds only 265 rows, distributed engines can broadcast it to every executor so role-playing joins on both `pu_location_id` and `do_location_id` execute map-side without shuffling `nyc_yellow_taxi`.
+
+1. Filter `dim_zones` (`nyc_taxi_zones`) to `borough NOT IN ('Unknown', 'N/A')`.
+2. Join `nyc_yellow_taxi` (`WHERE fare_amount > 0`) to `dim_zones pu` (pickup) and `dim_zones dz` (dropoff).
+3. Group by `(pu.borough, pu.service_zone)` returning `pickup_borough`, `pickup_service_zone`, `total_trips`, `intra_borough_trips` (`pu.borough = dz.borough`), `cross_borough_trips` (`pu.borough <> dz.borough`), and `total_revenue` (`ROUND(SUM(t.total_amount), 2)`).
+
+Order by `total_revenue DESC, pickup_borough ASC, pickup_service_zone ASC`.

@@ -1,0 +1,82 @@
+---
+id: py-47-polars-retail-basket-agg
+title: Join Multi-Table Retail Catalogs in Polars LazyFrame
+type: python
+difficulty: intermediate
+module: batch-processing
+tags:
+  - polars
+  - lazy
+  - joins
+  - parquet
+datasets:
+  - retail_order_items
+  - retail_tracks
+prompt: Implement top_genres_by_revenue(items_path, tracks_path, top_n=5) using Polars LazyFrame joins to rank genres by total revenue, distinct invoices, and units sold.
+starterCode: |
+  import polars as pl
+  import pyarrow.parquet as pq
+
+
+  def top_genres_by_revenue(
+      items_path: str,
+      tracks_path: str,
+      top_n: int = 5,
+  ) -> list[dict[str, object]]:
+      # Load both Parquet files lazily via pl.from_arrow(pq.read_table(...)).lazy(), join on track_id, and rank genres
+      raise NotImplementedError
+hints:
+  - 'Compute line_rev = pl.col("unit_price") * pl.col("quantity") after joining retail_order_items and retail_tracks on "track_id".'
+  - 'Aggregate by "genre_name" with .sum().round(2) as revenue, pl.col("invoice_id").n_unique() as distinct_invoices, and pl.col("quantity").sum() as units_sold.'
+  - 'Sort by ["revenue", "genre_name"] with descending=[True, False], apply .limit(top_n), .collect(), and return .to_dicts().'
+solution: |
+  import polars as pl
+  import pyarrow.parquet as pq
+
+
+  def top_genres_by_revenue(
+      items_path: str,
+      tracks_path: str,
+      top_n: int = 5,
+  ) -> list[dict[str, object]]:
+      items_lf = pl.from_arrow(pq.read_table(items_path)).lazy()
+      tracks_lf = pl.from_arrow(pq.read_table(tracks_path)).lazy()
+      df = (
+          items_lf.join(tracks_lf, on="track_id", how="inner")
+          .with_columns((pl.col("unit_price") * pl.col("quantity")).alias("line_rev"))
+          .group_by("genre_name")
+          .agg(
+              pl.col("line_rev").sum().round(2).alias("revenue"),
+              pl.col("invoice_id").n_unique().alias("distinct_invoices"),
+              pl.col("quantity").sum().alias("units_sold"),
+          )
+          .sort(["revenue", "genre_name"], descending=[True, False])
+          .limit(top_n)
+          .collect()
+      )
+      return df.to_dicts()
+tests: |
+  import os
+
+
+  def test_top_retail_genres_by_revenue():
+      data_dir = os.environ.get("DATA_DIR", "/data")
+      items = os.path.join(data_dir, "retail_order_items.parquet")
+      tracks = os.path.join(data_dir, "retail_tracks.parquet")
+      rows = top_genres_by_revenue(items, tracks, top_n=5)
+      assert len(rows) == 5
+      assert rows[0] == {"genre_name": "Rock", "revenue": 826.65, "distinct_invoices": 216, "units_sold": 835}
+      assert rows[1] == {"genre_name": "Latin", "revenue": 382.14, "distinct_invoices": 117, "units_sold": 386}
+      assert rows[4]["genre_name"] == "TV Shows"
+      assert rows[4]["revenue"] == 93.53
+explanation: Joining small-to-medium normalized Parquet catalogs inside a single-node Polars LazyFrame avoids distributed shuffle overhead while pruning unused columns automatically.
+---
+
+Implement `top_genres_by_revenue(items_path: str, tracks_path: str, top_n: int = 5) -> list[dict[str, object]]`.
+
+Requirements:
+
+- Load `retail_order_items.parquet` and `retail_tracks.parquet` lazily via `pl.from_arrow(pq.read_table(...)).lazy()`.
+- Inner join on `track_id` and compute `line_rev = unit_price * quantity`.
+- Group by `genre_name` computing `revenue` (`SUM(line_rev)` rounded to 2 decimals), `distinct_invoices`, and `units_sold`.
+- Sort by `revenue` descending then `genre_name` ascending, limit `top_n`, collect, and return `.to_dicts()`.

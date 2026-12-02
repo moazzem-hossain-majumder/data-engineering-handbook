@@ -1,0 +1,336 @@
+---
+title: Spark DataFrame and SQL API
+description: Distinguish lazy transformations from actions, enforce explicit StructType schemas over inferSchema, and avoid Python UDF serialization bottlenecks.
+track: pipelines
+module: batch-processing
+moduleNumber: 11
+order: 2
+difficulty: beginner
+estimatedMinutes: 20
+prerequisites:
+  - spark-architecture-and-execution
+tags:
+  - spark-sql
+  - dataframe
+  - structtype
+  - udf
+  - catalyst
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Two engineers transform the same 40-million-row CSV feed in PySpark. One sets `option("inferSchema", "true")` and applies a `@F.udf` Python function to bucket customer tenure; the job takes 18 minutes and mis-parses leading-zero ZIP codes as integers. The second passes an explicit `StructType` schema and uses built-in `F.when(...)` expressions; the job finishes in 22 seconds. Understanding laziness, schema contracts, and the JVM-to-Python serialization boundary separates fast, predictable Spark pipelines from brittle slow ones.
+
+## Core idea
+
+Whether you write fluent Python DataFrame methods (`df.filter(...).groupBy(...)`) or register a view and write Spark SQL (`spark.sql("SELECT ...")`), both APIs construct the exact same Catalyst logical plan and execute with identical speed.
+
+Every DataFrame operation belongs to one of two categories:
+
+- **Transformations (Lazy):** `select`, `filter`, `where`, `withColumn`, `join`, `groupBy`, `orderBy`. Calling them validates column names and appends a node to the logical DAG without reading a single byte from storage. Laziness allows Catalyst to combine filters, drop unused columns, and reorder joins globally before executing anything.
+- **Actions (Eager):** `count`, `collect`, `take`, `show`, `write.parquet`, `saveAsTable`. Only an action compiles the DAG into physical stages and launches tasks on executors.
+
+When ingesting semi-structured or text formats (CSV, JSON), **always prefer an explicit `StructType` over `inferSchema=True`**:
+
+- `inferSchema=True` triggers an extra full-file Spark job solely to guess types before your actual pipeline even starts, doubling read I/O on large landing buckets.
+- Schema inference breaks silently across batches: a column containing `"00213"` turns into integer `213` if a batch happens to contain only digits, or switches from `LongType` to `DoubleType` on unexpected decimals.
+- An explicit `StructType` enforces a strict contract at scan time, skips the discovery pass, and pairs cleanly with `mode="PERMISSIVE"` plus `columnNameOfCorruptRecord` to quarantine malformed lines.
+
+```mermaid
+flowchart LR
+  JVM["Executor JVM (Tungsten Off-Heap Vectors)"] -->|"Built-in F.when / F.regexp_extract"| Fast["In-JVM Native Codegen (Zero IPC)"]
+  JVM -->|"Row-by-row Pickle Socket (@F.udf)"| Py["Python Worker Process"]
+  Py -->|"Re-serialize Rows Back to JVM"| JVM
+```
+
+The biggest runtime trap in PySpark is the **Python UDF serialization tax**. Built-in functions in `pyspark.sql.functions` (`F.when`, `F.coalesce`, `F.to_date`, `F.split`, `F.regexp_extract`) run natively inside the JVM using Tungsten's contiguous binary row layout. By contrast, a standard `@F.udf` forces Spark to deserialize binary rows into JVM objects, pickle them across a local socket to an external Python worker process per row, run Python bytecode, and serialize results back into JVM memory. Catalyst also treats Python UDFs as black boxes, blocking filter pushdown through UDF outputs. When Python libraries (such as custom ML scoring or GeoIP lookups) are genuinely required, use **Arrow-backed Pandas UDFs (`@F.pandas_udf`)**, which stream columnar Arrow batches instead of row-by-row pickle payloads.
+
+```python
+# Illustrative PySpark code (do not run in local system Python without Spark)
+from pyspark.sql import functions as F
+from pyspark.sql.types import BooleanType, DoubleType, IntegerType, StringType, StructField, StructType
+
+telco_schema = StructType([
+    StructField("customer_id", StringType(), nullable=False),
+    StructField("tenure_months", IntegerType(), nullable=False),
+    StructField("monthly_charges", DoubleType(), nullable=False),
+    StructField("total_charges", DoubleType(), nullable=True),
+    StructField("churned", BooleanType(), nullable=False),
+])
+
+df = spark.read.schema(telco_schema).parquet("s3://lake/telco_customer_churn/")
+clean_df = df.withColumn(
+    "tenure_band",
+    F.when(F.col("tenure_months") >= 24, F.lit("long_term"))
+     .when(F.col("tenure_months") >= 12, F.lit("mid_term"))
+     .otherwise(F.lit("new")),
+)
+```
+
+## Worked example
+
+First, run a multi-table retail rollup in DuckDB using native SQL expressions and pre-aggregation before joining customer country attributes:
+
+```sql
+WITH pre_agg AS (
+  SELECT
+    o.customer_id,
+    t.genre_name,
+    SUM(oi.quantity) AS units_sold,
+    SUM(oi.unit_price * oi.quantity) AS raw_revenue
+  FROM retail_order_items oi
+  JOIN retail_orders o ON oi.invoice_id = o.invoice_id
+  JOIN retail_tracks t ON oi.track_id = t.track_id
+  GROUP BY o.customer_id, t.genre_name
+)
+SELECT
+  c.country,
+  p.genre_name,
+  SUM(p.units_sold) AS total_units,
+  ROUND(SUM(p.raw_revenue), 2) AS total_revenue
+FROM pre_agg p
+JOIN retail_customers c ON p.customer_id = c.customer_id
+GROUP BY c.country, p.genre_name
+ORDER BY total_revenue DESC, c.country ASC
+LIMIT 6;
+```
+
+DuckDB output:
+
+```text
+country | genre_name | total_units | total_revenue
+--------+------------+-------------+--------------
+USA     | Rock       |         157 |        155.43
+Canada  | Rock       |         107 |        105.93
+USA     | Latin      |          91 |         90.09
+Brazil  | Rock       |          81 |         80.19
+France  | Rock       |          65 |         64.35
+USA     | Metal      |          64 |         63.36
+```
+
+Next, validate an explicit Arrow schema contract on `telco_customer_churn.parquet` and compute vectorized `tenure_band` buckets with Polars native expressions (the local single-node equivalent of Spark built-in `F.when(...)` without Python UDF loops):
+
+```python
+import os
+import polars as pl
+import pyarrow.parquet as pq
+
+data_dir = os.environ.get("DATA_DIR", "public/data")
+tbl = pq.read_table(os.path.join(data_dir, "telco_customer_churn.parquet"))
+
+expected_cols = {
+    "customer_id": "string",
+    "tenure_months": "int64",
+    "monthly_charges": "double",
+    "total_charges": "double",
+    "churned": "bool",
+}
+actual_types = {f.name: str(f.type) for f in tbl.schema if f.name in expected_cols}
+assert actual_types == expected_cols, f"Schema drift detected: {actual_types}"
+
+summary = (
+    pl.from_arrow(tbl)
+    .with_columns(
+        pl.when(pl.col("tenure_months") >= 24)
+        .then(pl.lit("long_term"))
+        .when(pl.col("tenure_months") >= 12)
+        .then(pl.lit("mid_term"))
+        .otherwise(pl.lit("new"))
+        .alias("tenure_band"),
+        pl.col("total_charges").fill_null(0.0).alias("clean_total"),
+    )
+    .group_by("tenure_band")
+    .agg(
+        pl.len().alias("rows"),
+        pl.col("clean_total").mean().round(2).alias("avg_total"),
+    )
+    .sort("tenure_band")
+)
+
+print("Verified schema subset:", actual_types)
+print("Null total_charges preserved:", tbl["total_charges"].null_count)
+for row in summary.to_dicts():
+    print(row)
+```
+
+Python output:
+
+```text
+Verified schema subset: {'customer_id': 'string', 'tenure_months': 'int64', 'monthly_charges': 'double', 'total_charges': 'double', 'churned': 'bool'}
+Null total_charges preserved: 11
+{'tenure_band': 'long_term', 'rows': 3927, 'avg_total': 3677.05}
+{'tenure_band': 'mid_term', 'rows': 1047, 'avg_total': 1044.28}
+{'tenure_band': 'new', 'rows': 2069, 'avg_total': 252.8}
+```
+
+Key takeaways from both outputs:
+
+- **Schema verification fails fast:** Checking `actual_types == expected_cols` catches upstream type drift (`string` vs `int64`) before downstream math runs, while preserving the `11` null `total_charges` records explicitly.
+- **Columnar expressions stay vectorized:** Both DuckDB SQL `SUM(oi.unit_price * oi.quantity)` and Polars `pl.when(...)` evaluate directly on columnar Arrow buffers without touching per-row Python callbacks.
+
+## Common mistakes
+
+- **Writing `@F.udf` for tasks solved by `pyspark.sql.functions`:** Symptom: CPU utilization drops across executor cores while Python worker processes spin and runtime degrades 10x to 50x. Fix: replace row-wise UDFs with `F.when`, `F.coalesce`, `F.regexp_replace`, `F.expr`, or vectorized `@F.pandas_udf` when external Python libraries are mandatory.
+- **Calling `inferSchema=True` in scheduled production CSV/JSON pipelines:** Symptom: ingestion runs double in cost, and occasional batches turn string IDs like `"0042"` into integers. Fix: define explicit `StructType` definitions in Python config and assert column contract matches.
+- **Chaining `.withColumn()` inside a 100-iteration loop:** Symptom: driver plan analysis stalls for minutes or raises `StackOverflowError` as Catalyst constructs 100 nested `Project` nodes. Fix: build a list of column expressions and pass them once inside `.select(*exprs)` or `.withColumns({...})`.
+- **Believing `spark.sql(...)` is slower than the Python DataFrame API:** Symptom: engineers awkwardly rewrite readable analytical CTEs into chained `.join().groupBy()` calls without performance gains. Fix: choose whichever API makes logic clearest; Catalyst compiles both into the same physical plan.
+
+## Practice
+
+Apply pre-aggregated joins and lazy columnar expressions across these exercises:
+
+- <a href={withBase('/problems/sql-120-shuffle-minimized-preagg-country-tracks/')}>Minimize Join Volume by Pre-Aggregating Retail Tracks</a>: shrink intermediate rows before joining customer geography
+  tables.
+- <a href={withBase('/problems/py-44-polars-lazy-pushdown-filter/')}>Filter and Aggregate Telco Churn Cohorts with Polars LazyFrame</a>: practice lazy native expressions and schema-safe aggregations
+  without row loops.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="batch-spark-dataframe-sql"
+  questions={[
+    {
+      id: 'q1-lazy-eval',
+      prompt: 'Which line triggers actual distributed task execution on Spark executors?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'filtered = df.filter(F.col("tenure_months") >= 12)',
+          explanation: 'filter() is a lazy transformation that only updates the Catalyst logical plan.',
+        },
+        {
+          label: 'B',
+          text: 'grouped = filtered.groupBy("contract_type").count()',
+          explanation: 'groupBy().count() returns a lazy DataFrame awaiting an action.',
+        },
+        {
+          label: 'C',
+          text: 'grouped.write.mode("overwrite").parquet("s3://bucket/out/")',
+          explanation: 'Writing results to storage is an action that compiles and executes the full upstream DAG.',
+        },
+        {
+          label: 'D',
+          text: 'grouped.createOrReplaceTempView("v_contracts")',
+          explanation: 'Registering a temporary view only binds a catalog alias to the lazy logical plan.',
+        },
+      ],
+    },
+    {
+      id: 'q2-inferschema-risk',
+      prompt: 'Why is passing an explicit StructType preferred over option("inferSchema", "true") on production CSV loads?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Explicit StructType eliminates the extra full-file type-discovery scan and prevents silent type shifts across batches.',
+          explanation: 'inferSchema scans the input twice and can coerce padded codes or nullable numerics inconsistently.',
+        },
+        {
+          label: 'B',
+          text: 'inferSchema cannot parse integer columns.',
+          explanation: 'inferSchema parses integers, though it may wrongly cast padded numeric strings like ZIP codes.',
+        },
+        {
+          label: 'C',
+          text: 'Explicit StructType converts CSV files into Parquet automatically on read.',
+          explanation: 'StructType specifies schema metadata without rewriting underlying source files.',
+        },
+        {
+          label: 'D',
+          text: 'inferSchema disables Spark executors and runs solely on the Driver.',
+          explanation: 'inferSchema launches a distributed Spark scan job, which is why it costs an extra read pass.',
+        },
+      ],
+    },
+    {
+      id: 'q3-udf-tax',
+      prompt: 'What causes standard PySpark row-wise @F.udf functions to run far slower than built-in pyspark.sql.functions?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Built-in functions skip writing output files.',
+          explanation: 'Both paths produce full outputs; the speed difference comes from execution architecture.',
+        },
+        {
+          label: 'B',
+          text: 'Row-wise Python UDFs serialize data out of Tungsten JVM memory over a socket to Python workers row by row and block Catalyst optimizations.',
+          explanation: 'JVM-to-Python serialization overhead and loss of Catalyst pushdown dominate runtime.',
+        },
+        {
+          label: 'C',
+          text: 'Built-in functions automatically disable network shuffles.',
+          explanation: 'Built-in functions speed up projection/filtering inside stages, while wide operators still shuffle.',
+        },
+        {
+          label: 'D',
+          text: 'Python UDFs cannot accept string arguments.',
+          explanation: 'Python UDFs accept standard primitive types, though serializing strings per row is especially costly.',
+        },
+      ],
+    },
+    {
+      id: 'q4-withcolumn-loop',
+      prompt: 'What happens if you add 150 columns by calling df = df.withColumn(...) inside a Python for-loop?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Spark executes 150 separate shuffle stages automatically.',
+          explanation: 'withColumn() is narrow, so it does not add shuffles.',
+        },
+        {
+          label: 'B',
+          text: 'Parquet files reject more than 100 columns.',
+          explanation: 'Parquet easily handles thousands of columns.',
+        },
+        {
+          label: 'C',
+          text: 'Spark converts the DataFrame into Pandas.',
+          explanation: 'Spark keeps the lazy Catalyst DataFrame representation.',
+        },
+        {
+          label: 'D',
+          text: 'Catalyst builds a deeply nested 150-layer logical plan tree, making driver plan analysis slow or causing stack overflow.',
+          explanation: 'Always batch new columns into one .select(...) or .withColumns(...) call.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-C (write.parquet is an action), 2-A (explicit StructType avoids extra scan pass and type drift), 3-B (row-wise Python
+    UDFs pay JVM-to-Python serialization cost), 4-D (repeated withColumn loops bloat Catalyst logical plan depth).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Apache Spark SQL, DataFrames and Datasets Guide',
+      url: 'https://spark.apache.org/docs/latest/sql-programming-guide.html',
+      note: 'Official reference covering DataFrame transformations, temporary SQL views, and schema enforcement.',
+    },
+    {
+      title: 'Apache Spark PySpark Usage Guide for Pandas with Arrow',
+      url: 'https://spark.apache.org/docs/latest/api/python/user_guide/sql/arrow_pandas.html',
+      note: 'How Arrow-backed Pandas UDFs batch columnar transfers compared with row-at-a-time Python UDFs.',
+    },
+    {
+      title: 'Apache Spark CSV Data Source Options',
+      url: 'https://spark.apache.org/docs/latest/sql-data-sources-csv.html',
+      note: 'Explicit schema mode options (PERMISSIVE, DROPMALFORMED, FAILFAST) and corrupt-record capture.',
+    },
+  ]}
+/>

@@ -1,0 +1,101 @@
+---
+id: py-50-backfill-date-interval-planner
+title: Generate Contiguous Backfill Data Intervals
+type: python
+difficulty: intermediate
+module: orchestration
+tags:
+  - orchestration
+  - backfill
+  - intervals
+prompt: Implement build_backfill_intervals(start_iso, end_iso, step_hours=24) to emit deterministic half-open [interval_start, interval_end) UTC pairs covering an orchestrator backfill range.
+starterCode: |
+  from datetime import datetime, timedelta, timezone
+
+
+  def build_backfill_intervals(
+      start_iso: str,
+      end_iso: str,
+      step_hours: int = 24,
+  ) -> list[tuple[str, str]]:
+      # Emit contiguous half-open UTC ISO intervals where end_dt strictly aligns with step_hours
+      raise NotImplementedError
+hints:
+  - 'Normalize ISO strings ending with "Z" into "+00:00", parse with datetime.fromisoformat(), and convert to UTC.'
+  - 'Verify start_dt < end_dt and step_hours >= 1; advance cursor = start_dt in steps of timedelta(hours=step_hours).'
+  - 'Reject misaligned ranges where (end_dt - start_dt) is not an exact multiple of step_hours to prevent partial-window silent skips.'
+solution: |
+  from datetime import datetime, timedelta, timezone
+
+
+  def _parse_utc(raw: str) -> datetime:
+      cleaned = raw.strip()
+      if cleaned.endswith("Z"):
+          cleaned = cleaned[:-1] + "+00:00"
+      dt = datetime.fromisoformat(cleaned)
+      if dt.tzinfo is None:
+          dt = dt.replace(tzinfo=timezone.utc)
+      return dt.astimezone(timezone.utc)
+
+
+  def _fmt_utc(dt: datetime) -> str:
+      return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+  def build_backfill_intervals(
+      start_iso: str,
+      end_iso: str,
+      step_hours: int = 24,
+  ) -> list[tuple[str, str]]:
+      if isinstance(step_hours, bool) or not isinstance(step_hours, int) or step_hours < 1:
+          raise ValueError(f"step_hours must be positive, got {step_hours!r}")
+
+      start_dt = _parse_utc(start_iso)
+      end_dt = _parse_utc(end_iso)
+      if end_dt <= start_dt:
+          raise ValueError("end_iso must be strictly after start_iso")
+
+      step = timedelta(hours=step_hours)
+      total_span = end_dt - start_dt
+      if total_span % step != timedelta(0):
+          raise ValueError("Backfill span must divide evenly by step_hours")
+
+      intervals: list[tuple[str, str]] = []
+      cursor = start_dt
+      while cursor < end_dt:
+          nxt = cursor + step
+          intervals.append((_fmt_utc(cursor), _fmt_utc(nxt)))
+          cursor = nxt
+      return intervals
+tests: |
+  def test_daily_and_hourly_backfill_slices():
+      daily = build_backfill_intervals("2024-01-01T00:00:00Z", "2024-01-04T00:00:00Z", step_hours=24)
+      assert daily == [
+          ("2024-01-01T00:00:00Z", "2024-01-02T00:00:00Z"),
+          ("2024-01-02T00:00:00Z", "2024-01-03T00:00:00Z"),
+          ("2024-01-03T00:00:00Z", "2024-01-04T00:00:00Z"),
+      ]
+
+      hourly = build_backfill_intervals("2024-01-15T12:00:00Z", "2024-01-15T15:00:00Z", step_hours=1)
+      assert len(hourly) == 3
+      assert hourly[-1] == ("2024-01-15T14:00:00Z", "2024-01-15T15:00:00Z")
+
+
+  def test_rejects_misaligned_or_inverted_ranges():
+      for bad_end, step in [("2024-01-01T00:00:00Z", 24), ("2024-01-01T12:00:00Z", 24)]:
+          raised = False
+          try:
+              build_backfill_intervals("2024-01-01T00:00:00Z", bad_end, step_hours=step)
+          except ValueError:
+              raised = True
+          assert raised
+explanation: Half-open [start, end) scheduling intervals prevent midnight boundary double-counting or gaps during multi-day backfills.
+---
+
+Implement `build_backfill_intervals(start_iso: str, end_iso: str, step_hours: int = 24) -> list[tuple[str, str]]`.
+
+Requirements:
+
+- Parse UTC ISO-8601 bounds cleanly and reject `end_iso <= start_iso` or `step_hours < 1` with `ValueError`.
+- Raise `ValueError` if `end_dt - start_dt` is not an exact integer multiple of `step_hours`.
+- Emit contiguous half-open `[start, end)` UTC tuples formatted with trailing `"Z"`.

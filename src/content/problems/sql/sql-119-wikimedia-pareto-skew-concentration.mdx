@@ -1,0 +1,97 @@
+---
+id: sql-119-wikimedia-pareto-skew-concentration
+title: Pareto Skew Concentration Analysis on Pageviews
+type: sql
+difficulty: advanced
+module: batch-processing
+tags:
+  - batch-processing
+  - data-skew
+  - pareto
+  - wikimedia
+datasets:
+  - wikimedia_pageviews
+prompt: 'Quantify Pareto concentration across wikimedia_pageviews by bucketing all rows into 10 equal-sized deciles ordered by views DESC, project ASC, page_title ASC via NTILE(10). Aggregate by decile to return decile, page_rows (COUNT(*)), min_views (MIN(views)), max_views (MAX(views)), total_views (SUM(views)), views_share_pct (ROUND(100.0 * total_views / SUM(total_views) OVER (), 2)), and cumulative_views_pct (ROUND(100.0 * SUM(total_views) OVER (ORDER BY decile ASC) / SUM(total_views) OVER (), 2)), ordered by decile ASC.'
+starterCode: |
+  WITH deciled AS (
+    SELECT
+      views,
+      NTILE(10) OVER (ORDER BY views DESC, project ASC, page_title ASC) AS decile
+    FROM wikimedia_pageviews
+  )
+  SELECT
+    decile,
+    COUNT(*) AS page_rows,
+    SUM(views) AS total_views
+  FROM deciled
+  -- Add min_views, max_views, views_share_pct, and cumulative_views_pct using window functions over decile totals
+  GROUP BY decile;
+hints:
+  - 'Compute decile_totals first (COUNT(*), MIN(views), MAX(views), SUM(views) per decile) in a CTE so outer window shares remain clean.'
+  - 'Compute views_share_pct = ROUND(100.0 * total_views / SUM(total_views) OVER (), 2).'
+  - 'Compute cumulative_views_pct = ROUND(100.0 * SUM(total_views) OVER (ORDER BY decile ASC) / SUM(total_views) OVER (), 2) and order by decile ASC.'
+expectedQuery: |
+  WITH deciled AS (
+    SELECT
+      views,
+      NTILE(10) OVER (ORDER BY views DESC, project ASC, page_title ASC) AS decile
+    FROM wikimedia_pageviews
+  ),
+  decile_totals AS (
+    SELECT
+      decile,
+      COUNT(*) AS page_rows,
+      MIN(views) AS min_views,
+      MAX(views) AS max_views,
+      SUM(views) AS total_views
+    FROM deciled
+    GROUP BY decile
+  )
+  SELECT
+    decile,
+    page_rows,
+    min_views,
+    max_views,
+    total_views,
+    ROUND(100.0 * total_views / SUM(total_views) OVER (), 2) AS views_share_pct,
+    ROUND(100.0 * SUM(total_views) OVER (ORDER BY decile ASC) / SUM(total_views) OVER (), 2) AS cumulative_views_pct
+  FROM decile_totals
+  ORDER BY decile ASC;
+orderByMatters: true
+solution: |
+  WITH deciled AS (
+    SELECT
+      views,
+      NTILE(10) OVER (ORDER BY views DESC, project ASC, page_title ASC) AS decile
+    FROM wikimedia_pageviews
+  ),
+  decile_totals AS (
+    SELECT
+      decile,
+      COUNT(*) AS page_rows,
+      MIN(views) AS min_views,
+      MAX(views) AS max_views,
+      SUM(views) AS total_views
+    FROM deciled
+    GROUP BY decile
+  )
+  SELECT
+    decile,
+    page_rows,
+    min_views,
+    max_views,
+    total_views,
+    ROUND(100.0 * total_views / SUM(total_views) OVER (), 2) AS views_share_pct,
+    ROUND(100.0 * SUM(total_views) OVER (ORDER BY decile ASC) / SUM(total_views) OVER (), 2) AS cumulative_views_pct
+  FROM decile_totals
+  ORDER BY decile ASC;
+explanation: Decile Pareto profiling shows how heavily traffic concentrates in the top 10% of keys, guiding caching, hot-key splitting, and adaptive partition sizing in batch jobs.
+---
+
+Heavy-tailed traffic distributions create extreme skew in batch pipelines: the top decile of pages often drives nearly half of all pageviews while the bottom half is flat.
+
+1. Assign `decile = NTILE(10) OVER (ORDER BY views DESC, project ASC, page_title ASC)` across `wikimedia_pageviews`.
+2. Aggregate per `decile` to get `page_rows`, `min_views`, `max_views`, and `total_views`.
+3. Compute `views_share_pct` (`ROUND(100.0 * total_views / SUM(total_views) OVER (), 2)`) and `cumulative_views_pct` (`ROUND(100.0 * SUM(total_views) OVER (ORDER BY decile ASC) / SUM(total_views) OVER (), 2)`).
+
+Order by `decile ASC`.

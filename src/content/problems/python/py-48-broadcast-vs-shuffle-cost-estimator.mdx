@@ -1,0 +1,92 @@
+---
+id: py-48-broadcast-vs-shuffle-cost-estimator
+title: Choose Broadcast Hash vs Sort-Merge Join Plan
+type: python
+difficulty: advanced
+module: batch-processing
+tags:
+  - spark
+  - broadcast-join
+  - shuffle
+  - batch-processing
+prompt: Implement choose_join_strategy(left_bytes, right_bytes, executor_count, auto_broadcast_bytes=10485760) to compare broadcast hash join against sort-merge join shuffle cost cleanly.
+starterCode: |
+  def choose_join_strategy(
+      left_bytes: int,
+      right_bytes: int,
+      executor_count: int,
+      auto_broadcast_bytes: int = 10 * 1024 * 1024,
+  ) -> dict[str, object]:
+      # Pick broadcast_hash when min(left_bytes, right_bytes) <= auto_broadcast_bytes; else sort_merge
+      raise NotImplementedError
+hints:
+  - 'If min(left_bytes, right_bytes) <= auto_broadcast_bytes, choose "broadcast_hash" with broadcast_side = "left" if left_bytes <= right_bytes else "right", network_bytes = smaller * executor_count.'
+  - 'Otherwise choose "sort_merge" with broadcast_side = None and network_bytes = left_bytes + right_bytes.'
+  - 'Compare broadcast network cost against shuffle cost and set estimated_savings_bytes = (left_bytes + right_bytes) - network_bytes when broadcasting.'
+solution: |
+  def choose_join_strategy(
+      left_bytes: int,
+      right_bytes: int,
+      executor_count: int,
+      auto_broadcast_bytes: int = 10 * 1024 * 1024,
+  ) -> dict[str, object]:
+      if left_bytes < 0 or right_bytes < 0 or executor_count < 1 or auto_broadcast_bytes < 0:
+          raise ValueError("Sizes must be non-negative and executor_count >= 1")
+
+      smaller = min(left_bytes, right_bytes)
+      shuffle_cost = left_bytes + right_bytes
+
+      if smaller <= auto_broadcast_bytes:
+          broadcast_side = "left" if left_bytes <= right_bytes else "right"
+          network_bytes = smaller * executor_count
+          return {
+              "strategy": "broadcast_hash",
+              "broadcast_side": broadcast_side,
+              "network_bytes": network_bytes,
+              "shuffle_bytes": 0,
+              "estimated_savings_bytes": shuffle_cost - network_bytes,
+          }
+
+      return {
+          "strategy": "sort_merge",
+          "broadcast_side": None,
+          "network_bytes": shuffle_cost,
+          "shuffle_bytes": shuffle_cost,
+          "estimated_savings_bytes": 0,
+      }
+tests: |
+  def test_selects_broadcast_for_small_lookup_and_sort_merge_for_large_tables():
+      mib = 1024 * 1024
+      b_res = choose_join_strategy(500 * mib, 4 * mib, executor_count=8, auto_broadcast_bytes=10 * mib)
+      assert b_res["strategy"] == "broadcast_hash"
+      assert b_res["broadcast_side"] == "right"
+      assert b_res["shuffle_bytes"] == 0
+      assert b_res["network_bytes"] == 32 * mib
+      assert b_res["estimated_savings_bytes"] == (504 - 32) * mib
+
+      s_res = choose_join_strategy(200 * mib, 150 * mib, executor_count=8, auto_broadcast_bytes=10 * mib)
+      assert s_res["strategy"] == "sort_merge"
+      assert s_res["broadcast_side"] is None
+      assert s_res["network_bytes"] == 350 * mib
+      assert s_res["estimated_savings_bytes"] == 0
+
+
+  def test_ties_prefer_left_broadcast_and_reject_invalid_executor_count():
+      tie = choose_join_strategy(1024, 1024, executor_count=4)
+      assert tie["broadcast_side"] == "left"
+      raised = False
+      try:
+          choose_join_strategy(100, 100, executor_count=0)
+      except ValueError:
+          raised = True
+      assert raised
+explanation: Broadcasting a small dimension to each executor avoids shuffling the massive fact table across the network during sort-merge joins.
+---
+
+Implement `choose_join_strategy(left_bytes, right_bytes, executor_count, auto_broadcast_bytes=10 * 1024 * 1024)`.
+
+Requirements:
+
+- Use `"broadcast_hash"` when `min(left_bytes, right_bytes) <= auto_broadcast_bytes`; pick `"left"` on ties.
+- Broadcast network traffic equals `smaller_bytes * executor_count` with `shuffle_bytes = 0`.
+- Otherwise choose `"sort_merge"` with `broadcast_side = None` and `network_bytes = shuffle_bytes = left_bytes + right_bytes`.

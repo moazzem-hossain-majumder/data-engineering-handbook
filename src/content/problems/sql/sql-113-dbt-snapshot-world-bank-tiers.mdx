@@ -1,0 +1,141 @@
+---
+id: sql-113-dbt-snapshot-world-bank-tiers
+title: dbt Snapshot SCD2 Internet Adoption Tiers
+type: sql
+difficulty: advanced
+module: transformation-with-dbt
+tags:
+  - dbt
+  - snapshots
+  - scd2
+  - world-bank
+datasets:
+  - world_bank_indicators
+prompt: "Simulate dbt snapshot (strategy='check') over world_bank_indicators (WHERE internet_users_pct IS NOT NULL) tracking changes in adoption_tier: 'High' (>= 75.0), 'Moderate' (>= 40.0), or 'Emerging' (< 40.0). Keep only rows where adoption_tier changed from the country's prior observed year (or is the first observed year), assign dbt_valid_from = year and dbt_valid_to = LEAD(year) OVER (PARTITION BY country_code ORDER BY year ASC), and compute is_current = (dbt_valid_to IS NULL). Filter to countries that recorded at least 3 snapshot versions (total_versions >= 3) and return country_code, country_name, adoption_tier, dbt_valid_from, dbt_valid_to, and is_current, ordered by country_code ASC, dbt_valid_from ASC."
+starterCode: |
+  WITH tiered AS (
+    SELECT
+      country_code,
+      country_name,
+      year,
+      CASE
+        WHEN internet_users_pct >= 75.0 THEN 'High'
+        WHEN internet_users_pct >= 40.0 THEN 'Moderate'
+        ELSE 'Emerging'
+      END AS adoption_tier
+    FROM world_bank_indicators
+    WHERE internet_users_pct IS NOT NULL
+  )
+  SELECT
+    country_code,
+    country_name,
+    adoption_tier,
+    year AS dbt_valid_from
+  FROM tiered
+  -- Detect tier changes via LAG(adoption_tier), derive dbt_valid_to via LEAD(year), compute is_current, and keep total_versions >= 3
+  ORDER BY country_code ASC, dbt_valid_from ASC;
+hints:
+  - 'Compute LAG(adoption_tier) OVER (PARTITION BY country_code ORDER BY year ASC) AS prev_tier and keep rows WHERE prev_tier IS NULL OR adoption_tier <> prev_tier.'
+  - 'On the deduplicated change-point rows, compute LEAD(year) OVER (PARTITION BY country_code ORDER BY year ASC) AS dbt_valid_to and COUNT(*) OVER (PARTITION BY country_code) AS total_versions.'
+  - 'Filter WHERE total_versions >= 3, project dbt_valid_to IS NULL AS is_current, and order by country_code ASC, dbt_valid_from ASC.'
+expectedQuery: |
+  WITH tiered AS (
+    SELECT
+      country_code,
+      country_name,
+      year,
+      CASE
+        WHEN internet_users_pct >= 75.0 THEN 'High'
+        WHEN internet_users_pct >= 40.0 THEN 'Moderate'
+        ELSE 'Emerging'
+      END AS adoption_tier
+    FROM world_bank_indicators
+    WHERE internet_users_pct IS NOT NULL
+  ),
+  with_prev AS (
+    SELECT
+      country_code,
+      country_name,
+      year,
+      adoption_tier,
+      LAG(adoption_tier) OVER (PARTITION BY country_code ORDER BY year ASC) AS prev_tier
+    FROM tiered
+  ),
+  changes AS (
+    SELECT
+      country_code,
+      country_name,
+      adoption_tier,
+      year AS dbt_valid_from,
+      LEAD(year) OVER (PARTITION BY country_code ORDER BY year ASC) AS dbt_valid_to,
+      COUNT(*) OVER (PARTITION BY country_code) AS total_versions
+    FROM with_prev
+    WHERE prev_tier IS NULL OR adoption_tier <> prev_tier
+  )
+  SELECT
+    country_code,
+    country_name,
+    adoption_tier,
+    dbt_valid_from,
+    dbt_valid_to,
+    dbt_valid_to IS NULL AS is_current
+  FROM changes
+  WHERE total_versions >= 3
+  ORDER BY country_code ASC, dbt_valid_from ASC;
+orderByMatters: true
+solution: |
+  WITH tiered AS (
+    SELECT
+      country_code,
+      country_name,
+      year,
+      CASE
+        WHEN internet_users_pct >= 75.0 THEN 'High'
+        WHEN internet_users_pct >= 40.0 THEN 'Moderate'
+        ELSE 'Emerging'
+      END AS adoption_tier
+    FROM world_bank_indicators
+    WHERE internet_users_pct IS NOT NULL
+  ),
+  with_prev AS (
+    SELECT
+      country_code,
+      country_name,
+      year,
+      adoption_tier,
+      LAG(adoption_tier) OVER (PARTITION BY country_code ORDER BY year ASC) AS prev_tier
+    FROM tiered
+  ),
+  changes AS (
+    SELECT
+      country_code,
+      country_name,
+      adoption_tier,
+      year AS dbt_valid_from,
+      LEAD(year) OVER (PARTITION BY country_code ORDER BY year ASC) AS dbt_valid_to,
+      COUNT(*) OVER (PARTITION BY country_code) AS total_versions
+    FROM with_prev
+    WHERE prev_tier IS NULL OR adoption_tier <> prev_tier
+  )
+  SELECT
+    country_code,
+    country_name,
+    adoption_tier,
+    dbt_valid_from,
+    dbt_valid_to,
+    dbt_valid_to IS NULL AS is_current
+  FROM changes
+  WHERE total_versions >= 3
+  ORDER BY country_code ASC, dbt_valid_from ASC;
+explanation: dbt snapshots using check strategy collapse consecutive unchanged observations and emit SCD Type 2 [dbt_valid_from, dbt_valid_to) history rows only when tracked attributes actually transition.
+---
+
+`dbt snapshot` (`strategy='check'`) turns periodic source extracts into Slowly Changing Dimension Type 2 history tables with `[dbt_valid_from, dbt_valid_to)` boundaries.
+
+Over `world_bank_indicators` (`WHERE internet_users_pct IS NOT NULL`), classify each country-year into `adoption_tier`:
+
+- `'High'` when `internet_users_pct >= 75.0`
+- `'Moderate'` when `internet_users_pct >= 40.0`
+- `'Emerging'` otherwise
+
+Keep only change-point rows (`prev_tier IS NULL OR adoption_tier <> prev_tier`), compute `dbt_valid_from = year`, `dbt_valid_to = LEAD(year) OVER (PARTITION BY country_code ORDER BY year ASC)`, and `is_current = (dbt_valid_to IS NULL)`. Filter to countries with `total_versions >= 3` and return `country_code`, `country_name`, `adoption_tier`, `dbt_valid_from`, `dbt_valid_to`, and `is_current`, ordered by `country_code ASC, dbt_valid_from ASC`.

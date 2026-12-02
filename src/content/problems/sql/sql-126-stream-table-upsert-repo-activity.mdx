@@ -1,0 +1,128 @@
+---
+id: sql-126-stream-table-upsert-repo-activity
+title: Stream-Table Upsert Merge for Repository State
+type: sql
+difficulty: intermediate
+module: streaming
+tags:
+  - streaming
+  - stream-table
+  - upsert
+  - github
+datasets:
+  - github_events
+prompt: "Simulate a stateful stream-table upsert over github_events split at TIMESTAMP '2024-01-15 15:15:00'. Aggregate prev_state (created_at < TIMESTAMP '2024-01-15 15:15:00') and stream_delta (created_at >= TIMESTAMP '2024-01-15 15:15:00') each by repo_id (computing MAX(repo_name), event counts, and MAX(created_at)). FULL OUTER JOIN prev_state p and stream_delta d on p.repo_id = d.repo_id, keeping active keys with merged_events >= 10. Classify upsert_action as 'INSERT' (p.repo_id IS NULL), 'UNCHANGED' (d.repo_id IS NULL), or 'UPDATE' (present in both). Return repo_id, repo_name (COALESCE(d.repo_name, p.repo_name)), prev_events, delta_events, merged_events, upsert_action, and latest_event_at (COALESCE(d.delta_latest_at, p.prev_latest_at)), ordered by merged_events DESC, repo_id ASC."
+starterCode: |
+  WITH prev_state AS (
+    SELECT
+      repo_id,
+      MAX(repo_name) AS repo_name,
+      COUNT(*) AS prev_events,
+      MAX(created_at) AS prev_latest_at
+    FROM github_events
+    WHERE created_at < TIMESTAMP '2024-01-15 15:15:00'
+    GROUP BY repo_id
+  ),
+  stream_delta AS (
+    SELECT
+      repo_id,
+      MAX(repo_name) AS repo_name,
+      COUNT(*) AS delta_events,
+      MAX(created_at) AS delta_latest_at
+    FROM github_events
+    WHERE created_at >= TIMESTAMP '2024-01-15 15:15:00'
+    GROUP BY repo_id
+  )
+  -- FULL OUTER JOIN prev_state and stream_delta on repo_id, filter merged_events >= 10, and classify upsert_action
+  SELECT repo_id, repo_name, delta_events FROM stream_delta ORDER BY delta_events DESC LIMIT 10;
+hints:
+  - 'Use FULL OUTER JOIN on p.repo_id = d.repo_id with COALESCE(p.repo_id, d.repo_id) AS repo_id and COALESCE(p.prev_events, 0) + COALESCE(d.delta_events, 0) AS merged_events.'
+  - "Classify upsert_action using CASE WHEN p.repo_id IS NULL THEN 'INSERT' WHEN d.repo_id IS NULL THEN 'UNCHANGED' ELSE 'UPDATE' END."
+  - 'Keep rows with merged_events >= 10 and order by merged_events DESC, repo_id ASC.'
+expectedQuery: |
+  WITH prev_state AS (
+    SELECT
+      repo_id,
+      MAX(repo_name) AS repo_name,
+      COUNT(*) AS prev_events,
+      MAX(created_at) AS prev_latest_at
+    FROM github_events
+    WHERE created_at < TIMESTAMP '2024-01-15 15:15:00'
+    GROUP BY repo_id
+  ),
+  stream_delta AS (
+    SELECT
+      repo_id,
+      MAX(repo_name) AS repo_name,
+      COUNT(*) AS delta_events,
+      MAX(created_at) AS delta_latest_at
+    FROM github_events
+    WHERE created_at >= TIMESTAMP '2024-01-15 15:15:00'
+    GROUP BY repo_id
+  )
+  SELECT
+    COALESCE(p.repo_id, d.repo_id) AS repo_id,
+    COALESCE(d.repo_name, p.repo_name) AS repo_name,
+    COALESCE(p.prev_events, 0) AS prev_events,
+    COALESCE(d.delta_events, 0) AS delta_events,
+    COALESCE(p.prev_events, 0) + COALESCE(d.delta_events, 0) AS merged_events,
+    CASE
+      WHEN p.repo_id IS NULL THEN 'INSERT'
+      WHEN d.repo_id IS NULL THEN 'UNCHANGED'
+      ELSE 'UPDATE'
+    END AS upsert_action,
+    COALESCE(d.delta_latest_at, p.prev_latest_at) AS latest_event_at
+  FROM prev_state p
+  FULL OUTER JOIN stream_delta d
+    ON p.repo_id = d.repo_id
+  WHERE COALESCE(p.prev_events, 0) + COALESCE(d.delta_events, 0) >= 10
+  ORDER BY merged_events DESC, repo_id ASC;
+orderByMatters: true
+solution: |
+  WITH prev_state AS (
+    SELECT
+      repo_id,
+      MAX(repo_name) AS repo_name,
+      COUNT(*) AS prev_events,
+      MAX(created_at) AS prev_latest_at
+    FROM github_events
+    WHERE created_at < TIMESTAMP '2024-01-15 15:15:00'
+    GROUP BY repo_id
+  ),
+  stream_delta AS (
+    SELECT
+      repo_id,
+      MAX(repo_name) AS repo_name,
+      COUNT(*) AS delta_events,
+      MAX(created_at) AS delta_latest_at
+    FROM github_events
+    WHERE created_at >= TIMESTAMP '2024-01-15 15:15:00'
+    GROUP BY repo_id
+  )
+  SELECT
+    COALESCE(p.repo_id, d.repo_id) AS repo_id,
+    COALESCE(d.repo_name, p.repo_name) AS repo_name,
+    COALESCE(p.prev_events, 0) AS prev_events,
+    COALESCE(d.delta_events, 0) AS delta_events,
+    COALESCE(p.prev_events, 0) + COALESCE(d.delta_events, 0) AS merged_events,
+    CASE
+      WHEN p.repo_id IS NULL THEN 'INSERT'
+      WHEN d.repo_id IS NULL THEN 'UNCHANGED'
+      ELSE 'UPDATE'
+    END AS upsert_action,
+    COALESCE(d.delta_latest_at, p.prev_latest_at) AS latest_event_at
+  FROM prev_state p
+  FULL OUTER JOIN stream_delta d
+    ON p.repo_id = d.repo_id
+  WHERE COALESCE(p.prev_events, 0) + COALESCE(d.delta_events, 0) >= 10
+  ORDER BY merged_events DESC, repo_id ASC;
+explanation: Joining materialized stream-table state with incoming micro-batch deltas via FULL OUTER JOIN cleanly separates new INSERT keys, incremented UPDATE keys, and idle UNCHANGED keys.
+---
+
+Streaming table sinks (Kafka Streams KTables, Flink upsert sinks, or Spark `foreachBatch` merges) continually fold incoming micro-batch deltas into a keyed state table.
+
+1. Build `prev_state` (`created_at < TIMESTAMP '2024-01-15 15:15:00'`) and `stream_delta` (`created_at >= TIMESTAMP '2024-01-15 15:15:00'`) aggregated by `repo_id`.
+2. `FULL OUTER JOIN` both tables on `repo_id` and filter to `merged_events >= 10`.
+3. Return `repo_id`, `repo_name` (`COALESCE(d.repo_name, p.repo_name)`), `prev_events`, `delta_events`, `merged_events`, `upsert_action` (`'INSERT'`, `'UPDATE'`, `'UNCHANGED'`), and `latest_event_at`.
+
+Order by `merged_events DESC, repo_id ASC`.

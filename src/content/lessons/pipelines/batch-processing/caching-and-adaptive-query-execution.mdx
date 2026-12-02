@@ -1,0 +1,309 @@
+---
+title: Caching and Adaptive Query Execution
+description: Apply cache and persist storage levels safely without starving execution memory, and configure Spark Adaptive Query Execution for dynamic coalescing and skew joins.
+track: pipelines
+module: batch-processing
+moduleNumber: 11
+order: 6
+difficulty: advanced
+estimatedMinutes: 20
+prerequisites:
+  - partition-tuning-and-spilling
+  - diagnosing-and-fixing-data-skew
+tags:
+  - caching
+  - persist
+  - aqe
+  - spark
+  - optimization
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+An engineer caches an intermediate 40 GB DataFrame "just to be safe," even though only one downstream `.write()` ever reads it. Storage memory crowds out Execution memory, causing every subsequent join to spill onto disk and run slower than before. Meanwhile, on another pipeline, an engineer hardcodes `shuffle.partitions = 200` and watches AQE fix half the job automatically while wondering why a skewed `GROUP BY` still stalls. Knowing when `cache()` pays off, how `StorageLevel` interacts with lineage recomputation, and what Spark **Adaptive Query Execution (AQE)** can and cannot adapt at runtime lets you optimize both memory efficiency and shuffle speed.
+
+## Core idea
+
+**Lineage recomputation vs. `cache()` / `persist()`:** Every Spark DataFrame tracks its transformation lineage back to source files. When a pipeline runs a single action, Spark streams partitions cleanly and discards buffers immediately. However, when a **branching DAG** computes one expensive joined/cleaned `silver_df` and branches into three separate outputs (for example, daily KPIs, ML training features, and data-quality audits), Spark recomputes `silver_df` and every upstream shuffle three times unless you persist it.
+
+Choosing the right **`StorageLevel`**:
+
+- **`df.cache()`** is shorthand for **`df.persist(StorageLevel.MEMORY_AND_DISK)`** on DataFrames: Spark stores deserialized/serialized partitions in executor Storage memory and spills overflow partitions to local SSD so they are never dropped and recomputed.
+- **`MEMORY_ONLY`:** Keeps CPU cost low if data fits comfortably, yet evicts partitions under pressure, forcing expensive partial lineage recomputation on the next branch.
+- **`MEMORY_ONLY_SER` / `DISK_ONLY`:** Trades CPU serialization time for compact memory footprint or zero RAM consumption.
+- **Lifecycle discipline:** `cache()` is lazy (populated only when an action touches all partitions), and `df.unpersist()` MUST be called once downstream branches finish so Storage memory returns to the Execution pool.
+
+```mermaid
+flowchart LR
+  S0["Stage 0 (Scan + Filter + Shuffle Write)"] --> Stats["AQE Reads Real Map Output Bytes"]
+  Stats --> Coalesce["Coalesce Tiny Partitions (200 to 12)"]
+  Stats --> BHJ["Downgrade SMJ to Broadcast Hash Join"]
+  Stats --> Skew["Split Skewed Join Partition (5x+ median)"]
+  Coalesce --> S1["Stage 1 (Re-Optimized Plan)"]
+  BHJ --> S1
+  Skew --> S1
+```
+
+**Adaptive Query Execution (AQE, `spark.sql.adaptive.enabled = true`, enabled by default in Spark 3.2+):** Static Catalyst planning relies on pre-run table metadata, which goes wildly wrong after selective `WHERE` filters or explosions. AQE breaks the DAG at every **Shuffle (`Exchange`) boundary**, waits for Stage N map tasks to report exact partition byte counts and row totals, and dynamically rewrites the unexecuted remainder of the physical plan:
+
+1. **Dynamic Partition Coalescing (`coalescePartitions.enabled = true`):** Merges contiguous empty or tiny post-shuffle partitions (from `shuffle.partitions = 200`) into ~64 MB target partitions (`advisoryPartitionSizeInBytes`), eliminating tiny-task scheduling overhead and small output files automatically.
+2. **Dynamic Join Switching:** If a heavily filtered table shrinks below `autoBroadcastJoinThreshold` after Stage 0 finishes, AQE swaps a planned `SortMergeJoin` into a `BroadcastHashJoin` mid-flight.
+3. **Dynamic Skew Join Optimization (`skewJoin.enabled = true`):** If a join partition exceeds `skewedPartitionFactor` (default `5x` the median partition size) and `skewedPartitionThresholdInBytes` (default `256 MB`), AQE splits that hot partition into smaller chunks and replicates the partner partition automatically. (Note: manual salting still remains necessary for severe `GROUP BY` aggregation skew or when AQE skew thresholds do not trigger.)
+
+```python
+# Illustrative PySpark code (do not run in local system Python without Spark)
+from pyspark import StorageLevel
+
+spark.conf.set("spark.sql.adaptive.enabled", "true")
+spark.conf.set("spark.sql.adaptive.coalescePartitions.enabled", "true")
+spark.conf.set("spark.sql.adaptive.skewJoin.enabled", "true")
+
+shared_df = base_df.join(dim_df, "id").persist(StorageLevel.MEMORY_AND_DISK)
+shared_df.write.mode("overwrite").parquet("s3://lake/out_a/")
+shared_df.groupBy("region").count().write.mode("overwrite").parquet("s3://lake/out_b/")
+shared_df.unpersist()
+```
+
+## Worked example
+
+First, inspect how selective filtering drastically shrinks intermediate row volume in DuckDB on `nyc_yellow_taxi` + `nyc_taxi_zones` (the exact post-filter shrinkage that allows AQE to switch a planned Sort-Merge Join to a Broadcast Hash Join mid-query):
+
+```sql
+WITH filtered_trips AS (
+  SELECT pu_location_id, passenger_count, total_amount
+  FROM nyc_yellow_taxi
+  WHERE passenger_count >= 3 AND total_amount > 20
+),
+summary AS (
+  SELECT
+    z.borough,
+    COUNT(*) AS qualifying_trips,
+    ROUND(SUM(f.total_amount), 2) AS total_revenue
+  FROM filtered_trips f
+  JOIN nyc_taxi_zones z ON f.pu_location_id = z.location_id
+  GROUP BY z.borough
+)
+SELECT
+  borough,
+  qualifying_trips,
+  total_revenue,
+  ROUND(100.0 * qualifying_trips / SUM(qualifying_trips) OVER (), 2) AS share_pct
+FROM summary
+ORDER BY total_revenue DESC;
+```
+
+DuckDB output:
+
+```text
+borough   | qualifying_trips | total_revenue | share_pct
+----------+------------------+---------------+----------
+Manhattan |             1187 |      40240.48 |     80.86
+Queens    |              262 |      20720.27 |     17.85
+N/A       |                4 |        846.18 |      0.27
+Brooklyn  |                8 |        383.78 |      0.54
+Unknown   |                6 |        193.15 |      0.41
+Bronx     |                1 |         51.50 |      0.07
+```
+
+Next, simulate both AQE dynamic partition coalescing (`advisoryPartitionSizeInBytes = 64 MB`) and post-filter row shrinkage (`39,478` -> `1,468` rows) in Python on `nyc_yellow_taxi.parquet`:
+
+```python
+import os
+import polars as pl
+import pyarrow.parquet as pq
+
+data_dir = os.environ.get("DATA_DIR", "public/data")
+taxi_df = pl.from_arrow(pq.read_table(os.path.join(data_dir, "nyc_yellow_taxi.parquet")))
+
+filtered_df = taxi_df.filter((pl.col("passenger_count") >= 3) & (pl.col("total_amount") > 20))
+print(
+    f"Pre-filter rows={taxi_df.height}, post-filter rows={filtered_df.height} "
+    f"({100 * filtered_df.height / taxi_df.height:.1f}% -> AQE broadcast eligible)"
+)
+
+tiny_shuffle_mb = [4, 6, 8, 5, 7, 9, 12, 18, 22, 11]
+advisory_mb = 64
+coalesced, cur = [], 0
+for mb in tiny_shuffle_mb:
+    if cur > 0 and cur + mb > advisory_mb:
+        coalesced.append(cur)
+        cur = mb
+    else:
+        cur += mb
+if cur > 0:
+    coalesced.append(cur)
+
+print(f"Before AQE coalesce (MB): {tiny_shuffle_mb} -> {len(tiny_shuffle_mb)} tasks")
+print(f"After AQE coalesce  (MB): {coalesced} -> {len(coalesced)} tasks")
+```
+
+Python output:
+
+```text
+Pre-filter rows=39478, post-filter rows=1468 (3.7% -> AQE broadcast eligible)
+Before AQE coalesce (MB): [4, 6, 8, 5, 7, 9, 12, 18, 22, 11] -> 10 tasks
+After AQE coalesce  (MB): [51, 51] -> 2 tasks
+```
+
+Notice why AQE matters so much in production: static planning saw `39,478` rows (or multi-terabyte raw partitions), yet after Stage 0 filters down to `3.7%` of rows, AQE can pivot to a Broadcast Hash Join and coalesce `10` tiny shuffle fragments `[4..22] MB` into `2` contiguous `51 MB` tasks automatically!
+
+## Common mistakes
+
+- **Calling `.cache()` on a DataFrame consumed by only one action:** Symptom: memory pressure spikes and execution slows down because Spark spends CPU serializing and pinning data in Storage memory with zero reuse payoff. Fix: reserve `.cache()` strictly for DataFrames reused across multiple downstream actions or iterative ML loops.
+- **Forgetting `.unpersist()` after branches finish:** Symptom: cached intermediate datasets linger in Storage memory for the rest of a long notebook or pipeline, starving later wide joins of Execution RAM and forcing disk spills. Fix: call `df.unpersist(blocking=False)` immediately once downstream outputs are written.
+- **Calling `df.cache().take(1)` or `df.cache().limit(5).show()` expecting full materialization:** Symptom: only 1 partition gets cached while the rest recomputes lazily on the next action. Fix: let the first full branch action (like `.write.parquet(...)`) populate all partitions naturally, or call `.count()` only when pre-warming multiple parallel threads.
+- **Expecting AQE skew join optimization to fix extreme `GROUP BY` hot-key skew:** Symptom: AQE is enabled, yet a `groupBy("repo_id").count()` still hangs on 1 task because AQE's skew splitter targets join exchanges. Fix: apply two-phase partial salting on severely skewed `groupBy` keys.
+
+## Practice
+
+Reinforce skew salting, partition sizing, and live PySpark execution across these exercises:
+
+- <a href={withBase('/problems/py-45-spark-skew-salting-simulator/')}>Implement Two-Phase Salted Join Aggregation in Python</a>: handle hot keys manually when AQE skew thresholds do not apply.
+- <a href={withBase('/problems/py-46-partition-size-coalesce-planner/')}>Plan Spark Partition Counts by Target Byte Size</a>: compute target partition merges matching AQE advisory sizing.
+- <a href={withBase('/labs/04-pyspark-skewed-join/')}>Lab 04: PySpark Batch Job with a Skewed Join Fix</a>: observe behavior with `adaptive.enabled=false` and verify salted execution in PySpark 3.5.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="batch-caching-aqe"
+  questions={[
+    {
+      id: 'q1-when-cache',
+      prompt: 'When does calling df.persist(StorageLevel.MEMORY_AND_DISK) genuinely speed up a Spark job?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Before a single final .write.parquet() action.',
+          explanation: 'Caching before a single action adds memory/disk overhead without avoiding any recomputation.',
+        },
+        {
+          label: 'B',
+          text: 'When an expensive cleaned/joined DataFrame branches into two or more distinct downstream actions (e.g., two writes or a write plus an audit check).',
+          explanation: 'Persisting shared intermediates prevents Spark from re-reading and re-shuffling the entire upstream lineage for each branch.',
+        },
+        {
+          label: 'C',
+          text: 'Right after spark.read.parquet() when no filter is applied.',
+          explanation: 'Scanning Parquet sequentially is often just as fast as reading serialized cache unless reused heavily.',
+        },
+        {
+          label: 'D',
+          text: 'Whenever you want to increase spark.sql.shuffle.partitions.',
+          explanation: 'persist() does not alter partition counts.',
+        },
+      ],
+    },
+    {
+      id: 'q2-aqe-trigger',
+      prompt: 'At which points in a Spark DAG does Adaptive Query Execution (AQE) re-optimize the remaining physical plan?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'At Shuffle (Exchange) query-stage boundaries once upstream map output statistics become known.',
+          explanation: 'AQE materializes each shuffle stage, inspects actual byte and row statistics, and updates downstream stages before scheduling them.',
+        },
+        {
+          label: 'B',
+          text: 'Only before Stage 0 starts reading Parquet footers.',
+          explanation: 'Pre-execution optimization is static Catalyst planning, not AQE.',
+        },
+        {
+          label: 'C',
+          text: 'After every single narrow withColumn() call.',
+          explanation: 'Narrow steps fuse into whole-stage codegen without breaking for AQE.',
+        },
+        {
+          label: 'D',
+          text: 'Only after the entire job fails with OOM.',
+          explanation: 'AQE runs proactively between stages during normal execution.',
+        },
+      ],
+    },
+    {
+      id: 'q3-aqe-coalesce',
+      prompt: 'How does AQE dynamic partition coalescing solve the "shuffle.partitions = 200 on small data" problem?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'It deletes rows from empty partitions.',
+          explanation: 'AQE preserves all rows cleanly.',
+        },
+        {
+          label: 'B',
+          text: 'It forces every job onto the Spark Driver.',
+          explanation: 'Coalesced tasks still run distributed across executors.',
+        },
+        {
+          label: 'C',
+          text: 'It reads actual shuffle map byte counts and merges adjacent tiny partitions into contiguous ~advisoryPartitionSizeInBytes partitions.',
+          explanation: 'Merging tiny partitions eliminates small-task scheduling overhead and prevents hundreds of tiny output files.',
+        },
+        {
+          label: 'D',
+          text: 'It converts Parquet files to CSV.',
+          explanation: 'AQE optimizes physical shuffle readers without changing output file formats.',
+        },
+      ],
+    },
+    {
+      id: 'q4-unpersist-bug',
+      prompt: 'What happens if you cache a 30 GB DataFrame early in a multi-step job and never call unpersist()?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Spark deletes the source Parquet files on S3.',
+          explanation: 'Source files are never modified by caching.',
+        },
+        {
+          label: 'B',
+          text: 'AQE disables itself immediately.',
+          explanation: 'AQE stays enabled, though memory pressure rises.',
+        },
+        {
+          label: 'C',
+          text: 'Catalyst skips predicate pushdown on other tables.',
+          explanation: 'Caching does not alter logical optimization of unrelated tables.',
+        },
+        {
+          label: 'D',
+          text: 'The cached blocks occupy unified Storage memory, squeezing Execution memory and causing later joins/sorts to spill to disk.',
+          explanation: 'Releasing unused caches with unpersist() restores memory to the Execution pool.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (cache only when reused across multiple actions), 2-A (AQE re-plans at shuffle boundaries), 3-C (AQE merges tiny
+    partitions using runtime byte stats), 4-D (forgetting unpersist starves Execution memory).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Apache Spark Documentation: Adaptive Query Execution (AQE)',
+      url: 'https://spark.apache.org/docs/latest/sql-performance-tuning.html#adaptive-query-execution',
+      note: 'Official settings for coalescePartitions, skewedPartitionFactor, and dynamic broadcast conversion.',
+    },
+    {
+      title: 'Apache Spark Programming Guide: RDD & DataFrame Persistence',
+      url: 'https://spark.apache.org/docs/latest/rdd-programming-guide.html#rdd-persistence',
+      note: 'Comparison of MEMORY_ONLY, MEMORY_AND_DISK, serialized storage levels, and unpersist behavior.',
+    },
+  ]}
+/>

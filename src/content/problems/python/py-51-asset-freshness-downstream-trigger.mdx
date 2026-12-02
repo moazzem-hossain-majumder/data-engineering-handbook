@@ -1,0 +1,86 @@
+---
+id: py-51-asset-freshness-downstream-trigger
+title: Evaluate Software-Defined Asset Freshness SLAs
+type: python
+difficulty: intermediate
+module: orchestration
+tags:
+  - dagster
+  - orchestration
+  - assets
+  - freshness
+prompt: Implement find_stale_assets(assets, now_ts) to detect downstream software-defined assets whose materializations lag behind upstream updates or violate maximum freshness SLA minutes.
+starterCode: |
+  def find_stale_assets(
+      assets: dict[str, dict[str, object]],
+      now_ts: int,
+  ) -> list[str]:
+      # Mark assets stale if never materialized, older than sla_minutes, or older than any upstream asset (recursively)
+      raise NotImplementedError
+hints:
+  - 'An asset is stale if last_materialized is None or (now_ts - last_materialized) > sla_minutes * 60.'
+  - 'An asset is also stale if any upstream parent was materialized more recently than itself, OR if any upstream parent is itself stale.'
+  - 'Propagate staleness downstream across asset dependencies and return sorted stale asset names.'
+solution: |
+  def find_stale_assets(
+      assets: dict[str, dict[str, object]],
+      now_ts: int,
+  ) -> list[str]:
+      for name, spec in assets.items():
+          for up in spec.get("upstreams", []):
+              if up not in assets:
+                  raise ValueError(f"Asset {name!r} references unknown upstream {up!r}")
+
+      memo: dict[str, bool] = {}
+      visiting: set[str] = set()
+
+      def is_stale(name: str) -> bool:
+          if name in memo:
+              return memo[name]
+          if name in visiting:
+              raise ValueError(f"Cycle detected involving asset {name!r}")
+          visiting.add(name)
+
+          spec = assets[name]
+          last_mat = spec.get("last_materialized")
+          sla_mins = int(spec.get("sla_minutes", 60))
+          stale = last_mat is None or (now_ts - int(last_mat)) > sla_mins * 60
+
+          for up in spec.get("upstreams", []):
+              up_mat = assets[up].get("last_materialized")
+              if is_stale(up) or (last_mat is not None and up_mat is not None and int(up_mat) > int(last_mat)):
+                  stale = True
+
+          visiting.remove(name)
+          memo[name] = stale
+          return stale
+
+      return sorted(name for name in assets if is_stale(name))
+tests: |
+  def test_detects_sla_expiry_and_upstream_propagation():
+      assets = {
+          "raw_events": {"upstreams": [], "last_materialized": 1000, "sla_minutes": 60},
+          "stg_events": {"upstreams": ["raw_events"], "last_materialized": 950, "sla_minutes": 120},
+          "mart_kpis": {"upstreams": ["stg_events"], "last_materialized": 960, "sla_minutes": 120},
+          "independent_dim": {"upstreams": [], "last_materialized": 3500, "sla_minutes": 60},
+      }
+      # now_ts=3600: stg_events (950 < raw_events 1000) is stale -> cascades to mart_kpis
+      assert find_stale_assets(assets, now_ts=3600) == ["mart_kpis", "stg_events"]
+
+      # now_ts=5000: raw_events age 4000s > 3600s -> entire downstream chain becomes stale
+      assert find_stale_assets(assets, now_ts=5000) == ["mart_kpis", "raw_events", "stg_events"]
+
+
+  def test_never_materialized_asset_is_stale():
+      assets = {"brand_new": {"upstreams": [], "last_materialized": None, "sla_minutes": 1440}}
+      assert find_stale_assets(assets, now_ts=100) == ["brand_new"]
+explanation: Asset-based orchestrators propagate upstream updates and SLA expirations downstream so analytical marts never serve stale parent snapshots quietly.
+---
+
+Implement `find_stale_assets(assets: dict[str, dict[str, object]], now_ts: int) -> list[str]`.
+
+Requirements:
+
+- Each asset entry maps `"upstreams"` (`list[str]`), `"last_materialized"` (`int | None` epoch seconds), and `"sla_minutes"` (`int`).
+- Mark an asset stale if `last_materialized is None`, if `now_ts - last_materialized > sla_minutes * 60`, if any upstream has a newer `last_materialized`, or if any upstream is itself stale.
+- Validate missing upstreams and cycles (`ValueError`) and return sorted stale asset names.

@@ -1,0 +1,145 @@
+---
+id: sql-108-api-dedup-overlapping-lookback-window
+title: Overlapping API Lookback Window Deduplication
+type: sql
+difficulty: advanced
+module: ingestion
+tags:
+  - ingestion
+  - deduplication
+  - lookback-window
+  - github
+datasets:
+  - github_events
+prompt: "Simulate two overlapping API lookback pulls over github_events: pull_seq = 1 covering [2024-01-15 15:00:00, 2024-01-15 15:18:00) and pull_seq = 2 covering [2024-01-15 15:12:00, 2024-01-15 15:30:00). Combine both pulls via UNION ALL, measure raw_pulled_events per event_minute (DATE_TRUNC('minute', created_at)), then deduplicate to 1 row per event_id keeping pull_seq DESC. Return event_minute, raw_pulled_events, deduped_events, duplicates_dropped (raw_pulled_events - deduped_events), and push_events (post-dedup PushEvent count), ordered by event_minute ASC."
+starterCode: |
+  WITH overlapping_pulls AS (
+    SELECT event_id, event_type, created_at, 1 AS pull_seq
+    FROM github_events
+    WHERE created_at >= TIMESTAMP '2024-01-15 15:00:00'
+      AND created_at < TIMESTAMP '2024-01-15 15:18:00'
+    UNION ALL
+    SELECT event_id, event_type, created_at, 2 AS pull_seq
+    FROM github_events
+    WHERE created_at >= TIMESTAMP '2024-01-15 15:12:00'
+      AND created_at < TIMESTAMP '2024-01-15 15:30:00'
+  )
+  SELECT
+    DATE_TRUNC('minute', created_at) AS event_minute,
+    COUNT(*) AS raw_pulled_events
+  FROM overlapping_pulls
+  -- Deduplicate overlapping_pulls by event_id keeping pull_seq DESC and join back to compute deduped_events, duplicates_dropped, and push_events
+  GROUP BY event_minute;
+hints:
+  - "Compute raw_per_min by grouping overlapping_pulls by DATE_TRUNC('minute', created_at) before deduplicating."
+  - 'In a deduped CTE, apply ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY pull_seq DESC) = 1 to collapse the 6-minute overlap (15:12 to 15:17).'
+  - 'Join raw_per_min and clean_per_min on event_minute, compute raw_pulled_events - deduped_events AS duplicates_dropped, and order by event_minute ASC.'
+expectedQuery: |
+  WITH overlapping_pulls AS (
+    SELECT event_id, event_type, created_at, 1 AS pull_seq
+    FROM github_events
+    WHERE created_at >= TIMESTAMP '2024-01-15 15:00:00'
+      AND created_at < TIMESTAMP '2024-01-15 15:18:00'
+    UNION ALL
+    SELECT event_id, event_type, created_at, 2 AS pull_seq
+    FROM github_events
+    WHERE created_at >= TIMESTAMP '2024-01-15 15:12:00'
+      AND created_at < TIMESTAMP '2024-01-15 15:30:00'
+  ),
+  raw_per_min AS (
+    SELECT
+      DATE_TRUNC('minute', created_at) AS event_minute,
+      COUNT(*) AS raw_pulled_events
+    FROM overlapping_pulls
+    GROUP BY event_minute
+  ),
+  deduped AS (
+    SELECT event_id, event_type, created_at
+    FROM (
+      SELECT
+        event_id,
+        event_type,
+        created_at,
+        ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY pull_seq DESC) AS rn
+      FROM overlapping_pulls
+    ) ranked
+    WHERE rn = 1
+  ),
+  clean_per_min AS (
+    SELECT
+      DATE_TRUNC('minute', created_at) AS event_minute,
+      COUNT(*) AS deduped_events,
+      COUNT(*) FILTER (WHERE event_type = 'PushEvent') AS push_events
+    FROM deduped
+    GROUP BY event_minute
+  )
+  SELECT
+    r.event_minute,
+    r.raw_pulled_events,
+    c.deduped_events,
+    r.raw_pulled_events - c.deduped_events AS duplicates_dropped,
+    c.push_events
+  FROM raw_per_min r
+  JOIN clean_per_min c
+    ON r.event_minute = c.event_minute
+  ORDER BY r.event_minute ASC;
+orderByMatters: true
+solution: |
+  WITH overlapping_pulls AS (
+    SELECT event_id, event_type, created_at, 1 AS pull_seq
+    FROM github_events
+    WHERE created_at >= TIMESTAMP '2024-01-15 15:00:00'
+      AND created_at < TIMESTAMP '2024-01-15 15:18:00'
+    UNION ALL
+    SELECT event_id, event_type, created_at, 2 AS pull_seq
+    FROM github_events
+    WHERE created_at >= TIMESTAMP '2024-01-15 15:12:00'
+      AND created_at < TIMESTAMP '2024-01-15 15:30:00'
+  ),
+  raw_per_min AS (
+    SELECT
+      DATE_TRUNC('minute', created_at) AS event_minute,
+      COUNT(*) AS raw_pulled_events
+    FROM overlapping_pulls
+    GROUP BY event_minute
+  ),
+  deduped AS (
+    SELECT event_id, event_type, created_at
+    FROM (
+      SELECT
+        event_id,
+        event_type,
+        created_at,
+        ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY pull_seq DESC) AS rn
+      FROM overlapping_pulls
+    ) ranked
+    WHERE rn = 1
+  ),
+  clean_per_min AS (
+    SELECT
+      DATE_TRUNC('minute', created_at) AS event_minute,
+      COUNT(*) AS deduped_events,
+      COUNT(*) FILTER (WHERE event_type = 'PushEvent') AS push_events
+    FROM deduped
+    GROUP BY event_minute
+  )
+  SELECT
+    r.event_minute,
+    r.raw_pulled_events,
+    c.deduped_events,
+    r.raw_pulled_events - c.deduped_events AS duplicates_dropped,
+    c.push_events
+  FROM raw_per_min r
+  JOIN clean_per_min c
+    ON r.event_minute = c.event_minute
+  ORDER BY r.event_minute ASC;
+explanation: Pulling overlapping lookback windows captures delayed API events safely only when downstream deduplication collapses duplicate event_id keys in favor of the latest pull_seq.
+---
+
+API extractors frequently apply a safety lookback overlap (here `15:12` to `15:18`) so eventually consistent endpoints do not miss late writes. Downstream staging must collapse duplicate `event_id` records deterministically.
+
+1. Union `pull_seq = 1` (`15:00:00` to `< 15:18:00`) and `pull_seq = 2` (`15:12:00` to `< 15:30:00`) from `github_events`.
+2. Compute `raw_pulled_events` per `event_minute = DATE_TRUNC('minute', created_at)`.
+3. Deduplicate on `event_id` keeping `pull_seq DESC`, then compute `deduped_events`, `duplicates_dropped`, and post-dedup `push_events`.
+
+Order by `event_minute ASC`.

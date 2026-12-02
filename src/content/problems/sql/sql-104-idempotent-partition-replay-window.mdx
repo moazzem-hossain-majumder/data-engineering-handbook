@@ -1,0 +1,69 @@
+---
+id: sql-104-idempotent-partition-replay-window
+title: Idempotent Daily Partition Replay Window
+type: sql
+difficulty: beginner
+module: ingestion
+tags:
+  - ingestion
+  - idempotency
+  - partitioning
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+prompt: "Build an idempotent daily partition replay query for 2024-01-15 over nyc_yellow_taxi using the half-open window pickup_at >= TIMESTAMP '2024-01-15 00:00:00' AND pickup_at < TIMESTAMP '2024-01-16 00:00:00' and keeping valid trips with fare_amount > 0 AND trip_distance > 0. Group by partition_date (CAST(pickup_at AS DATE)) and payment_type, returning partition_date, payment_type, trip_count (COUNT(*)), avg_fare (ROUND(AVG(fare_amount), 2)), and total_revenue (ROUND(SUM(total_amount), 2)), ordered by payment_type ASC."
+starterCode: |
+  SELECT
+    CAST(pickup_at AS DATE) AS partition_date,
+    payment_type,
+    COUNT(*) AS trip_count
+  FROM nyc_yellow_taxi
+  WHERE pickup_at >= TIMESTAMP '2024-01-15 00:00:00'
+  -- Bound < TIMESTAMP '2024-01-16 00:00:00', filter fare_amount > 0 AND trip_distance > 0, and add avg_fare and total_revenue
+  GROUP BY partition_date, payment_type;
+hints:
+  - "Use pickup_at >= TIMESTAMP '2024-01-15 00:00:00' AND pickup_at < TIMESTAMP '2024-01-16 00:00:00' to isolate the exact 24-hour partition."
+  - 'Filter out zero/negative fare and distance rows via fare_amount > 0 AND trip_distance > 0.'
+  - 'Compute ROUND(AVG(fare_amount), 2) AS avg_fare, ROUND(SUM(total_amount), 2) AS total_revenue, and order by payment_type ASC.'
+expectedQuery: |
+  SELECT
+    CAST(pickup_at AS DATE) AS partition_date,
+    payment_type,
+    COUNT(*) AS trip_count,
+    ROUND(AVG(fare_amount), 2) AS avg_fare,
+    ROUND(SUM(total_amount), 2) AS total_revenue
+  FROM nyc_yellow_taxi
+  WHERE pickup_at >= TIMESTAMP '2024-01-15 00:00:00'
+    AND pickup_at < TIMESTAMP '2024-01-16 00:00:00'
+    AND fare_amount > 0
+    AND trip_distance > 0
+  GROUP BY partition_date, payment_type
+  ORDER BY payment_type ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    CAST(pickup_at AS DATE) AS partition_date,
+    payment_type,
+    COUNT(*) AS trip_count,
+    ROUND(AVG(fare_amount), 2) AS avg_fare,
+    ROUND(SUM(total_amount), 2) AS total_revenue
+  FROM nyc_yellow_taxi
+  WHERE pickup_at >= TIMESTAMP '2024-01-15 00:00:00'
+    AND pickup_at < TIMESTAMP '2024-01-16 00:00:00'
+    AND fare_amount > 0
+    AND trip_distance > 0
+  GROUP BY partition_date, payment_type
+  ORDER BY payment_type ASC;
+explanation: Isolating a single half-open partition window ensures re-running or overwriting the 2024-01-15 partition produces identical metrics regardless of how many times the job retries.
+---
+
+Idempotent batch ingestion replaces or overwrites one exact **date partition** at a time (`[day_start, next_day_start)`) so retries and backfills never double-count adjacent days.
+
+Compute the replacement aggregates for partition `2024-01-15` in `nyc_yellow_taxi`:
+
+- Filter `pickup_at >= TIMESTAMP '2024-01-15 00:00:00' AND pickup_at < TIMESTAMP '2024-01-16 00:00:00'`.
+- Keep valid metered rides where `fare_amount > 0 AND trip_distance > 0`.
+- Group by `partition_date = CAST(pickup_at AS DATE)` and `payment_type`.
+- Return `partition_date`, `payment_type`, `trip_count`, `avg_fare` (`ROUND(AVG(fare_amount), 2)`), and `total_revenue` (`ROUND(SUM(total_amount), 2)`).
+
+Order by `payment_type ASC`.

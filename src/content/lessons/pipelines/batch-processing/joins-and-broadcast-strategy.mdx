@@ -1,0 +1,298 @@
+---
+title: Joins and Broadcast Strategy
+description: Choose between Broadcast Hash Join, Sort-Merge Join, and Shuffle Hash Join while sizing spark.sql.autoBroadcastJoinThreshold to avoid driver OOM.
+track: pipelines
+module: batch-processing
+moduleNumber: 11
+order: 3
+difficulty: intermediate
+estimatedMinutes: 20
+prerequisites:
+  - spark-dataframe-and-sql-api
+tags:
+  - joins
+  - broadcast-join
+  - sort-merge-join
+  - shuffle-hash-join
+  - spark
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Joining a 1 TB fact table of taxi trips against a 4 KB lookup table of 265 NYC zones takes 12 seconds if the small zone table broadcasts to every executor, or 25 minutes if Spark shuffles and sorts 1 TB of trips over the network. Conversely, forcing a broadcast on an 800 MB dimension table crashes the Spark Driver before a single row matches. Choosing the right physical join strategy and sizing `spark.sql.autoBroadcastJoinThreshold` accurately keeps wide pipeline stages fast without blowing driver memory.
+
+## Core idea
+
+Catalyst selects among three primary distributed join algorithms depending on table size estimates, join type, and configuration flags:
+
+1. **Broadcast Hash Join (BHJ):** When one join input is below `spark.sql.autoBroadcastJoinThreshold` (default `10 MB`), the Driver collects the small table (`BroadcastExchange`), builds an in-memory `HashedRelation` lookup table, and ships an identical copy to every executor. The massive fact table stays stationary in its existing partitions and streams past the local hash table with **zero fact-table shuffle** and **zero sorting**. Join-type constraints still apply: a `LEFT OUTER JOIN` can only broadcast the right side (never the left table whose unmatched rows must survive), and a `FULL OUTER JOIN` cannot broadcast either side.
+2. **Sort-Merge Join (SMJ):** Spark's default scalable strategy when both sides exceed the broadcast threshold (`spark.sql.join.preferSortMergeJoin = true`). Both tables undergo a network **Exchange** (hash-partitioned on the join key), an in-partition **Sort**, and a linear streaming merge walk. SMJ spills cleanly to local disk when partitions exceed RAM, making it safe for multi-terabyte joins at the cost of network shuffle plus `O(N log N)` sorting.
+3. **Shuffle Hash Join (SHJ):** Both tables shuffle across the network on the join key (`Exchange`), and each reducer task builds an in-memory hash table on its smaller partition without sorting. SHJ beats SMJ on CPU when one side's partition fits comfortably in executor memory (typically 3x+ smaller than the probe partition), yet triggers an executor `OutOfMemoryError` if a skewed partition blows past RAM because Spark's hash map cannot spill mid-build as gracefully as SMJ.
+
+```mermaid
+flowchart TD
+  Check{"Smaller table <= broadcast threshold?"} -->|"Yes (and outer join allows)"| BHJ["Broadcast Hash Join (Driver collects + ships to executors; 0 fact shuffle)"]
+  Check -->|"No"| Fit{"Can one side partition fit safely in RAM?"}
+  Fit -->|"Yes + preferSortMergeJoin=false"| SHJ["Shuffle Hash Join (Shuffle both, hash smaller, no sort)"]
+  Fit -->|"No (default safe path)"| SMJ["Sort-Merge Join (Shuffle both, sort both, spill-safe merge)"]
+```
+
+**The Broadcast Size Limit and Driver OOM Risk:** Parquet compresses dictionaries and repeated strings aggressively on disk. A 9 MB Zstd-compressed Parquet dimension table can expand 4x to 10x into 60–90 MB of Java objects and `UnsafeHashedRelation` buffers inside Driver RAM. Raising `autoBroadcastJoinThreshold` blindly (for example, to `512 MB`) invites three production failures:
+
+- **Driver `OutOfMemoryError`:** Collecting a 512 MB table across partitions into Driver heap alongside JVM metadata easily exceeds `spark.driver.memory` or `spark.driver.maxResultSize`.
+- **`BroadcastTimeoutException`:** If building or transferring the broadcast exceeds `spark.sql.broadcastTimeout` (default `300s`), the stage aborts completely.
+- **Executor Memory Pressure:** Every executor reserves a full copy of the broadcast hash map inside execution memory concurrently across all running tasks.
+
+```python
+# Illustrative PySpark code (do not run in local system Python without Spark)
+from pyspark.sql import functions as F
+
+# Explicit broadcast hint works even when table statistics are stale or disabled
+enriched = trips_df.join(
+    F.broadcast(zones_df.select("location_id", "borough", "zone")),
+    trips_df["pu_location_id"] == zones_df["location_id"],
+    how="left",
+)
+```
+
+## Worked example
+
+First, run the NYC taxi-to-zone join in DuckDB after pre-aggregating `nyc_yellow_taxi` by `pu_location_id`, demonstrating why keeping the dimension side tiny (265 rows) makes broadcast lookup joins trivial:
+
+```sql
+WITH zone_totals AS (
+  SELECT
+    pu_location_id,
+    COUNT(*) AS trips,
+    SUM(total_amount) AS raw_revenue
+  FROM nyc_yellow_taxi
+  GROUP BY pu_location_id
+)
+SELECT
+  z.borough,
+  COUNT(DISTINCT z.location_id) AS active_zones,
+  SUM(zt.trips) AS total_trips,
+  ROUND(SUM(zt.raw_revenue), 2) AS borough_revenue
+FROM zone_totals zt
+JOIN nyc_taxi_zones z
+  ON zt.pu_location_id = z.location_id
+GROUP BY z.borough
+ORDER BY borough_revenue DESC
+LIMIT 6;
+```
+
+DuckDB output:
+
+```text
+borough   | active_zones | total_trips | borough_revenue
+----------+--------------+-------------+----------------
+Manhattan |           62 |       35288 |       807253.84
+Queens    |           53 |        3613 |       256282.87
+Brooklyn  |           54 |         320 |        11080.95
+Unknown   |            1 |         138 |         4415.53
+Bronx     |           31 |          91 |         3267.60
+N/A       |            1 |          27 |         3143.41
+```
+
+Next, measure the actual compressed-disk vs. in-memory Arrow expansion ratio for `nyc_taxi_zones.parquet` and `nyc_yellow_taxi.parquet`, and model total network bytes transferred under Broadcast Hash Join vs. Sort-Merge Join across 4, 16, and 64 executors:
+
+```python
+import os
+import pyarrow.parquet as pq
+
+data_dir = os.environ.get("DATA_DIR", "public/data")
+zones_path = os.path.join(data_dir, "nyc_taxi_zones.parquet")
+taxi_path = os.path.join(data_dir, "nyc_yellow_taxi.parquet")
+
+zones_disk = os.path.getsize(zones_path)
+taxi_disk = os.path.getsize(taxi_path)
+zones_ram = pq.read_table(zones_path).nbytes
+taxi_ram = pq.read_table(taxi_path).nbytes
+
+print(f"Zones: disk={zones_disk} B, Arrow RAM={zones_ram} B ({zones_ram / zones_disk:.1f}x expansion)")
+print(f"Taxi:  disk={taxi_disk} B, Arrow RAM={taxi_ram} B ({taxi_ram / taxi_disk:.1f}x expansion)")
+
+for executors in (4, 16, 64):
+    bhj_net = zones_ram * executors
+    smj_shuffle = zones_ram + taxi_ram
+    print(
+        f"executors={executors:2d} | BHJ network={bhj_net:8d} B (shuffle=0) | "
+        f"SMJ shuffle={smj_shuffle:8d} B"
+    )
+```
+
+Python output:
+
+```text
+Zones: disk=3963 B, Arrow RAM=12957 B (3.3x expansion)
+Taxi:  disk=654036 B, Arrow RAM=3222395 B (4.9x expansion)
+executors= 4 | BHJ network=   51828 B (shuffle=0) | SMJ shuffle= 3235352 B
+executors=16 | BHJ network=  207312 B (shuffle=0) | SMJ shuffle= 3235352 B
+executors=64 | BHJ network=  829248 B (shuffle=0) | SMJ shuffle= 3235352 B
+```
+
+Notice two crucial sizing insights:
+
+- **In-memory size governs broadcast risk:** Even in compact Arrow buffers, `nyc_taxi_zones.parquet` expands `3.3x` and `nyc_yellow_taxi.parquet` expands `4.9x` compared to Zstd Parquet on disk. JVM object overhead in Spark amplifies this gap further.
+- **Broadcast scales with executor count:** On 16 executors, broadcasting `nyc_taxi_zones` transfers `207,312` bytes total with `0` shuffle bytes, cutting network traffic by `93.6%` relative to Sort-Merge (`3,235,352` bytes). Yet if `executors` grew to `500` and the broadcast table were `50 MB` in memory, `50 MB * 500 = 25 GB` would flood the Driver network link!
+
+## Common mistakes
+
+- **Setting `autoBroadcastJoinThreshold` above 100–200 MB based on compressed Parquet file size:** Symptom: Driver dies with `OutOfMemoryError` or `BroadcastTimeoutException` during `BroadcastExchange` when a 60 MB Parquet table inflates to 400 MB in memory. Fix: project only needed columns and filter dimension rows before broadcasting, and monitor deserialized sizes in Spark UI.
+- **Placing `F.broadcast(fact_df)` on the preserved side of a `LEFT OUTER JOIN`:** Symptom: Spark ignores the broadcast hint and falls back to `SortMergeJoin`, puzzling engineers who expect zero shuffle. Fix: only broadcast the nullable/lookup side (`right` table in a `left` join), or filter before joining.
+- **Disabling broadcasts globally (`autoBroadcastJoinThreshold = -1`) after one Driver OOM:** Symptom: every small lookup join across the entire Spark job degrades into multi-stage Sort-Merge shuffles. Fix: keep the default 10 MB threshold and override specific oversized tables with `df.hint("MERGE")` (or `NO_BROADCAST_HASH`).
+- **Joining keys with mismatched types (e.g., `INT` vs `STRING`):** Symptom: Spark injects implicit casts that block bucketed/partitioned join reuse and distort hash distributions. Fix: cast join keys explicitly to matching types during Silver modeling.
+
+## Practice
+
+Analyze broadcast crossover points and run small-dimension revenue joins across these exercises:
+
+- <a href={withBase('/problems/sql-118-broadcast-small-dimension-revenue/')}>Compute Borough Revenue via Small Dimension Join</a>: enrich taxi trip metrics cleanly against compact zone lookup tables.
+- <a href={withBase('/problems/py-48-broadcast-vs-shuffle-cost-estimator/')}>Choose Broadcast Hash vs Sort-Merge Join Plan</a>: implement the network vs. shuffle estimator comparing Broadcast Hash and
+  Sort-Merge plans.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="batch-joins-broadcast"
+  questions={[
+    {
+      id: 'q1-bhj-mechanic',
+      prompt: 'Why does Broadcast Hash Join eliminate shuffling on the large fact table?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'It sorts both tables on disk before joining.',
+          explanation: 'Sorting both tables describes Sort-Merge Join.',
+        },
+        {
+          label: 'B',
+          text: 'Every executor receives a complete in-memory copy of the small table, so each fact partition probes locally without moving across the network.',
+          explanation: 'Replicating the small HashedRelation to all executors allows map-side streaming probes over stationary fact partitions.',
+        },
+        {
+          label: 'C',
+          text: 'It deletes unmatched fact rows before scanning Parquet.',
+          explanation: 'Fact rows are still scanned completely on each executor.',
+        },
+        {
+          label: 'D',
+          text: 'It runs the entire join inside the Spark Driver JVM.',
+          explanation: 'Only the small table passes through the Driver; the join probe runs in parallel across executors.',
+        },
+      ],
+    },
+    {
+      id: 'q2-outer-broadcast',
+      prompt: 'Which outer join CANNOT use Broadcast Hash Join on its left table?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'trips_df.join(zones_df, ..., "left") trying to broadcast trips_df',
+          explanation: 'In a LEFT OUTER JOIN, unmatched rows from the left table must be emitted once; broadcasting the left side across partitions would emit duplicates.',
+        },
+        {
+          label: 'B',
+          text: 'trips_df.join(zones_df, ..., "left") broadcasting zones_df',
+          explanation: 'Broadcasting the right side of a LEFT OUTER JOIN is valid and widely used.',
+        },
+        {
+          label: 'C',
+          text: 'zones_df.join(trips_df, ..., "right") broadcasting zones_df',
+          explanation: 'In a RIGHT OUTER JOIN, broadcasting the left lookup table is valid.',
+        },
+        {
+          label: 'D',
+          text: 'trips_df.join(zones_df, ..., "inner") broadcasting zones_df',
+          explanation: 'INNER JOIN supports broadcasting either side.',
+        },
+      ],
+    },
+    {
+      id: 'q3-driver-oom',
+      prompt: 'A Parquet lookup table is 8 MB on S3, yet raising autoBroadcastJoinThreshold triggers a Driver OOM. What is the most likely cause?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Sort-Merge Join accidentally ran in parallel.',
+          explanation: 'SMJ runs on executors and does not collect a table to the Driver.',
+        },
+        {
+          label: 'B',
+          text: 'S3 throttled HTTP range requests.',
+          explanation: 'Throttling slows reads rather than exhausting Driver heap.',
+        },
+        {
+          label: 'C',
+          text: 'Dictionary- and Zstd-compressed Parquet data expanded 5x-10x into uncompressed JVM objects and hash buffers on the Driver.',
+          explanation: 'Broadcast thresholds compare estimated in-memory size, and wide compressed strings inflate dramatically when materialized.',
+        },
+        {
+          label: 'D',
+          text: 'Parquet footers only store 10 rows.',
+          explanation: 'Parquet footers store metadata for all row groups.',
+        },
+      ],
+    },
+    {
+      id: 'q4-smj-vs-shj',
+      prompt: 'Why does Spark default to Sort-Merge Join instead of Shuffle Hash Join for large non-broadcast tables?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Sort-Merge Join avoids all network traffic.',
+          explanation: 'Both SMJ and SHJ shuffle both tables over the network on the join key.',
+        },
+        {
+          label: 'B',
+          text: 'Shuffle Hash Join cannot run on integer keys.',
+          explanation: 'SHJ supports all hashable key types.',
+        },
+        {
+          label: 'C',
+          text: 'Sort-Merge Join disables Tungsten codegen.',
+          explanation: 'SMJ uses Tungsten whole-stage codegen cleanly.',
+        },
+        {
+          label: 'D',
+          text: 'Sort-Merge Join spills sorted partitions safely to disk under memory pressure, whereas Shuffle Hash Join fails with OOM if a build partition exceeds RAM.',
+          explanation: 'Spill safety makes SMJ far more resilient for unpredictable multi-gigabyte shuffles.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (local executor hash map avoids fact shuffle), 2-A (cannot broadcast the preserved side of a LEFT OUTER JOIN), 3-C
+    (compressed Parquet inflates in JVM heap), 4-D (SMJ spills safely under memory pressure).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Apache Spark Documentation: Performance Tuning & Join Strategy Hints',
+      url: 'https://spark.apache.org/docs/latest/sql-performance-tuning.html',
+      note: 'Reference on BROADCAST, MERGE, SHUFFLE_HASH, and SHUFFLE_REPLICATE_NL join hints and thresholds.',
+    },
+    {
+      title: 'Databricks: Join Optimization Strategies in Spark SQL',
+      url: 'https://docs.databricks.com/en/optimizations/index.html',
+      note: 'Detailed operational guide on BroadcastHashJoin, SortMergeJoin, and avoiding Driver OOM.',
+    },
+  ]}
+/>

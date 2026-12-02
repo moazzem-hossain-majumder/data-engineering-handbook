@@ -136,6 +136,11 @@ def verify_lesson_worked_examples() -> tuple[int, int]:
         "data-modeling",
         "warehouses-and-lakehouses",
         "file-formats-and-storage",
+        "ingestion",
+        "transformation-with-dbt",
+        "batch-processing",
+        "orchestration",
+        "streaming",
     }
     target_py_modules = {
         "python-for-data",
@@ -143,6 +148,11 @@ def verify_lesson_worked_examples() -> tuple[int, int]:
         "databases",
         "data-modeling",
         "warehouses-and-lakehouses",
+        "ingestion",
+        "transformation-with-dbt",
+        "batch-processing",
+        "orchestration",
+        "streaming",
     }
 
     for lp in sorted(LESSONS_DIR.rglob("*.mdx")):

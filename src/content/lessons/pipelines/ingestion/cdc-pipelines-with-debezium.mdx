@@ -1,0 +1,290 @@
+---
+title: CDC Pipelines with Debezium
+description: Operate PostgreSQL WAL replication slots safely, coordinate snapshot-to-stream handoff, materialize op/before/after envelopes, and process Kafka tombstones.
+track: pipelines
+module: ingestion
+moduleNumber: 9
+order: 7
+difficulty: advanced
+estimatedMinutes: 25
+prerequisites:
+  - cdc-concepts-and-log-tailing
+  - watermarks-and-late-arrivals
+tags:
+  - cdc
+  - debezium
+  - wal
+  - replication-slot
+  - tombstones
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+An engineering team turns on Debezium against a production PostgreSQL database to capture real-time orders without polling load. Two weeks later, a developer pauses the staging Debezium connector over a long weekend while the primary database processes 200 GB of writes. Because PostgreSQL refuses to recycle Write-Ahead Log (WAL) segments pinned by an inactive replication slot, the primary's disk hits 100% on Monday morning and takes down checkout! Meanwhile, downstream warehouse consumers filtering out `op = 'd'` rows early accidentally resurrect deleted records during compaction. Operating CDC reliably requires mastering WAL slot lifecycles, snapshot-to-stream handoff, envelope unwrapping, and tombstone semantics.
+
+## Core idea
+
+Debezium turns database transaction logs into ordered change streams across three operational stages:
+
+1. **Snapshot-to-Stream Handoff:** On initial startup, a Debezium PostgreSQL connector creates a logical replication slot (`pgoutput`), takes a consistent transaction snapshot at an exact Log Sequence Number (LSN) emitting initial rows with `op = 'r'` (read), and then transitions cleanly to streaming committed WAL changes (`c` create, `u` update, `d` delete) strictly past that snapshot LSN without missing or double-reading concurrent commits.
+2. **Envelope Structure (`op`, `before`, `after`, `ts_ms`, `source.lsn`):** Every Debezium event wraps row mutations inside a structured envelope:
+   - `op = 'r'` or `'c'`: `before` is `null`; `after` holds the newly read/inserted row dict.
+   - `op = 'u'`: `before` holds prior values (requiring `REPLICA IDENTITY FULL` on Postgres if you need unchanged TOAST or non-PK columns in `before`); `after` holds the updated row.
+   - `op = 'd'`: `before` holds the deleted key/row; `after` is `null`.
+3. **Kafka Tombstones (`payload = None`):** Right after emitting an `op = 'd'` event, Debezium emits a second message for the same primary key whose value is completely `null` (**tombstone**). Kafka log compaction relies on that tombstone to physically purge old compacted versions of the deleted key after `delete.retention.ms`. Downstream consumers must handle `payload = None` safely without crashing on `payload["op"]`!
+
+```mermaid
+flowchart LR
+  PG["PostgreSQL Primary (WAL + pgoutput Slot)"] -->|"1. Snapshot (op=r) at LSN_0"| Deb["Debezium Connector"]
+  PG -->|"2. Stream WAL (op=c/u/d) > LSN_0"| Deb
+  Deb -->|"Event + Tombstone (payload=null)"| Kafka["Compacted Kafka Topic"]
+  Kafka -->|"Rank by LSN/ts_ms before filtering deletes"| Sink["Materialized Target Table"]
+  PG -.->|"Inactive slot danger: max_slot_wal_keep_size"| Disk["WAL Disk Retention Guard"]
+```
+
+**Slot retention safety:** Every active logical slot pins WAL segments until Debezium acknowledges flushed offsets. Always monitor `pg_replication_slots.active` and retained WAL bytes, configure PostgreSQL `max_slot_wal_keep_size` so an abandoned connector invalidates its slot before crashing the primary disk, and enable Debezium heartbeat tables (`heartbeat.interval.ms`) on low-traffic databases so the slot LSN advances even when monitored tables sit idle while unrelated tables generate WAL!
+
+## Worked example
+
+First, materialize a Debezium CDC event stream in pure Python covering initial snapshot reads (`r`), inserts (`c`), updates (`u`), stale out-of-order replays (`ts_ms` regression check), explicit deletes (`d`), and a Kafka tombstone (`payload = None`):
+
+```python
+debezium_events = [
+    {"key": "o1", "payload": {"op": "r", "ts_ms": 1000, "before": None, "after": {"status": "pending", "total": 20}}},
+    {"key": "o2", "payload": {"op": "c", "ts_ms": 1100, "before": None, "after": {"status": "paid", "total": 50}}},
+    {"key": "o1", "payload": {"op": "u", "ts_ms": 1200, "before": {"status": "pending", "total": 20}, "after": {"status": "shipped", "total": 20}}},
+    {"key": "o1", "payload": {"op": "u", "ts_ms": 1150, "before": None, "after": {"status": "stale", "total": 20}}},
+    {"key": "o2", "payload": {"op": "d", "ts_ms": 1300, "before": {"status": "paid", "total": 50}, "after": None}},
+    {"key": "o2", "payload": None},
+]
+
+state: dict[str, dict[str, object]] = {}
+last_ts: dict[str, int] = {}
+
+for ev in debezium_events:
+    k, p = ev["key"], ev["payload"]
+    if p is None:
+        state.pop(k, None)
+        continue
+    if k in last_ts and p["ts_ms"] < last_ts[k]:
+        continue
+    last_ts[k] = p["ts_ms"]
+    if p["op"] in ("r", "c", "u"):
+        state[k] = dict(p["after"])
+    elif p["op"] == "d":
+        state.pop(k, None)
+
+print("materialized_state:", state)
+```
+
+Python output:
+
+```text
+materialized_state: {'o1': {'status': 'shipped', 'total': 20}}
+```
+
+Notice two crucial guards: the stale `ts_ms = 1150` update for `o1` is ignored (`1150 < 1200`), and the `payload = None` tombstone for `o2` clears state cleanly with `state.pop(k, None)`.
+
+Second, collapse a simulated Debezium Bronze log built over `github_events` in DuckDB. Ranking **all** operations (`r`/`c`/`u`/`d`) by LSN descending inside `ROW_NUMBER()` _before_ filtering `op <> 'd'` ensures deleted repository `470730648` stays deleted rather than resurrecting from its earlier `c` row:
+
+```sql
+WITH base_events AS (
+  SELECT repo_id, repo_name, created_at, event_id, 'c' AS op, 1 AS lsn
+  FROM github_events
+  WHERE repo_id IN (569041, 470730648, 715795821)
+  QUALIFY ROW_NUMBER() OVER (PARTITION BY repo_id ORDER BY created_at ASC, event_id ASC) = 1
+),
+cdc_stream AS (
+  SELECT repo_id, repo_name, op, lsn FROM base_events
+  UNION ALL
+  SELECT 569041 AS repo_id, 'curl/curl-v2' AS repo_name, 'u' AS op, 2 AS lsn
+  UNION ALL
+  SELECT 470730648 AS repo_id, NULL AS repo_name, 'd' AS op, 3 AS lsn
+),
+ranked AS (
+  SELECT *, ROW_NUMBER() OVER (PARTITION BY repo_id ORDER BY lsn DESC) AS rn
+  FROM cdc_stream
+)
+SELECT repo_id, repo_name, op AS latest_op, lsn
+FROM ranked
+WHERE rn = 1 AND op <> 'd'
+ORDER BY repo_id;
+```
+
+DuckDB output:
+
+```text
+repo_id   | repo_name             | latest_op | lsn
+----------+-----------------------+-----------+----
+   569041 | curl/curl-v2          | u         |   2
+715795821 | Diego-Luna/42-webserv | c         |   1
+```
+
+Repository `470730648` (`op = 'd'` at `lsn = 3`) wins `rn = 1` and gets removed cleanly by `AND op <> 'd'`.
+
+## Common mistakes
+
+- **Filtering `WHERE op <> 'd'` before ranking CDC events in SQL compaction:** Symptom: deleted customers or orders reappear in Silver tables whenever a historical `c` or `u` row remains in Bronze. Fix: include `op = 'd'` rows in `ROW_NUMBER() OVER (PARTITION BY pk ORDER BY lsn DESC)` first, then discard `op = 'd'` only on surviving `rn = 1` rows.
+- **Letting inactive replication slots retain WAL indefinitely:** Symptom: pausing or deleting a Debezium worker without dropping its PostgreSQL slot causes `pg_wal` disk usage to climb until the primary crashes. Fix: set `max_slot_wal_keep_size` in `postgresql.conf`, alert on slot lag, and drop abandoned slots promptly.
+- **Skipping Debezium heartbeats on low-volume replicated tables:** Symptom: a connector monitors one quiet lookup table while another busy database table writes 50 GB of WAL per day; because no monitored changes occur, Debezium never commits a new slot LSN and PostgreSQL retains all 50 GB of unrelated WAL! Fix: configure `heartbeat.interval.ms` writing periodic ticks to a small monitored heartbeat table so the slot LSN advances continuously.
+- **Crashing consumer deserializers on Kafka tombstones (`payload = None`):** Symptom: a Python or Spark consumer assumes every Kafka message contains `payload["op"]` and crashes in an infinite poison-pill loop when the first `DELETE` arrives. Fix: check `if payload is None:` explicitly and delete by message key.
+
+## Practice
+
+Materialize Debezium envelopes and tombstones in Python and compact CDC logs cleanly in DuckDB:
+
+- <a href={withBase('/problems/py-40-debezium-envelope-materializer/')}>Materialize Debezium CDC Envelopes and Tombstones</a>: replay `r`, `c`, `u`, `d` payloads and `None` tombstones with stale
+  `ts_ms` protection.
+- <a href={withBase('/problems/sql-105-debezium-latest-repo-op-collapse/')}>Collapse Debezium CDC Operations to Latest Repo State</a>: rank LSN-ordered operations before filtering deletes to prevent
+  row resurrection.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="ingestion-debezium-cdc"
+  questions={[
+    {
+      id: 'q1-tombstone-purpose',
+      prompt: 'Why does Debezium emit a second Kafka message with payload = null (a tombstone) immediately after an op = "d" delete event?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'It signals a network serialization failure.',
+          explanation: 'Tombstones are intentional Kafka deletion markers, not errors.',
+        },
+        {
+          label: 'B',
+          text: 'It allows Kafka log compaction to delete all older values for that key once the retention period passes.',
+          explanation: 'Without a null-value tombstone, Kafka compacted topics retain the op = "d" record forever.',
+        },
+        {
+          label: 'C',
+          text: 'It pauses the PostgreSQL replication slot.',
+          explanation: 'Tombstones exist solely in the downstream Kafka topic.',
+        },
+        {
+          label: 'D',
+          text: 'It restores the deleted row on consumer restart.',
+          explanation: 'Tombstones confirm permanent key deletion.',
+        },
+      ],
+    },
+    {
+      id: 'q2-resurrection-bug',
+      prompt: "What happens if your SQL Bronze-to-Silver query puts WHERE op <> 'd' inside the CTE before computing ROW_NUMBER() OVER (PARTITION BY pk ORDER BY lsn DESC)?",
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Query latency improves with zero impact on correctness.',
+          explanation: 'Filtering deletes before ranking breaks correctness completely.',
+        },
+        {
+          label: 'B',
+          text: 'DuckDB refuses to run ROW_NUMBER() over partitioned keys.',
+          explanation: 'DuckDB executes the window function faithfully on the filtered input.',
+        },
+        {
+          label: 'C',
+          text: 'Deleted records resurrect because their older op = "c" or "u" rows become rn = 1.',
+          explanation: "Always rank all operations including deletes first, then filter op <> 'd' on rn = 1.",
+        },
+        {
+          label: 'D',
+          text: 'Primary keys turn into NULL.',
+          explanation: 'Old rows retain their original primary keys.',
+        },
+      ],
+    },
+    {
+      id: 'q3-heartbeat-table',
+      prompt: 'Why is heartbeat.interval.ms critical when Debezium monitors a rarely updated table inside a busy PostgreSQL database?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Periodic heartbeat writes advance the logical replication slot LSN even when monitored domain tables are idle, allowing PostgreSQL to recycle WAL written by other tables.',
+          explanation: 'Without heartbeats, unmonitored table writes inflate WAL retained behind the idle slot LSN.',
+        },
+        {
+          label: 'B',
+          text: 'Heartbeats compress before/after payloads into Parquet.',
+          explanation: 'Heartbeats emit tiny tick events solely to advance confirmed flush LSNs.',
+        },
+        {
+          label: 'C',
+          text: 'Heartbeats bypass snapshot locking.',
+          explanation: 'Snapshot behavior is governed by snapshot.mode, not heartbeat intervals.',
+        },
+        {
+          label: 'D',
+          text: 'Heartbeats replace the need for primary keys.',
+          explanation: 'Primary keys (or REPLICA IDENTITY) remain essential for updates and deletes.',
+        },
+      ],
+    },
+    {
+      id: 'q4-slot-cap',
+      prompt: 'Which PostgreSQL parameter prevents an abandoned or crashed Debezium connector from filling 100% of primary database disk with unrecycled WAL files?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'work_mem',
+          explanation: 'work_mem bounds per-query sort/hash memory, not WAL retention.',
+        },
+        {
+          label: 'B',
+          text: 'statement_timeout',
+          explanation: 'statement_timeout cancels slow SQL queries, not inactive replication slots.',
+        },
+        {
+          label: 'C',
+          text: 'shared_buffers',
+          explanation: 'shared_buffers sizes the database RAM page cache.',
+        },
+        {
+          label: 'D',
+          text: 'max_slot_wal_keep_size',
+          explanation: 'Setting max_slot_wal_keep_size caps retained WAL bytes per slot, sacrificing stale slots rather than crashing the primary.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (tombstones allow Kafka compaction to purge deleted keys), 2-C (filtering deletes before ROW_NUMBER resurrects
+    deleted records), 3-A (heartbeats advance slot LSNs across busy unmonitored DBs), 4-D (max_slot_wal_keep_size prevents WAL disk exhaustion).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Debezium PostgreSQL Connector Reference',
+      url: 'https://debezium.io/documentation/reference/stable/connectors/postgresql.html',
+      note: 'Covers snapshot modes, pgoutput decoding, heartbeats, and tombstone emission.',
+    },
+    {
+      title: 'PostgreSQL Documentation: max_slot_wal_keep_size & Logical Decoding',
+      url: 'https://www.postgresql.org/docs/current/runtime-config-replication.html',
+      note: 'Operational parameters for protecting primary disk space under logical replication.',
+    },
+    {
+      title: 'Apache Kafka: Log Compaction and Tombstone Semantics',
+      url: 'https://kafka.apache.org/documentation/#compaction',
+      note: 'How null-payload tombstones interact with delete.retention.ms on compacted CDC topics.',
+    },
+  ]}
+/>

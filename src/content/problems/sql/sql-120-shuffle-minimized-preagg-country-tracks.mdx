@@ -1,0 +1,151 @@
+---
+id: sql-120-shuffle-minimized-preagg-country-tracks
+title: Shuffle-Minimized Pre-Aggregation for Country Top Genres
+type: sql
+difficulty: advanced
+module: batch-processing
+tags:
+  - batch-processing
+  - query-optimization
+  - joins
+  - retail
+datasets:
+  - retail_customers
+  - retail_orders
+  - retail_order_items
+  - retail_tracks
+prompt: 'Minimize join shuffle across all four retail tables by joining retail_order_items oi to retail_tracks t and pre-aggregating by (oi.invoice_id, t.genre_name) inside a CTE (units_sold = SUM(oi.quantity), line_revenue = SUM(oi.unit_price * oi.quantity)) BEFORE joining retail_orders o and retail_customers c. Roll up by (c.country, genre_name) to compute distinct_customers, units_sold, and gross_revenue (ROUND(SUM(line_revenue), 2)), then pick the top genre per country ranked by gross_revenue DESC, units_sold DESC, genre_name ASC. Return country, top_genre, distinct_customers, units_sold, and gross_revenue, ordered by gross_revenue DESC, country ASC.'
+starterCode: |
+  WITH invoice_genre_agg AS (
+    SELECT
+      oi.invoice_id,
+      t.genre_name,
+      SUM(oi.quantity) AS units_sold,
+      SUM(oi.unit_price * oi.quantity) AS line_revenue
+    FROM retail_order_items oi
+    JOIN retail_tracks t
+      ON oi.track_id = t.track_id
+    GROUP BY oi.invoice_id, t.genre_name
+  )
+  SELECT
+    c.country,
+    ig.genre_name,
+    SUM(ig.units_sold) AS units_sold
+  FROM invoice_genre_agg ig
+  JOIN retail_orders o
+    ON ig.invoice_id = o.invoice_id
+  JOIN retail_customers c
+    ON o.customer_id = c.customer_id
+  -- Add distinct_customers, gross_revenue, and rank top_genre per country
+  GROUP BY c.country, ig.genre_name;
+hints:
+  - 'In country_genre, compute COUNT(DISTINCT c.customer_id) AS distinct_customers, SUM(ig.units_sold) AS units_sold, and ROUND(SUM(ig.line_revenue), 2) AS gross_revenue.'
+  - 'Use ROW_NUMBER() OVER (PARTITION BY country ORDER BY gross_revenue DESC, units_sold DESC, genre_name ASC) = 1 to break ties deterministically.'
+  - 'Order final rows by gross_revenue DESC, country ASC.'
+expectedQuery: |
+  WITH invoice_genre_agg AS (
+    SELECT
+      oi.invoice_id,
+      t.genre_name,
+      SUM(oi.quantity) AS units_sold,
+      SUM(oi.unit_price * oi.quantity) AS line_revenue
+    FROM retail_order_items oi
+    JOIN retail_tracks t
+      ON oi.track_id = t.track_id
+    GROUP BY oi.invoice_id, t.genre_name
+  ),
+  country_genre AS (
+    SELECT
+      c.country,
+      ig.genre_name,
+      COUNT(DISTINCT c.customer_id) AS distinct_customers,
+      SUM(ig.units_sold) AS units_sold,
+      ROUND(SUM(ig.line_revenue), 2) AS gross_revenue
+    FROM invoice_genre_agg ig
+    JOIN retail_orders o
+      ON ig.invoice_id = o.invoice_id
+    JOIN retail_customers c
+      ON o.customer_id = c.customer_id
+    GROUP BY c.country, ig.genre_name
+  ),
+  ranked AS (
+    SELECT
+      country,
+      genre_name AS top_genre,
+      distinct_customers,
+      units_sold,
+      gross_revenue,
+      ROW_NUMBER() OVER (
+        PARTITION BY country
+        ORDER BY gross_revenue DESC, units_sold DESC, genre_name ASC
+      ) AS rn
+    FROM country_genre
+  )
+  SELECT
+    country,
+    top_genre,
+    distinct_customers,
+    units_sold,
+    gross_revenue
+  FROM ranked
+  WHERE rn = 1
+  ORDER BY gross_revenue DESC, country ASC;
+orderByMatters: true
+solution: |
+  WITH invoice_genre_agg AS (
+    SELECT
+      oi.invoice_id,
+      t.genre_name,
+      SUM(oi.quantity) AS units_sold,
+      SUM(oi.unit_price * oi.quantity) AS line_revenue
+    FROM retail_order_items oi
+    JOIN retail_tracks t
+      ON oi.track_id = t.track_id
+    GROUP BY oi.invoice_id, t.genre_name
+  ),
+  country_genre AS (
+    SELECT
+      c.country,
+      ig.genre_name,
+      COUNT(DISTINCT c.customer_id) AS distinct_customers,
+      SUM(ig.units_sold) AS units_sold,
+      ROUND(SUM(ig.line_revenue), 2) AS gross_revenue
+    FROM invoice_genre_agg ig
+    JOIN retail_orders o
+      ON ig.invoice_id = o.invoice_id
+    JOIN retail_customers c
+      ON o.customer_id = c.customer_id
+    GROUP BY c.country, ig.genre_name
+  ),
+  ranked AS (
+    SELECT
+      country,
+      genre_name AS top_genre,
+      distinct_customers,
+      units_sold,
+      gross_revenue,
+      ROW_NUMBER() OVER (
+        PARTITION BY country
+        ORDER BY gross_revenue DESC, units_sold DESC, genre_name ASC
+      ) AS rn
+    FROM country_genre
+  )
+  SELECT
+    country,
+    top_genre,
+    distinct_customers,
+    units_sold,
+    gross_revenue
+  FROM ranked
+  WHERE rn = 1
+  ORDER BY gross_revenue DESC, country ASC;
+explanation: Collapsing line-item rows to (invoice_id, genre_name) before joining order and customer tables shrinks intermediate shuffle volume across multi-hop star joins while preserving exact customer reach counts.
+---
+
+Joining raw line items directly through orders and customers shuffles multiple rows per invoice for identical genres. Pre-aggregating `(invoice_id, genre_name)` first reduces intermediate row fan-out before joining upstream dimensions.
+
+1. Join `retail_order_items` and `retail_tracks` and aggregate `(invoice_id, genre_name)` into `units_sold` and `line_revenue`.
+2. Join `retail_orders` and `retail_customers` and roll up by `(country, genre_name)` to compute `distinct_customers`, `units_sold`, and `gross_revenue` (`ROUND(SUM(line_revenue), 2)`).
+3. Select the top genre per `country` ordered by `gross_revenue DESC, units_sold DESC, genre_name ASC`.
+
+Order the output by `gross_revenue DESC, country ASC`.

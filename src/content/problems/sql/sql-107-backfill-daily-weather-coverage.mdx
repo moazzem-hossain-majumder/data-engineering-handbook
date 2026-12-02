@@ -1,0 +1,89 @@
+---
+id: sql-107-backfill-daily-weather-coverage
+title: Full-Year Weather Backfill Coverage Spine Audit
+type: sql
+difficulty: intermediate
+module: ingestion
+tags:
+  - ingestion
+  - backfill
+  - date-spine
+  - weather
+datasets:
+  - open_meteo_weather
+prompt: "Audit daily backfill completeness across all cities in open_meteo_weather for leap year 2024 (DATE '2024-01-01' through DATE '2024-12-31'). Generate a 366-day spine using GENERATE_SERIES(DATE '2024-01-01', DATE '2024-12-31', INTERVAL '1 day'), cross join with DISTINCT city, LEFT JOIN open_meteo_weather on (city, obs_date = spine_date), and aggregate by city and obs_month (CAST(DATE_TRUNC('month', spine_date) AS DATE)). Return city, obs_month, expected_days, loaded_days, missing_days, coverage_pct (ROUND(100.0 * loaded_days / expected_days, 2)), and total_precip_mm (ROUND(SUM(COALESCE(precip_mm, 0.0)), 2)), ordered by city ASC, obs_month ASC."
+starterCode: |
+  WITH date_spine AS (
+    SELECT CAST(gs AS DATE) AS spine_date
+    FROM GENERATE_SERIES(DATE '2024-01-01', DATE '2024-12-31', INTERVAL '1 day') AS t(gs)
+  )
+  SELECT
+    c.city,
+    COUNT(*) AS expected_days
+  FROM (SELECT DISTINCT city FROM open_meteo_weather) c
+  CROSS JOIN date_spine d
+  -- LEFT JOIN open_meteo_weather, group by c.city and obs_month, and compute loaded_days, missing_days, coverage_pct, total_precip_mm
+  GROUP BY c.city;
+hints:
+  - 'LEFT JOIN open_meteo_weather w ON w.city = c.city AND w.obs_date = d.spine_date so missing days are preserved with NULL w.obs_date.'
+  - 'COUNT(*) gives expected_days, COUNT(w.obs_date) gives loaded_days, and COUNT(*) - COUNT(w.obs_date) gives missing_days.'
+  - "Group by c.city, CAST(DATE_TRUNC('month', d.spine_date) AS DATE) AS obs_month, and order by c.city ASC, obs_month ASC."
+expectedQuery: |
+  WITH date_spine AS (
+    SELECT CAST(gs AS DATE) AS spine_date
+    FROM GENERATE_SERIES(DATE '2024-01-01', DATE '2024-12-31', INTERVAL '1 day') AS t(gs)
+  ),
+  cities AS (
+    SELECT DISTINCT city
+    FROM open_meteo_weather
+  )
+  SELECT
+    c.city,
+    CAST(DATE_TRUNC('month', d.spine_date) AS DATE) AS obs_month,
+    COUNT(*) AS expected_days,
+    COUNT(w.obs_date) AS loaded_days,
+    COUNT(*) - COUNT(w.obs_date) AS missing_days,
+    ROUND(100.0 * COUNT(w.obs_date) / COUNT(*), 2) AS coverage_pct,
+    ROUND(SUM(COALESCE(w.precip_mm, 0.0)), 2) AS total_precip_mm
+  FROM cities c
+  CROSS JOIN date_spine d
+  LEFT JOIN open_meteo_weather w
+    ON w.city = c.city
+    AND w.obs_date = d.spine_date
+  GROUP BY c.city, obs_month
+  ORDER BY c.city ASC, obs_month ASC;
+orderByMatters: true
+solution: |
+  WITH date_spine AS (
+    SELECT CAST(gs AS DATE) AS spine_date
+    FROM GENERATE_SERIES(DATE '2024-01-01', DATE '2024-12-31', INTERVAL '1 day') AS t(gs)
+  ),
+  cities AS (
+    SELECT DISTINCT city
+    FROM open_meteo_weather
+  )
+  SELECT
+    c.city,
+    CAST(DATE_TRUNC('month', d.spine_date) AS DATE) AS obs_month,
+    COUNT(*) AS expected_days,
+    COUNT(w.obs_date) AS loaded_days,
+    COUNT(*) - COUNT(w.obs_date) AS missing_days,
+    ROUND(100.0 * COUNT(w.obs_date) / COUNT(*), 2) AS coverage_pct,
+    ROUND(SUM(COALESCE(w.precip_mm, 0.0)), 2) AS total_precip_mm
+  FROM cities c
+  CROSS JOIN date_spine d
+  LEFT JOIN open_meteo_weather w
+    ON w.city = c.city
+    AND w.obs_date = d.spine_date
+  GROUP BY c.city, obs_month
+  ORDER BY c.city ASC, obs_month ASC;
+explanation: Cross-joining a generated calendar spine with expected entity keys before LEFT JOINing the loaded table catches silent API pagination gaps that a plain GROUP BY on the target table would miss.
+---
+
+Running `GROUP BY` directly on a target table cannot detect completely missing backfill dates. Comparing against a generated calendar spine (`GENERATE_SERIES`) verifies full-year continuity including February 29 of leap year 2024.
+
+1. Generate every calendar day from `DATE '2024-01-01'` to `DATE '2024-12-31'` and cross join with `DISTINCT city` from `open_meteo_weather`.
+2. `LEFT JOIN` `open_meteo_weather` on `(city, obs_date = spine_date)`.
+3. Group by `(city, obs_month = CAST(DATE_TRUNC('month', spine_date) AS DATE))` and return `city`, `obs_month`, `expected_days`, `loaded_days`, `missing_days`, `coverage_pct`, and `total_precip_mm` (`ROUND(SUM(COALESCE(w.precip_mm, 0.0)), 2)`).
+
+Order by `city ASC, obs_month ASC`.

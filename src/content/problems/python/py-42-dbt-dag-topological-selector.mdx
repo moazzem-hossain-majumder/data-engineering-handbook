@@ -1,0 +1,167 @@
+---
+id: py-42-dbt-dag-topological-selector
+title: Resolve dbt Graph Selectors in Topological Order
+type: python
+difficulty: intermediate
+module: transformation-with-dbt
+tags:
+  - dbt
+  - dag
+  - topological-sort
+  - transformation-with-dbt
+prompt: Implement select_dbt_models(children_by_parent, selectors) to evaluate dbt graph selectors (model, +model, model+, +model+) over parent-to-child dependencies and return matched models in deterministic topological order.
+starterCode: |
+  import heapq
+
+
+  def select_dbt_models(
+      children_by_parent: dict[str, list[str]],
+      selectors: list[str],
+  ) -> list[str]:
+      # Validate DAG acyclicity, expand +, union matches across selectors, and sort topologically
+      raise NotImplementedError
+hints:
+  - 'Build both forward (parent -> children) and reverse (child -> parents) adjacency sets across all keys and referenced children.'
+  - "Run Kahn's topological sort with a min-heap (heapq) across the full DAG first; if fewer than all nodes are emitted, raise ValueError for a cycle."
+  - 'For each selector, parse optional leading "+" (ancestors) and trailing "+" (descendants), union all matched sets, and filter the full topological order to retain only matched models.'
+solution: |
+  import heapq
+
+
+  def select_dbt_models(
+      children_by_parent: dict[str, list[str]],
+      selectors: list[str],
+  ) -> list[str]:
+      nodes: set[str] = set()
+      children: dict[str, set[str]] = {}
+      parents: dict[str, set[str]] = {}
+
+      for parent, child_list in children_by_parent.items():
+          if not isinstance(parent, str) or not parent:
+              raise ValueError(f"Invalid model name: {parent!r}")
+          nodes.add(parent)
+          children.setdefault(parent, set())
+          parents.setdefault(parent, set())
+          for child in child_list:
+              if not isinstance(child, str) or not child:
+                  raise ValueError(f"Invalid child model name: {child!r}")
+              nodes.add(child)
+              children.setdefault(child, set())
+              parents.setdefault(child, set())
+              children[parent].add(child)
+              parents[child].add(parent)
+
+      in_degree = {node: len(parents[node]) for node in nodes}
+      heap = [node for node, deg in in_degree.items() if deg == 0]
+      heapq.heapify(heap)
+
+      topo_order: list[str] = []
+      while heap:
+          curr = heapq.heappop(heap)
+          topo_order.append(curr)
+          for nxt in children[curr]:
+              in_degree[nxt] -= 1
+              if in_degree[nxt] == 0:
+                  heapq.heappush(heap, nxt)
+
+      if len(topo_order) != len(nodes):
+          raise ValueError("Cycle detected in dbt dependency graph")
+
+      def _collect_reachable(start: str, adj: dict[str, set[str]]) -> set[str]:
+          seen = {start}
+          stack = [start]
+          while stack:
+              cur = stack.pop()
+              for nxt in adj[cur]:
+                  if nxt not in seen:
+                      seen.add(nxt)
+                      stack.append(nxt)
+          return seen
+
+      selected: set[str] = set()
+      for raw_sel in selectors:
+          sel = raw_sel.strip()
+          if not sel:
+              raise ValueError("Selector must not be empty")
+          include_up = sel.startswith("+")
+          include_down = sel.endswith("+")
+          base = sel.lstrip("+").rstrip("+")
+          if not base or "+" in base or sel.startswith("++") or sel.endswith("++"):
+              raise ValueError(f"Malformed dbt selector: {raw_sel!r}")
+          if base not in nodes:
+              raise ValueError(f"Unknown dbt model in selector: {base!r}")
+
+          selected.add(base)
+          if include_up:
+              selected.update(_collect_reachable(base, parents))
+          if include_down:
+              selected.update(_collect_reachable(base, children))
+
+      return [node for node in topo_order if node in selected]
+tests: |
+  def test_dbt_graph_selectors_upstream_downstream_and_union():
+      dag = {
+          "raw_customers": ["stg_customers"],
+          "raw_orders": ["stg_orders"],
+          "stg_customers": ["fct_orders"],
+          "stg_orders": ["fct_orders", "int_payments"],
+          "fct_orders": ["mart_revenue"],
+          "int_payments": ["mart_revenue"],
+          "mart_revenue": [],
+      }
+      assert select_dbt_models(dag, ["+fct_orders"]) == [
+          "raw_customers",
+          "raw_orders",
+          "stg_customers",
+          "stg_orders",
+          "fct_orders",
+      ]
+      assert select_dbt_models(dag, ["stg_orders+"]) == [
+          "stg_orders",
+          "fct_orders",
+          "int_payments",
+          "mart_revenue",
+      ]
+      assert select_dbt_models(dag, ["+int_payments+"]) == [
+          "raw_orders",
+          "stg_orders",
+          "int_payments",
+          "mart_revenue",
+      ]
+      assert select_dbt_models(dag, ["raw_customers", "mart_revenue"]) == [
+          "raw_customers",
+          "mart_revenue",
+      ]
+      assert select_dbt_models(dag, []) == []
+
+
+  def test_detects_cycles_and_invalid_selectors():
+      cyclic = {"a": ["b"], "b": ["a"]}
+      for bad_dag, bad_sel in [
+          (cyclic, ["a"]),
+          ({"a": ["b"]}, ["missing_model"]),
+          ({"a": ["b"]}, ["a+b"]),
+          ({"a": ["b"]}, ["++a"]),
+      ]:
+          raised = False
+          try:
+              select_dbt_models(bad_dag, bad_sel)
+          except ValueError:
+              raised = True
+          assert raised
+explanation: Filtering a lexicographic Kahn topological sort by the union of upstream/downstream traversals mirrors dbt's graph selector behavior while preserving transitive parent-before-child ordering.
+---
+
+Implement `select_dbt_models(children_by_parent: dict[str, list[str]], selectors: list[str]) -> list[str]`.
+
+Requirements:
+
+- `children_by_parent` maps each model name to its direct downstream child models (any model referenced only as a child is also part of the graph).
+- Validate that the dependency graph is acyclic; raise `ValueError` if any cycle exists.
+- Parse each selector in `selectors` (`model`, `+model`, `model+`, or `+model+`, raising `ValueError` on malformed syntax such as `"++model"`, `"a+b"`, empty strings, or unknown model names):
+  - `model`: selects only `model`
+  - `+model`: selects `model` and all transitive upstream ancestors
+  - `model+`: selects `model` and all transitive downstream descendants
+  - `+model+`: selects `model`, all ancestors, and all descendants
+- Take the union of all matched models across `selectors`.
+- Return the matched models ordered in deterministic topological order (using Kahn's algorithm with lexicographic min-heap tie-breaking across the full DAG so indirect ancestor-before-descendant ordering is preserved).

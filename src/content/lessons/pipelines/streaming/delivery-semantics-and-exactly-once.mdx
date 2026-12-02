@@ -1,0 +1,280 @@
+---
+title: Delivery Semantics and Exactly-Once Processing
+description: Contrast at-most-once, at-least-once, and effective exactly-once semantics built from idempotent producers, transactional offset commits, and idempotent external sinks.
+track: pipelines
+module: streaming
+moduleNumber: 13
+order: 3
+difficulty: advanced
+estimatedMinutes: 25
+prerequisites:
+  - kafka-architecture-topics-and-partitions
+tags:
+  - at-least-once
+  - exactly-once
+  - idempotent-producer
+  - transactions
+  - sinks
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+A payment stream processor reads an event (`+$250`), writes the charge to Postgres, and crashes 30 milliseconds before committing its Kafka offset. When the replacement worker starts, it re-reads the uncommitted offset and charges the customer a second time (`+$500`). Someone switches to committing offsets _before_ processing to fix duplicates, and the next crash silently drops `$250` permanently! Understanding why networks cannot deliver pure exactly-once packets, and how **effective exactly-once semantics (EOS)** combines idempotent producers, transactional offsets, and idempotent sinks, prevents both silent revenue loss and double counting.
+
+## Core idea
+
+Over an asynchronous network where producers, brokers, consumers, and databases crash independently, delivery guarantees fall into three tiers:
+
+1. **At-Most-Once (May Lose, Never Duplicates):** The consumer commits its Kafka offset _before_ processing and writing downstream (or producers set `acks=0` without retries). Fast and simple, yet any crash between offset commit and sink write drops messages permanently. Acceptable only for lossy telemetry like clickstream heartbeats.
+2. **At-Least-Once (Never Loses, May Duplicate):** The consumer reads records, writes downstream, and commits the Kafka offset _after_ the sink write succeeds (while producers enable retries). No committed message is ever lost, yet a crash after sink write and before offset commit replays the batch upon restart, creating duplicate side effects unless deduplicated.
+3. **Effective Exactly-Once Semantics (EOS):** True "exactly-once packet transmission" violates the Two Generals impossibility over unreliable links. Instead, Kafka, Flink, and Spark deliver **effective exactly-once state** (every record affects final state exactly once despite retries) through three cooperating layers:
+   - **Idempotent Producer (`enable.idempotence=true`, `acks=all`):** The broker assigns each producer a **Producer ID (PID)** and monotonically tracks `(PID, partition, sequence_number)`. If a network glitch drops the broker's `ACK` and the producer retries `seq=42`, the broker deduplicates the retry cleanly before appending to disk!
+   - **Kafka Read-Process-Write Transactions (`isolation.level=read_committed`):** For stream-to-stream pipelines (`Kafka -> Flink/Kafka Streams -> Kafka`), a transaction coordinator commits output messages, internal state changelogs, and `__consumer_offsets` atomically as one transaction. Consumers configured with `read_committed` skip aborted records cleanly.
+   - **Idempotent External Sinks (Kafka to Warehouse/Lakehouse):** Kafka transactions cannot span external databases unless coordinated via two-phase commit or deterministic idempotency. Therefore, external sinks achieve EOS using **keyed `UPSERT` / `MERGE`**, **unique constraint deduplication (`ON CONFLICT DO NOTHING`)**, or **transactional Iceberg/Delta snapshot commits storing the consumer offset inside table metadata**.
+
+```mermaid
+flowchart LR
+  Prod["Idempotent Producer (PID + Seq Dedup)"] -->|"Atomic Append"| Broker["Kafka Topic Partition"]
+  Broker -->|"Consume Batch"| Proc["Stream Processor"]
+  Proc -->|"Option A: Kafka-to-Kafka"| Txn["Atomic Txn: Output + __consumer_offsets"]
+  Proc -->|"Option B: External Sink"| Sink["Keyed MERGE / Iceberg Offset Commit"]
+```
+
+## Worked example
+
+First, simulate an at-least-once consumer crash replay over `github_events` in DuckDB, where messages from `15:08` to `15:10` get delivered twice, and verify how an idempotent `GROUP BY event_id` sink restores exact unique counts:
+
+```sql
+WITH base_stream AS (
+  SELECT event_id, event_type, created_at
+  FROM github_events
+  WHERE created_at >= TIMESTAMP '2024-01-15 15:00:00'
+    AND TIMESTAMP '2024-01-15 15:10:00' > created_at
+),
+at_least_once_replay AS (
+  SELECT * FROM base_stream
+  UNION ALL
+  SELECT * FROM base_stream
+  WHERE created_at >= TIMESTAMP '2024-01-15 15:08:00'
+),
+eos_deduped AS (
+  SELECT event_id, ANY_VALUE(event_type) AS event_type
+  FROM at_least_once_replay
+  GROUP BY event_id
+)
+SELECT
+  (SELECT COUNT(*) FROM base_stream) AS true_unique_events,
+  (SELECT COUNT(*) FROM at_least_once_replay) AS raw_at_least_once_rows,
+  (SELECT COUNT(*) FROM eos_deduped) AS after_eos_idempotent_sink;
+```
+
+DuckDB output:
+
+```text
+true_unique_events | raw_at_least_once_rows | after_eos_idempotent_sink
+-------------------+------------------------+--------------------------
+              6633 |                   7965 |                      6633
+```
+
+Replaying just two uncommitted minutes inflated raw delivered rows from `6,633` to `7,965` (`+1,332` duplicates), while deduplicating on deterministic primary key `event_id` restored the exact `6,633` count.
+
+Next, simulate broker-level `(PID, sequence_number)` producer deduplication and consumer ledger accumulation across a retry boundary in pure Python:
+
+```python
+incoming_batches = [
+    [(1, "pid-A", 0, 25), (2, "pid-A", 1, 40)],
+    [(2, "pid-A", 1, 40), (3, "pid-A", 2, 35)],  # Retry duplicates (pid-A, seq=1)
+]
+
+at_least_once_sum = sum(amt for batch in incoming_batches for _, _, _, amt in batch)
+
+seen_seq: dict[str, int] = {}
+eos_sum = 0
+for batch in incoming_batches:
+    for msg_id, pid, seq, amt in batch:
+        if seen_seq.get(pid, -1) >= seq:
+            print(f"Broker/Sink deduplicated duplicate msg_id={msg_id} pid={pid} seq={seq}")
+            continue
+        seen_seq[pid] = seq
+        eos_sum += amt
+
+print(f"At-least-once total={at_least_once_sum}, EOS total={eos_sum}")
+```
+
+Python output:
+
+```text
+Broker/Sink deduplicated duplicate msg_id=2 pid=pid-A seq=1
+At-least-once total=140, EOS total=100
+```
+
+Key reliability invariants illustrated:
+
+- **Broker sequence fencing:** Tracking the highest committed sequence per `pid` drops the retried `seq=1` packet cleanly without losing `seq=2` (`+35`), preserving the true total of `100` instead of `140`.
+- **End-to-end scope:** Broker-side `enable.idempotence=true` prevents duplicates between producer and broker, while transactional offsets or keyed sink upserts close the gap between consumer and destination.
+
+## Common mistakes
+
+- **Enabling `enable.idempotence=true` on the Kafka producer and assuming the whole pipeline is now exactly-once:** Symptom: broker logs stay clean, yet downstream Snowflake or Postgres tables still accumulate duplicate rows whenever consumers crash before committing offsets. Fix: pair producer idempotency with Kafka transactions (stream-to-stream) or idempotent keyed `MERGE`/unique constraints at the external sink.
+- **Forgetting `isolation.level=read_committed` on consumers reading transactional topics:** Symptom: downstream readers default to `read_uncommitted` and ingest aborted/rolled-back transactional messages! Fix: always set `isolation.level=read_committed` when consuming from transactional Kafka producers.
+- **Using `enable.auto.commit=true` with async worker queues:** Symptom: Kafka's background timer auto-commits offset `100` while messages `85..100` are still sitting inside an in-memory Python queue that crashes 1 second later, turning at-least-once silently into at-most-once data loss! Fix: disable auto-commit and commit offsets synchronously only after sink durability is confirmed.
+- **Performing non-idempotent side effects inside a stream retry loop (sending billing emails or charging cards directly without an idempotency key):** Symptom: consumer retries spam users or double-charge customers. Fix: pass deterministic `event_id` idempotency keys to external APIs or outbox tables.
+
+## Practice
+
+Materialize compacted offset logs cleanly and implement idempotent stream-to-table upserts in these exercises:
+
+- <a href={withBase('/problems/py-55-kafka-consumer-offset-compactor/')}>Compact Topic Partitions and Materialize Offsets</a>: simulate offset-ordered partition replay and tombstone cleanup.
+- <a href={withBase('/problems/sql-126-stream-table-upsert-repo-activity/')}>Stream-Table Upsert Merge for Repository State</a>: apply deterministic keyed state merging without duplicate row
+  inflation.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="streaming-delivery-exactly-once"
+  questions={[
+    {
+      id: 'q1-enable-auto-commit-trap',
+      prompt: 'Why can enabling Kafka enable.auto.commit=true while buffering messages in an async batch queue cause silent data loss?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Auto-commit forces the broker to delete uncompacted logs.',
+          explanation: 'Consumer commits only advance offsets; they do not delete broker log segments.',
+        },
+        {
+          label: 'B',
+          text: 'The auto-commit timer can advance offsets for messages that have been polled into RAM but not yet written durably to the sink when the worker crashes.',
+          explanation: 'Once offsets commit before sink durability, restarting skips those lost in-flight records (at-most-once loss).',
+        },
+        {
+          label: 'C',
+          text: 'Auto-commit disables key hashing.',
+          explanation: 'Partitioning is controlled strictly by the producer.',
+        },
+        {
+          label: 'D',
+          text: 'Auto-commit switches isolation.level to read_committed.',
+          explanation: 'Isolation level is configured independently.',
+        },
+      ],
+    },
+    {
+      id: 'q2-producer-idempotence',
+      prompt: 'How does Kafka idempotent producer (enable.idempotence=true) prevent duplicates when an ACK is lost over the network?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'It disables retries completely.',
+          explanation: 'Idempotence relies on safe retries rather than disabling them.',
+        },
+        {
+          label: 'B',
+          text: 'It stores all records in browser IndexedDB.',
+          explanation: 'Dedup metadata lives on Kafka partition leaders.',
+        },
+        {
+          label: 'C',
+          text: 'The broker checks each message (PID, partition, sequence_number) and discards retried sequences already appended to the log.',
+          explanation: 'Sequence fencing eliminates producer-to-broker duplicates cleanly without double writes.',
+        },
+        {
+          label: 'D',
+          text: 'It runs a full SQL MERGE on every topic byte.',
+          explanation: 'Kafka partitions check lightweight integer sequence counters in memory.',
+        },
+      ],
+    },
+    {
+      id: 'q3-external-sink-eos',
+      prompt: 'A Flink job consumes Kafka and writes aggregations into Postgres. How do you guarantee effective exactly-once results in Postgres?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Pair at-least-once checkpointed reads with idempotent Postgres UPSERT/MERGE keyed by deterministic window/event IDs (or transactional offset tracking inside Postgres).',
+          explanation: 'Because Kafka transactions alone do not wrap external Postgres tables, idempotent keyed sinks (or atomic offset+data commits in the same DB) close the end-to-end loop.',
+        },
+        {
+          label: 'B',
+          text: 'Only turn on enable.idempotence=true on the upstream Kafka producer.',
+          explanation: 'Producer idempotence stops duplicates into Kafka, not between Kafka consumers and Postgres.',
+        },
+        {
+          label: 'C',
+          text: 'Commit Kafka offsets before running INSERT into Postgres.',
+          explanation: 'Pre-committing offsets loses data on crashes.',
+        },
+        {
+          label: 'D',
+          text: 'Set acks=0 on Postgres.',
+          explanation: 'acks=0 is a Kafka producer setting, not Postgres durability.',
+        },
+      ],
+    },
+    {
+      id: 'q4-read-committed',
+      prompt: 'What happens if a consumer reads from a transactional Kafka topic using the default isolation.level=read_uncommitted?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'The consumer hangs permanently.',
+          explanation: 'read_uncommitted reads aggressively rather than blocking.',
+        },
+        {
+          label: 'B',
+          text: 'Kafka automatically compresses offsets by 50%.',
+          explanation: 'Isolation level governs transactional visibility, not compression.',
+        },
+        {
+          label: 'C',
+          text: 'All partitions merge into partition 0.',
+          explanation: 'Partitions stay separate.',
+        },
+        {
+          label: 'D',
+          text: 'The consumer may observe messages from open or aborted transactions, breaking transactional exactly-once guarantees.',
+          explanation: 'Transactional consumers must configure isolation.level=read_committed to filter aborted records.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (auto-commit before sink write causes at-most-once loss), 2-C (PID + sequence number prevents producer retry
+    duplicates), 3-A (external sinks need keyed UPSERT/MERGE or offset tracking in target DB), 4-D (set read_committed to hide aborted transactional writes).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Confluent Blog: Exactly-Once Semantics Are Possible in Apache Kafka',
+      url: 'https://www.confluent.io/blog/exactly-once-semantics-are-possible-heres-how-apache-kafka-does-it/',
+      note: 'Architectural walkthrough of PIDs, sequence numbers, transaction coordinators, and read_committed isolation.',
+    },
+    {
+      title: 'Apache Flink Documentation: End-to-End Exactly-Once Sinks',
+      url: 'https://nightlies.apache.org/flink/flink-docs-stable/docs/connectors/datastream/guarantees/',
+      note: 'Table of fault-tolerance guarantees across Kafka, file sinks, and JDBC/Iceberg connectors.',
+    },
+    {
+      title: 'Tyler Akidau: Streaming 102 (Exactly-Once State)',
+      url: 'https://www.oreilly.com/radar/the-world-beyond-batch-streaming-102/',
+      note: 'Explaining side-effect idempotency vs effective exactly-once state mutations.',
+    },
+  ]}
+/>

@@ -1,0 +1,98 @@
+---
+id: sql-122-sla-breach-hour-window-detection
+title: Micro-Batch SLA Threshold Breach Detection
+type: sql
+difficulty: intermediate
+module: orchestration
+tags:
+  - orchestration
+  - sla
+  - monitoring
+  - github
+datasets:
+  - github_events
+prompt: "Detect 1-minute scheduled micro-batch SLA volume breaches in github_events. Aggregate events by window_start = DATE_TRUNC('minute', created_at) and window_end = DATE_TRUNC('minute', created_at) + INTERVAL '1 minute', computing total_events (COUNT(*)), push_events (COUNT(*) FILTER (WHERE event_type = 'PushEvent')), and distinct_repos (COUNT(DISTINCT repo_id)). Keep only windows breaching either SLA threshold (total_events >= 675 OR push_events >= 435) and classify breach_reason as 'BOTH' (both met), 'TOTAL_VOLUME' (only total_events >= 675), or 'PUSH_VOLUME' (only push_events >= 435). Return window_start, window_end, total_events, push_events, distinct_repos, and breach_reason, ordered by window_start ASC."
+starterCode: |
+  WITH minute_batches AS (
+    SELECT
+      DATE_TRUNC('minute', created_at) AS window_start,
+      DATE_TRUNC('minute', created_at) + INTERVAL '1 minute' AS window_end,
+      COUNT(*) AS total_events
+    FROM github_events
+    -- Add push_events and distinct_repos
+    GROUP BY window_start
+  )
+  SELECT
+    window_start,
+    window_end,
+    total_events
+  FROM minute_batches
+  -- Filter total_events >= 675 OR push_events >= 435 and add breach_reason CASE expression
+  ORDER BY window_start ASC;
+hints:
+  - "Inside minute_batches, compute COUNT(*) FILTER (WHERE event_type = 'PushEvent') AS push_events and COUNT(DISTINCT repo_id) AS distinct_repos."
+  - 'Filter WHERE total_events >= 675 OR push_events >= 435 in the outer SELECT.'
+  - "Evaluate CASE WHEN total_events >= 675 AND push_events >= 435 THEN 'BOTH' WHEN total_events >= 675 THEN 'TOTAL_VOLUME' ELSE 'PUSH_VOLUME' END AS breach_reason and order by window_start ASC."
+expectedQuery: |
+  WITH minute_batches AS (
+    SELECT
+      DATE_TRUNC('minute', created_at) AS window_start,
+      DATE_TRUNC('minute', created_at) + INTERVAL '1 minute' AS window_end,
+      COUNT(*) AS total_events,
+      COUNT(*) FILTER (WHERE event_type = 'PushEvent') AS push_events,
+      COUNT(DISTINCT repo_id) AS distinct_repos
+    FROM github_events
+    GROUP BY window_start
+  )
+  SELECT
+    window_start,
+    window_end,
+    total_events,
+    push_events,
+    distinct_repos,
+    CASE
+      WHEN total_events >= 675 AND push_events >= 435 THEN 'BOTH'
+      WHEN total_events >= 675 THEN 'TOTAL_VOLUME'
+      ELSE 'PUSH_VOLUME'
+    END AS breach_reason
+  FROM minute_batches
+  WHERE total_events >= 675 OR push_events >= 435
+  ORDER BY window_start ASC;
+orderByMatters: true
+solution: |
+  WITH minute_batches AS (
+    SELECT
+      DATE_TRUNC('minute', created_at) AS window_start,
+      DATE_TRUNC('minute', created_at) + INTERVAL '1 minute' AS window_end,
+      COUNT(*) AS total_events,
+      COUNT(*) FILTER (WHERE event_type = 'PushEvent') AS push_events,
+      COUNT(DISTINCT repo_id) AS distinct_repos
+    FROM github_events
+    GROUP BY window_start
+  )
+  SELECT
+    window_start,
+    window_end,
+    total_events,
+    push_events,
+    distinct_repos,
+    CASE
+      WHEN total_events >= 675 AND push_events >= 435 THEN 'BOTH'
+      WHEN total_events >= 675 THEN 'TOTAL_VOLUME'
+      ELSE 'PUSH_VOLUME'
+    END AS breach_reason
+  FROM minute_batches
+  WHERE total_events >= 675 OR push_events >= 435
+  ORDER BY window_start ASC;
+explanation: Flagging scheduled batch windows whose volume or subtype mix crosses capacity thresholds lets orchestrator SLA monitors trigger autoscaling or alert operators before backlogs cascade.
+---
+
+Scheduled micro-batch DAGs monitor per-window throughput against capacity SLAs so traffic spikes trigger alerts or dynamic worker scaling.
+
+Aggregate `github_events` into 1-minute windows (`window_start = DATE_TRUNC('minute', created_at)`, `window_end = window_start + INTERVAL '1 minute'`):
+
+- Keep windows where `total_events >= 675` or `push_events >= 435` (`event_type = 'PushEvent'`).
+- Classify `breach_reason` as `'BOTH'`, `'TOTAL_VOLUME'`, or `'PUSH_VOLUME'`.
+- Return `window_start`, `window_end`, `total_events`, `push_events`, `distinct_repos` (`COUNT(DISTINCT repo_id)`), and `breach_reason`.
+
+Order by `window_start ASC`.

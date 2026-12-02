@@ -1,0 +1,299 @@
+---
+title: Dagster Software-Defined Assets
+description: Model data platforms around declarative Software-Defined Assets instead of imperative task scripts, using partitioned materializations, freshness policies, IO managers, and dbt asset lineage.
+track: pipelines
+module: orchestration
+moduleNumber: 12
+order: 5
+difficulty: intermediate
+estimatedMinutes: 20
+prerequisites:
+  - dags-dependencies-and-idempotency
+tags:
+  - dagster
+  - software-defined-assets
+  - freshness-policy
+  - io-manager
+  - dbt
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+In traditional task-based DAGs, you model **verbs** ("run Python script A, then trigger dbt model B, then run QA check C"). When a VP asks "why is `gold_daily_revenue` two hours stale, and which upstream script produced Tuesday's partition?", engineers spend 30 minutes tracing task logs across three disconnected DAGs. **Dagster's Software-Defined Assets (SDAs)** invert orchestration around **nouns** (the actual tables, Parquet files, and ML features), uniting Python ingestion, dbt transformations, freshness SLAs, and storage IO managers inside one declarative lineage catalog.
+
+## Core idea
+
+A **Software-Defined Asset** declares three things in one place: the **asset key** (the persistent data artifact being produced), its **upstream asset dependencies**, and the **computation** required to materialize it:
+
+1. **Asset-Oriented vs. Task-Oriented Orchestration:** Instead of wiring imperative steps (`step_1 >> step_2`), `@asset` functions declare upstream inputs directly via Python parameters or `ins={...}`. Dagster renders the asset catalog directly in the UI with per-partition materialization history, column metadata, and data lineage out of the box.
+2. **Partitioned Materializations:** Assigning `DailyPartitionsDefinition(start_date="2024-01-01")` binds every asset run to an immutable `context.partition_key` (`"2024-01-15"`). Dagster tracks which dates are materialized, missing, or stale across the entire graph and lets engineers launch chunked multi-day backfills straight from the asset view.
+3. **Freshness Policies & Declarative Automation:** Rather than juggling brittle cron offsets across five teams, an asset declares a **freshness policy** (for example, `gold_daily_revenue` must reflect upstream data within 60 minutes). Automation sensors automatically materialize stale downstream assets whenever upstream partitions update or an SLA deadline approaches.
+4. **IO Managers:** An **IOManager** decouples business transformation logic from physical storage I/O. Your `@asset` returns a clean DataFrame or Python dict, and the configured IOManager handles reading upstream partitions and writing Parquet/DuckDB/Snowflake outputs atomically, making local unit testing effortless because tests swap S3/Snowflake for an in-memory IOManager.
+5. **`dbt_assets` Lineage Integration:** Dagster reads dbt's `manifest.json` directly so every dbt staging, intermediate, and mart model appears alongside upstream Python extraction assets as first-class assets in a single unified dependency graph.
+
+```mermaid
+flowchart LR
+  Raw["@asset raw_orders (Daily Partition)"] -->|"IOManager: Parquet/S3"| Stg["@dbt_assets stg_orders"]
+  Items["@asset raw_order_items"] -->|"IOManager: Parquet/S3"| Stg
+  Stg -->|"Freshness within 60m"| Gold["@dbt_assets gold_daily_revenue"]
+```
+
+```python
+# Illustrative Dagster Software-Defined Asset + IOManager pattern (not executed locally)
+@asset(partitions_def=DailyPartitionsDefinition(start_date="2024-01-01"))
+def raw_orders(context: AssetExecutionContext) -> list[dict]:
+    day = context.partition_key  # e.g., "2024-01-15"
+    return fetch_orders_for_day(day)
+
+@asset(deps=[raw_orders], freshness_policy=FreshnessPolicy(maximum_lag_minutes=60))
+def gold_daily_revenue(raw_orders: list[dict]) -> dict:
+    return summarize_revenue(raw_orders)
+```
+
+Notice `raw_orders` contains zero S3 or Snowflake client code: the IOManager handles persistence cleanly while `deps` and parameter names build exact lineage.
+
+## Worked example
+
+First, materialize a three-layer bronze-to-silver-to-gold asset lineage view over `retail_orders` and `retail_order_items` in DuckDB, tracking row counts and latest materialized partition date at each tier:
+
+```sql
+WITH bronze_orders AS (
+  SELECT invoice_id, customer_id, invoice_at::DATE AS order_date
+  FROM retail_orders
+  WHERE invoice_at >= TIMESTAMP '2024-01-01 00:00:00'
+),
+silver_lines AS (
+  SELECT b.order_date, i.invoice_id, i.quantity * i.unit_price AS line_total
+  FROM bronze_orders b
+  JOIN retail_order_items i ON b.invoice_id = i.invoice_id
+),
+gold_daily AS (
+  SELECT order_date, COUNT(DISTINCT invoice_id) AS orders, ROUND(SUM(line_total), 2) AS net_sales
+  FROM silver_lines
+  GROUP BY order_date
+)
+SELECT 'bronze_orders' AS asset_name, COUNT(*) AS row_count, MAX(order_date) AS latest_partition FROM bronze_orders
+UNION ALL
+SELECT 'silver_lines', COUNT(*), MAX(order_date) FROM silver_lines
+UNION ALL
+SELECT 'gold_daily', COUNT(*), MAX(order_date) FROM gold_daily;
+```
+
+DuckDB output:
+
+```text
+asset_name    | row_count | latest_partition
+--------------+-----------+-----------------
+bronze_orders |       163 | 2025-12-22
+silver_lines  |       889 | 2025-12-22
+gold_daily    |       140 | 2025-12-22
+```
+
+Next, simulate Dagster's freshness and upstream-dirty evaluation in Python to pinpoint which assets must re-materialize when `raw_orders` updates later than its downstream models or exceeds a freshness lag threshold:
+
+```python
+assets = {
+    "raw_orders": {"upstream": [], "materialized_min": 120, "max_lag_min": 60},
+    "stg_orders": {"upstream": ["raw_orders"], "materialized_min": 90, "max_lag_min": 60},
+    "fct_revenue": {"upstream": ["stg_orders"], "materialized_min": 95, "max_lag_min": 120},
+}
+
+now_min = 160
+stale_plan = []
+stale_set = set()
+
+for name, meta in assets.items():
+    age = now_min - meta["materialized_min"]
+    reasons = []
+    if age > meta["max_lag_min"]:
+        reasons.append(f"age {age}m > {meta['max_lag_min']}m SLA")
+    if any(assets[u]["materialized_min"] > meta["materialized_min"] for u in meta["upstream"]):
+        reasons.append("upstream materialized more recently")
+    if any(u in stale_set for u in meta["upstream"]):
+        reasons.append("upstream asset stale")
+    if reasons:
+        stale_set.add(name)
+        stale_plan.append((name, ", ".join(reasons)))
+
+for asset_name, why in stale_plan:
+    print(f"Materialize {asset_name}: {why}")
+```
+
+Python output:
+
+```text
+Materialize stg_orders: age 70m > 60m SLA, upstream materialized more recently
+Materialize fct_revenue: upstream asset stale
+```
+
+Key SDA behaviors demonstrated:
+
+- **Freshness isolation:** `raw_orders` updated at minute `120` (`age = 40m`, within the `60m` SLA), so Dagster skips redundant extraction of `raw_orders` completely.
+- **Dirty propagation:** Because `stg_orders` last ran at minute `90` (older than `raw_orders` at `120` AND exceeding its 60m SLA), Dagster marks `stg_orders` for re-materialization and cascades the trigger cleanly to `fct_revenue` even though `fct_revenue`'s own 120m SLA (`age = 65m`) had not expired yet!
+- **Unified Python + dbt view:** Upstream Python tables and downstream SQL models follow the exact same dependency and freshness rules.
+
+## Common mistakes
+
+- **Passing multi-gigabyte DataFrames through default in-memory/pickle IOManagers without warehouse pushdown:** Symptom: Python worker pods OOM pulling a 20 GB Snowflake table into pandas just to execute a SQL join. Fix: let SQL/dbt/DuckDB assets execute directly inside the database via `deps=[...]` lineage edges or warehouse-native IOManagers without pulling rows into worker memory.
+- **Treating `@asset` like an anonymous `@op` that writes random uncatalogued tables:** Symptom: an asset named `run_pipeline` updates five tables internally, breaking column/partition lineage and freshness tracking. Fix: define one `@asset` (or `@multi_asset`) per logical output table or Parquet prefix.
+- **Forgetting `partition_key` scoping inside asset compute functions:** Symptom: re-materializing yesterday's partition overwrites today's data or scans the full table every run. Fix: filter reads and scoped writes strictly using `context.partition_key` or `context.partition_time_window`.
+- **Setting overly aggressive freshness SLAs (`maximum_lag_minutes=5`) on expensive batch models:** Symptom: warehouse compute bills explode as automation sensors continuously re-materialize heavy aggregates every 5 minutes. Fix: align freshness SLA minutes with real business decision cadence and upstream ingestion frequency.
+
+## Practice
+
+Evaluate downstream asset freshness propagation and verify acyclic graph readiness in these exercises:
+
+- <a href={withBase('/problems/py-51-asset-freshness-downstream-trigger/')}>Evaluate Software-Defined Asset Freshness SLAs</a>: detect stale assets caused by SLA lag or newer upstream
+  materializations.
+- <a href={withBase('/problems/py-49-dag-cycle-and-ready-tasks/')}>Detect DAG Cycles and Schedule Ready Tasks</a>: verify valid execution waves across dependent nodes.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="orchestration-dagster-assets"
+  questions={[
+    {
+      id: 'q1-sda-vs-task',
+      prompt: 'How does Dagster Software-Defined Asset modeling fundamentally differ from classic task-based DAGs?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Dagster prohibits Python functions and runs only YAML.',
+          explanation: 'Dagster is Python-first and defines assets using @asset decorators.',
+        },
+        {
+          label: 'B',
+          text: 'You declare the target data artifacts (tables, files, features), their lineage, and freshness expectations rather than just imperative script sequences.',
+          explanation: 'Asset-oriented orchestration ties compute directly to named persistent data artifacts and their materialization history.',
+        },
+        {
+          label: 'C',
+          text: 'Dagster automatically deletes tables after each run.',
+          explanation: 'Materializations persist and track versioned artifacts over time.',
+        },
+        {
+          label: 'D',
+          text: 'Asset graphs allow circular dependencies.',
+          explanation: 'Asset dependency graphs must remain acyclic DAGs.',
+        },
+      ],
+    },
+    {
+      id: 'q2-io-manager',
+      prompt: 'What problem does a Dagster IOManager solve?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'It compiles SQL queries into C++ binaries.',
+          explanation: 'IOManagers handle storage persistence rather than SQL compilation.',
+        },
+        {
+          label: 'B',
+          text: 'It replaces Git version control.',
+          explanation: 'Code versioning remains in Git.',
+        },
+        {
+          label: 'C',
+          text: 'It separates transformation logic from storage reading/writing, enabling local tests with mock storage and production runs on S3 or warehouses.',
+          explanation: 'Swapping IOManagers per environment keeps business logic clean and testable.',
+        },
+        {
+          label: 'D',
+          text: 'It forces every asset to execute sequentially on one thread.',
+          explanation: 'Assets run concurrently whenever dependencies permit.',
+        },
+      ],
+    },
+    {
+      id: 'q3-freshness-cascade',
+      prompt: 'Upstream asset A re-materializes at 10:30 while downstream asset B last materialized at 10:00. Even if asset B has a 120-minute SLA, why should automation re-run B?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Asset B reflects stale state from 10:00 and lags behind A newer materialization at 10:30.',
+          explanation: 'Downstream assets must stay consistent with fresher upstream inputs rather than serving outdated snapshots.',
+        },
+        {
+          label: 'B',
+          text: 'Because asset A always fails when B is skipped.',
+          explanation: 'Asset A already completed; the issue is downstream consistency.',
+        },
+        {
+          label: 'C',
+          text: 'Because Dagster drops unrun tables after 30 minutes.',
+          explanation: 'Storage persists normally.',
+        },
+        {
+          label: 'D',
+          text: 'Because freshness policies disable partitioning.',
+          explanation: 'Freshness automation integrates directly with partitioned assets.',
+        },
+      ],
+    },
+    {
+      id: 'q4-dbt-assets',
+      prompt: 'How do Dagster @dbt_assets integrate dbt projects into Python pipelines?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'By rewriting every SQL model into pandas automatically.',
+          explanation: 'dbt continues compiling and running SQL directly inside the warehouse.',
+        },
+        {
+          label: 'B',
+          text: 'By running dbt only as a single opaque black-box bash script.',
+          explanation: 'Opaque bash scripts hide per-model lineage; Dagster avoids that trap.',
+        },
+        {
+          label: 'C',
+          text: 'By replacing dbt manifest.json with Airflow XComs.',
+          explanation: 'Dagster uses dbt manifest.json natively without Airflow XComs.',
+        },
+        {
+          label: 'D',
+          text: 'By parsing dbt manifest.json so each dbt model appears as an individual asset linked to upstream Python ingestion assets.',
+          explanation: 'Unified asset lineage connects Python extractors directly to every downstream dbt model.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (asset-oriented modeling centers on persistent data artifacts), 2-C (IOManagers decouple logic from storage
+    backends), 3-A (downstream assets lag whenever an upstream asset updates more recently), 4-D (dbt_assets expose individual dbt models from manifest.json inside one asset graph).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Dagster Documentation: Software-Defined Assets',
+      url: 'https://docs.dagster.io/concepts/assets/software-defined-assets',
+      note: 'Core concepts guide covering @asset definitions, partition definitions, and lineage tracking.',
+    },
+    {
+      title: 'Dagster Documentation: IO Managers',
+      url: 'https://docs.dagster.io/concepts/io-management/io-managers',
+      note: 'How to decouple storage persistence from transformation logic across local tests and production.',
+    },
+    {
+      title: 'Dagster & dbt Integration Guide',
+      url: 'https://docs.dagster.io/integrations/dbt',
+      note: 'Loading dbt manifest.json into @dbt_assets for end-to-end Python plus SQL asset observability.',
+    },
+  ]}
+/>

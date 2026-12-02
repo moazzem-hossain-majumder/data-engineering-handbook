@@ -1,0 +1,106 @@
+---
+id: sql-116-spark-skewed-pickup-zone-histogram
+title: Spark Skewed Pickup Zone Partition Histogram
+type: sql
+difficulty: intermediate
+module: batch-processing
+tags:
+  - batch-processing
+  - spark
+  - data-skew
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+prompt: "Diagnose key skew on pu_location_id in nyc_yellow_taxi before running a distributed Spark shuffle. First aggregate zone_trips = COUNT(*) per pu_location_id, then classify each key into load_band: '04_hotspot_1000_plus' (>= 1000), '03_heavy_250_999' (250 to 999), '02_medium_50_249' (50 to 249), or '01_light_1_49' (< 50). Aggregate by load_band and return load_band, zone_keys (COUNT(*)), total_trips (SUM(zone_trips)), trip_share_pct (ROUND(100.0 * SUM(zone_trips) / SUM(SUM(zone_trips)) OVER (), 2)), min_trips_per_key (MIN(zone_trips)), and max_trips_per_key (MAX(zone_trips)), ordered by load_band ASC."
+starterCode: |
+  WITH zone_counts AS (
+    SELECT
+      pu_location_id,
+      COUNT(*) AS zone_trips
+    FROM nyc_yellow_taxi
+    GROUP BY pu_location_id
+  )
+  SELECT
+    pu_location_id,
+    zone_trips
+  FROM zone_counts
+  -- Bucket zone_counts into load_band and compute zone_keys, total_trips, trip_share_pct, min_trips_per_key, and max_trips_per_key
+  ORDER BY zone_trips DESC
+  LIMIT 10;
+hints:
+  - "Classify zone_trips in a banded CTE using CASE WHEN zone_trips >= 1000 THEN '04_hotspot_1000_plus' WHEN zone_trips >= 250 THEN '03_heavy_250_999' WHEN zone_trips >= 50 THEN '02_medium_50_249' ELSE '01_light_1_49' END."
+  - 'Compute trip_share_pct via window-over-aggregate: ROUND(100.0 * SUM(zone_trips) / SUM(SUM(zone_trips)) OVER (), 2).'
+  - 'Order by load_band ASC.'
+expectedQuery: |
+  WITH zone_counts AS (
+    SELECT
+      pu_location_id,
+      COUNT(*) AS zone_trips
+    FROM nyc_yellow_taxi
+    GROUP BY pu_location_id
+  ),
+  banded AS (
+    SELECT
+      pu_location_id,
+      zone_trips,
+      CASE
+        WHEN zone_trips >= 1000 THEN '04_hotspot_1000_plus'
+        WHEN zone_trips >= 250 THEN '03_heavy_250_999'
+        WHEN zone_trips >= 50 THEN '02_medium_50_249'
+        ELSE '01_light_1_49'
+      END AS load_band
+    FROM zone_counts
+  )
+  SELECT
+    load_band,
+    COUNT(*) AS zone_keys,
+    SUM(zone_trips) AS total_trips,
+    ROUND(100.0 * SUM(zone_trips) / SUM(SUM(zone_trips)) OVER (), 2) AS trip_share_pct,
+    MIN(zone_trips) AS min_trips_per_key,
+    MAX(zone_trips) AS max_trips_per_key
+  FROM banded
+  GROUP BY load_band
+  ORDER BY load_band ASC;
+orderByMatters: true
+solution: |
+  WITH zone_counts AS (
+    SELECT
+      pu_location_id,
+      COUNT(*) AS zone_trips
+    FROM nyc_yellow_taxi
+    GROUP BY pu_location_id
+  ),
+  banded AS (
+    SELECT
+      pu_location_id,
+      zone_trips,
+      CASE
+        WHEN zone_trips >= 1000 THEN '04_hotspot_1000_plus'
+        WHEN zone_trips >= 250 THEN '03_heavy_250_999'
+        WHEN zone_trips >= 50 THEN '02_medium_50_249'
+        ELSE '01_light_1_49'
+      END AS load_band
+    FROM zone_counts
+  )
+  SELECT
+    load_band,
+    COUNT(*) AS zone_keys,
+    SUM(zone_trips) AS total_trips,
+    ROUND(100.0 * SUM(zone_trips) / SUM(SUM(zone_trips)) OVER (), 2) AS trip_share_pct,
+    MIN(zone_trips) AS min_trips_per_key,
+    MAX(zone_trips) AS max_trips_per_key
+  FROM banded
+  GROUP BY load_band
+  ORDER BY load_band ASC;
+explanation: Profiling key-size histograms reveals when a tiny fraction of hotspot keys holds over half of all shuffle rows, signaling when Spark AQE skew joins or key salting are necessary.
+---
+
+When Spark shuffles a table by `pu_location_id`, a handful of airport and Midtown zones can monopolize executor memory while hundreds of light partitions finish in milliseconds.
+
+Build a key-skew histogram over `nyc_yellow_taxi`:
+
+1. Aggregate `zone_trips = COUNT(*)` per `pu_location_id`.
+2. Bucket each zone into `load_band`: `'04_hotspot_1000_plus'` (`>= 1000`), `'03_heavy_250_999'` (`250..999`), `'02_medium_50_249'` (`50..249`), or `'01_light_1_49'` (`< 50`).
+3. Return `load_band`, `zone_keys`, `total_trips`, `trip_share_pct` (`ROUND(100.0 * SUM(zone_trips) / SUM(SUM(zone_trips)) OVER (), 2)`), `min_trips_per_key`, and `max_trips_per_key`.
+
+Order by `load_band ASC`.

@@ -1,0 +1,79 @@
+---
+id: py-53-kafka-consistent-key-partitioner
+title: Partition Stream Messages by Deterministic Key Hashing
+type: python
+difficulty: beginner
+module: streaming
+tags:
+  - kafka
+  - streaming
+  - partitioning
+prompt: Implement assign_partitions(records, num_partitions) to route keyed Kafka events consistently via SHA-256 modulo partitioning while distributing unkeyed (None) events round-robin.
+starterCode: |
+  import hashlib
+
+
+  def assign_partitions(
+      records: list[tuple[str | None, dict[str, object]]],
+      num_partitions: int,
+  ) -> list[dict[str, object]]:
+      # Route key != None deterministically by int(sha256(key), 16) % num_partitions, else round-robin counter % num_partitions
+      raise NotImplementedError
+hints:
+  - 'Validate num_partitions >= 1 (ValueError otherwise).'
+  - 'For non-None keys, compute partition = int(hashlib.sha256(key.encode("utf-8")).hexdigest(), 16) % num_partitions.'
+  - 'Maintain a separate unkeyed round-robin counter starting at 0 incremented only for key is None.'
+solution: |
+  import hashlib
+
+
+  def assign_partitions(
+      records: list[tuple[str | None, dict[str, object]]],
+      num_partitions: int,
+  ) -> list[dict[str, object]]:
+      if isinstance(num_partitions, bool) or not isinstance(num_partitions, int) or num_partitions < 1:
+          raise ValueError(f"num_partitions must be >= 1, got {num_partitions!r}")
+
+      routed: list[dict[str, object]] = []
+      rr_idx = 0
+      for key, value in records:
+          if key is None:
+              partition = rr_idx % num_partitions
+              rr_idx += 1
+          else:
+              digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+              partition = int(digest, 16) % num_partitions
+          routed.append({"partition": partition, "key": key, "value": value})
+      return routed
+tests: |
+  def test_key_affinity_and_round_robin_unkeyed_routing():
+      batch = [
+          ("user_42", {"event": "add"}),
+          (None, {"event": "heartbeat_1"}),
+          ("user_42", {"event": "checkout"}),
+          (None, {"event": "heartbeat_2"}),
+          (None, {"event": "heartbeat_3"}),
+      ]
+      out = assign_partitions(batch, num_partitions=3)
+      assert out[0]["partition"] == out[2]["partition"]
+      assert [out[1]["partition"], out[3]["partition"], out[4]["partition"]] == [0, 1, 2]
+
+
+  def test_rejects_non_positive_partition_count():
+      raised = False
+      try:
+          assign_partitions([("k", {})], num_partitions=0)
+      except ValueError:
+          raised = True
+      assert raised
+explanation: Deterministic key hashing guarantees all events for the same entity land in order on the same Kafka partition without blocking unkeyed round-robin load balancing.
+---
+
+Implement `assign_partitions(records: list[tuple[str | None, dict[str, object]]], num_partitions: int) -> list[dict[str, object]]`.
+
+Requirements:
+
+- Validate `num_partitions >= 1` (`ValueError` otherwise).
+- For `key is not None`, compute `partition = int(hashlib.sha256(key.encode("utf-8")).hexdigest(), 16) % num_partitions`.
+- For `key is None`, distribute across `0..num_partitions-1` using a dedicated round-robin counter.
+- Return a list of `{"partition": int, "key": str | None, "value": dict}` items preserving input order.

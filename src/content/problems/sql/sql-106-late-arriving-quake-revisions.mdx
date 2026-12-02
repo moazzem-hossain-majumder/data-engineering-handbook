@@ -1,0 +1,72 @@
+---
+id: sql-106-late-arriving-quake-revisions
+title: Late-Arriving Earthquake Revision Status Audit
+type: sql
+difficulty: intermediate
+module: ingestion
+tags:
+  - ingestion
+  - late-data
+  - data-quality
+  - earthquakes
+datasets:
+  - usgs_earthquakes
+prompt: "Audit pending earthquake revisions in usgs_earthquakes (WHERE event_type = 'earthquake') by grouping on event_month (CAST(DATE_TRUNC('month', occurred_at) AS DATE)) and mag_type. Keep (event_month, mag_type) partitions with COUNT(*) >= 10 and return event_month, mag_type, total_quakes (COUNT(*)), reviewed_quakes (COUNT(*) FILTER (WHERE status = 'reviewed')), automatic_quakes (COUNT(*) FILTER (WHERE status = 'automatic')), automatic_pct (ROUND(100.0 * COUNT(*) FILTER (WHERE status = 'automatic') / COUNT(*), 2)), and avg_magnitude (ROUND(AVG(magnitude), 2)), ordered by event_month ASC, total_quakes DESC, mag_type ASC."
+starterCode: |
+  SELECT
+    CAST(DATE_TRUNC('month', occurred_at) AS DATE) AS event_month,
+    mag_type,
+    COUNT(*) AS total_quakes
+  FROM usgs_earthquakes
+  WHERE event_type = 'earthquake'
+  -- Add reviewed_quakes, automatic_quakes, automatic_pct, avg_magnitude, and HAVING COUNT(*) >= 10
+  GROUP BY event_month, mag_type;
+hints:
+  - "Use COUNT(*) FILTER (WHERE status = 'reviewed') and COUNT(*) FILTER (WHERE status = 'automatic') to split revised vs pending events."
+  - "Compute automatic_pct = ROUND(100.0 * COUNT(*) FILTER (WHERE status = 'automatic') / COUNT(*), 2) and avg_magnitude = ROUND(AVG(magnitude), 2)."
+  - 'Filter HAVING COUNT(*) >= 10 and order by event_month ASC, total_quakes DESC, mag_type ASC.'
+expectedQuery: |
+  SELECT
+    CAST(DATE_TRUNC('month', occurred_at) AS DATE) AS event_month,
+    mag_type,
+    COUNT(*) AS total_quakes,
+    COUNT(*) FILTER (WHERE status = 'reviewed') AS reviewed_quakes,
+    COUNT(*) FILTER (WHERE status = 'automatic') AS automatic_quakes,
+    ROUND(100.0 * COUNT(*) FILTER (WHERE status = 'automatic') / COUNT(*), 2) AS automatic_pct,
+    ROUND(AVG(magnitude), 2) AS avg_magnitude
+  FROM usgs_earthquakes
+  WHERE event_type = 'earthquake'
+  GROUP BY event_month, mag_type
+  HAVING COUNT(*) >= 10
+  ORDER BY event_month ASC, total_quakes DESC, mag_type ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    CAST(DATE_TRUNC('month', occurred_at) AS DATE) AS event_month,
+    mag_type,
+    COUNT(*) AS total_quakes,
+    COUNT(*) FILTER (WHERE status = 'reviewed') AS reviewed_quakes,
+    COUNT(*) FILTER (WHERE status = 'automatic') AS automatic_quakes,
+    ROUND(100.0 * COUNT(*) FILTER (WHERE status = 'automatic') / COUNT(*), 2) AS automatic_pct,
+    ROUND(AVG(magnitude), 2) AS avg_magnitude
+  FROM usgs_earthquakes
+  WHERE event_type = 'earthquake'
+  GROUP BY event_month, mag_type
+  HAVING COUNT(*) >= 10
+  ORDER BY event_month ASC, total_quakes DESC, mag_type ASC;
+explanation: Measuring automatic versus reviewed shares by month and magnitude scale tells ingestion pipelines which historical partitions still need lookback re-syncs for late seismologist revisions.
+---
+
+Seismic APIs initially emit `automatic` detections and later revise them to `reviewed` once analysts verify waveforms. Tracking the unrevised share per partition guides how deep an ingestion lookback window must reach.
+
+Filter `usgs_earthquakes` to `event_type = 'earthquake'`, group by `(event_month, mag_type)`, keep partitions with `COUNT(*) >= 10`, and return:
+
+- `event_month`: `CAST(DATE_TRUNC('month', occurred_at) AS DATE)`
+- `mag_type`
+- `total_quakes`: `COUNT(*)`
+- `reviewed_quakes`: `COUNT(*) FILTER (WHERE status = 'reviewed')`
+- `automatic_quakes`: `COUNT(*) FILTER (WHERE status = 'automatic')`
+- `automatic_pct`: `ROUND(100.0 * automatic_quakes / total_quakes, 2)`
+- `avg_magnitude`: `ROUND(AVG(magnitude), 2)`
+
+Order by `event_month ASC, total_quakes DESC, mag_type ASC`.

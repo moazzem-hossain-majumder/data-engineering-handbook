@@ -1,0 +1,134 @@
+---
+id: sql-105-debezium-latest-repo-op-collapse
+title: Debezium CDC Op-Code Collapse for Active Repos
+type: sql
+difficulty: intermediate
+module: ingestion
+tags:
+  - ingestion
+  - debezium
+  - cdc
+  - github
+datasets:
+  - github_events
+prompt: "Simulate collapsing a Debezium CDC changelog over github_events where event_type maps to cdc_op ('CreateEvent' -> 'c', 'DeleteEvent' -> 'd', all others -> 'u'). Across each repo_id, count total_events, create_ops, update_ops, and delete_ops, and resolve the latest row ordered by created_at DESC, event_id DESC. Keep active (non-tombstoned) repositories where the latest cdc_op <> 'd', delete_ops > 0, and total_events >= 5. Return repo_id, repo_name, total_events, create_ops, update_ops, delete_ops, latest_op, and latest_event_at, ordered by total_events DESC, repo_id ASC."
+starterCode: |
+  WITH cdc_events AS (
+    SELECT
+      repo_id,
+      repo_name,
+      event_id,
+      created_at,
+      CASE
+        WHEN event_type = 'CreateEvent' THEN 'c'
+        WHEN event_type = 'DeleteEvent' THEN 'd'
+        ELSE 'u'
+      END AS cdc_op
+    FROM github_events
+  )
+  SELECT
+    repo_id,
+    MAX(repo_name) AS repo_name,
+    COUNT(*) AS total_events
+  FROM cdc_events
+  -- Collapse to latest event per repo_id via ROW_NUMBER() OVER (PARTITION BY repo_id ORDER BY created_at DESC, event_id DESC), count ops, exclude tombstones (latest_op <> 'd'), and filter delete_ops > 0 AND total_events >= 5
+  GROUP BY repo_id;
+hints:
+  - 'Use window functions over PARTITION BY repo_id (ROW_NUMBER() ORDER BY created_at DESC, event_id DESC plus COUNT(*) FILTER (WHERE cdc_op = ...)) so every row carries repo-level op counts and its recency rank.'
+  - "Filter WHERE rn = 1 AND cdc_op <> 'd' AND delete_ops > 0 AND total_events >= 5 to drop final-state tombstones while keeping repos that saw earlier deletes."
+  - 'Order by total_events DESC, repo_id ASC.'
+expectedQuery: |
+  WITH cdc_events AS (
+    SELECT
+      repo_id,
+      repo_name,
+      event_id,
+      created_at,
+      CASE
+        WHEN event_type = 'CreateEvent' THEN 'c'
+        WHEN event_type = 'DeleteEvent' THEN 'd'
+        ELSE 'u'
+      END AS cdc_op
+    FROM github_events
+  ),
+  windowed AS (
+    SELECT
+      repo_id,
+      repo_name,
+      created_at,
+      cdc_op,
+      ROW_NUMBER() OVER (PARTITION BY repo_id ORDER BY created_at DESC, event_id DESC) AS rn,
+      COUNT(*) OVER (PARTITION BY repo_id) AS total_events,
+      COUNT(*) FILTER (WHERE cdc_op = 'c') OVER (PARTITION BY repo_id) AS create_ops,
+      COUNT(*) FILTER (WHERE cdc_op = 'u') OVER (PARTITION BY repo_id) AS update_ops,
+      COUNT(*) FILTER (WHERE cdc_op = 'd') OVER (PARTITION BY repo_id) AS delete_ops
+    FROM cdc_events
+  )
+  SELECT
+    repo_id,
+    repo_name,
+    total_events,
+    create_ops,
+    update_ops,
+    delete_ops,
+    cdc_op AS latest_op,
+    created_at AS latest_event_at
+  FROM windowed
+  WHERE rn = 1
+    AND cdc_op <> 'd'
+    AND delete_ops > 0
+    AND total_events >= 5
+  ORDER BY total_events DESC, repo_id ASC;
+orderByMatters: true
+solution: |
+  WITH cdc_events AS (
+    SELECT
+      repo_id,
+      repo_name,
+      event_id,
+      created_at,
+      CASE
+        WHEN event_type = 'CreateEvent' THEN 'c'
+        WHEN event_type = 'DeleteEvent' THEN 'd'
+        ELSE 'u'
+      END AS cdc_op
+    FROM github_events
+  ),
+  windowed AS (
+    SELECT
+      repo_id,
+      repo_name,
+      created_at,
+      cdc_op,
+      ROW_NUMBER() OVER (PARTITION BY repo_id ORDER BY created_at DESC, event_id DESC) AS rn,
+      COUNT(*) OVER (PARTITION BY repo_id) AS total_events,
+      COUNT(*) FILTER (WHERE cdc_op = 'c') OVER (PARTITION BY repo_id) AS create_ops,
+      COUNT(*) FILTER (WHERE cdc_op = 'u') OVER (PARTITION BY repo_id) AS update_ops,
+      COUNT(*) FILTER (WHERE cdc_op = 'd') OVER (PARTITION BY repo_id) AS delete_ops
+    FROM cdc_events
+  )
+  SELECT
+    repo_id,
+    repo_name,
+    total_events,
+    create_ops,
+    update_ops,
+    delete_ops,
+    cdc_op AS latest_op,
+    created_at AS latest_event_at
+  FROM windowed
+  WHERE rn = 1
+    AND cdc_op <> 'd'
+    AND delete_ops > 0
+    AND total_events >= 5
+  ORDER BY total_events DESC, repo_id ASC;
+explanation: Collapsing a Debezium changelog keeps only the newest event per primary key (created_at DESC, event_id DESC) and drops records whose final operation is a delete tombstone ('d').
+---
+
+Debezium CDC envelopes classify changes using `op` codes: `'c'` (create), `'u'` (update), and `'d'` (delete). When compacting a CDC stream into a current-state warehouse table, engineers retain only the latest operation per primary key and prune rows whose final state is `'d'` (tombstone).
+
+1. Map `github_events.event_type` to `cdc_op`: `'CreateEvent'` -> `'c'`, `'DeleteEvent'` -> `'d'`, all other events -> `'u'`.
+2. Partition by `repo_id` and compute `ROW_NUMBER() OVER (PARTITION BY repo_id ORDER BY created_at DESC, event_id DESC)` along with per-repo `total_events`, `create_ops`, `update_ops`, and `delete_ops`.
+3. Keep non-tombstone rows (`rn = 1 AND cdc_op <> 'd'`) for repositories with `delete_ops > 0 AND total_events >= 5`.
+
+Return `repo_id`, `repo_name`, `total_events`, `create_ops`, `update_ops`, `delete_ops`, `latest_op`, and `latest_event_at`, ordered by `total_events DESC, repo_id ASC`.

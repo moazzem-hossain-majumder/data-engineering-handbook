@@ -1,0 +1,103 @@
+---
+id: sql-115-duckdb-parquet-projection-zone-summary
+title: Columnar Projection and Predicate Pushdown Zone Summary
+type: sql
+difficulty: beginner
+module: batch-processing
+tags:
+  - batch-processing
+  - duckdb
+  - projection-pushdown
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+  - nyc_taxi_zones
+prompt: "Apply columnar projection and early predicate pushdown on nyc_yellow_taxi by selecting only pu_location_id, trip_distance, and total_amount for card trips >= 5 miles (WHERE payment_type = 1 AND trip_distance >= 5.0) and pre-aggregating by pu_location_id inside a CTE (trip_count, sum_distance, sum_revenue). Join pruned nyc_taxi_zones (location_id, borough excluding 'Unknown' and 'N/A') and roll up by borough to return borough, card_long_trips (SUM(trip_count)), avg_distance (ROUND(SUM(sum_distance) / SUM(trip_count), 2)), and total_revenue (ROUND(SUM(sum_revenue), 2)), ordered by total_revenue DESC, borough ASC."
+starterCode: |
+  WITH pruned_trips AS (
+    SELECT
+      pu_location_id,
+      COUNT(*) AS trip_count,
+      SUM(trip_distance) AS sum_distance,
+      SUM(total_amount) AS sum_revenue
+    FROM nyc_yellow_taxi
+    -- Push down payment_type = 1 AND trip_distance >= 5.0 before grouping by pu_location_id
+    GROUP BY pu_location_id
+  )
+  SELECT
+    z.borough,
+    SUM(p.trip_count) AS card_long_trips
+  FROM pruned_trips p
+  JOIN nyc_taxi_zones z
+    ON p.pu_location_id = z.location_id
+  -- Exclude 'Unknown' and 'N/A', add weighted avg_distance and total_revenue
+  GROUP BY z.borough;
+hints:
+  - 'Filter WHERE payment_type = 1 AND trip_distance >= 5.0 inside pruned_trips so Parquet scans read minimal columns and skip non-matching row groups.'
+  - "Filter nyc_taxi_zones with borough NOT IN ('Unknown', 'N/A') and compute weighted avg_distance = ROUND(SUM(p.sum_distance) / SUM(p.trip_count), 2)."
+  - 'Compute ROUND(SUM(p.sum_revenue), 2) AS total_revenue and order by total_revenue DESC, z.borough ASC.'
+expectedQuery: |
+  WITH pruned_trips AS (
+    SELECT
+      pu_location_id,
+      COUNT(*) AS trip_count,
+      SUM(trip_distance) AS sum_distance,
+      SUM(total_amount) AS sum_revenue
+    FROM nyc_yellow_taxi
+    WHERE payment_type = 1
+      AND trip_distance >= 5.0
+    GROUP BY pu_location_id
+  ),
+  pruned_zones AS (
+    SELECT location_id, borough
+    FROM nyc_taxi_zones
+    WHERE borough NOT IN ('Unknown', 'N/A')
+  )
+  SELECT
+    z.borough,
+    SUM(p.trip_count) AS card_long_trips,
+    ROUND(SUM(p.sum_distance) / SUM(p.trip_count), 2) AS avg_distance,
+    ROUND(SUM(p.sum_revenue), 2) AS total_revenue
+  FROM pruned_trips p
+  JOIN pruned_zones z
+    ON p.pu_location_id = z.location_id
+  GROUP BY z.borough
+  ORDER BY total_revenue DESC, z.borough ASC;
+orderByMatters: true
+solution: |
+  WITH pruned_trips AS (
+    SELECT
+      pu_location_id,
+      COUNT(*) AS trip_count,
+      SUM(trip_distance) AS sum_distance,
+      SUM(total_amount) AS sum_revenue
+    FROM nyc_yellow_taxi
+    WHERE payment_type = 1
+      AND trip_distance >= 5.0
+    GROUP BY pu_location_id
+  ),
+  pruned_zones AS (
+    SELECT location_id, borough
+    FROM nyc_taxi_zones
+    WHERE borough NOT IN ('Unknown', 'N/A')
+  )
+  SELECT
+    z.borough,
+    SUM(p.trip_count) AS card_long_trips,
+    ROUND(SUM(p.sum_distance) / SUM(p.trip_count), 2) AS avg_distance,
+    ROUND(SUM(p.sum_revenue), 2) AS total_revenue
+  FROM pruned_trips p
+  JOIN pruned_zones z
+    ON p.pu_location_id = z.location_id
+  GROUP BY z.borough
+  ORDER BY total_revenue DESC, z.borough ASC;
+explanation: Projecting only 4 columns, pushing selective predicates down to Parquet scan time, and reducing sums/counts before joining avoids reading unused columns and computes exact weighted averages across boroughs.
+---
+
+Single-node vectorized engines like DuckDB and Polars handle tens of millions of Parquet rows by pushing filters (`payment_type = 1 AND trip_distance >= 5.0`) and column projections down to the storage scan before joining dimensions.
+
+1. In `pruned_trips`, scan only `pu_location_id`, `payment_type`, `trip_distance`, and `total_amount`, filtering `payment_type = 1 AND trip_distance >= 5.0` and aggregating `trip_count`, `sum_distance`, and `sum_revenue` by `pu_location_id`.
+2. Join `nyc_taxi_zones` (`location_id`, `borough` excluding `'Unknown'` and `'N/A'`) and roll up by `borough`.
+3. Return `borough`, `card_long_trips`, weighted `avg_distance` (`ROUND(SUM(sum_distance) / SUM(trip_count), 2)`), and `total_revenue` (`ROUND(SUM(sum_revenue), 2)`).
+
+Order by `total_revenue DESC, borough ASC`.

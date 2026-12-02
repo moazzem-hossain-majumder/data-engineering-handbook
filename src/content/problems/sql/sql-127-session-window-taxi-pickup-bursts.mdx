@@ -1,0 +1,136 @@
+---
+id: sql-127-session-window-taxi-pickup-bursts
+title: Per-Zone Streaming Session Windows for Pickup Bursts
+type: sql
+difficulty: advanced
+module: streaming
+tags:
+  - streaming
+  - session-window
+  - window-functions
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+prompt: "Construct keyed streaming session windows over nyc_yellow_taxi for three busy Manhattan zones (WHERE pu_location_id IN (161, 236, 237)). Partition by pu_location_id and order deterministically by pickup_at ASC, dropoff_at ASC, do_location_id ASC, total_amount ASC. Open a new session (incrementing per-key session_id via running SUM) whenever the gap since the prior pickup_at exceeds 600 seconds (10 minutes) or is NULL. Keep burst sessions with COUNT(*) >= 10, returning pu_location_id, session_id, session_start (MIN(pickup_at)), session_end (MAX(pickup_at)), session_duration_min (ROUND(DATE_DIFF('second', MIN(pickup_at), MAX(pickup_at)) / 60.0, 2)), trip_count (COUNT(*)), and total_revenue (ROUND(SUM(total_amount), 2)), ordered by trip_count DESC, pu_location_id ASC, session_start ASC."
+starterCode: |
+  WITH keyed_gaps AS (
+    SELECT
+      pu_location_id,
+      pickup_at,
+      dropoff_at,
+      do_location_id,
+      total_amount,
+      DATE_DIFF(
+        'second',
+        LAG(pickup_at) OVER (
+          PARTITION BY pu_location_id
+          ORDER BY pickup_at ASC, dropoff_at ASC, do_location_id ASC, total_amount ASC
+        ),
+        pickup_at
+      ) AS gap_seconds
+    FROM nyc_yellow_taxi
+    WHERE pu_location_id IN (161, 236, 237)
+  )
+  -- Assign session_id per pu_location_id using gap_seconds > 600, aggregate, and filter HAVING COUNT(*) >= 10
+  SELECT * FROM keyed_gaps LIMIT 10;
+hints:
+  - 'Compute session_id = SUM(CASE WHEN gap_seconds IS NULL OR gap_seconds > 600 THEN 1 ELSE 0 END) OVER (PARTITION BY pu_location_id ORDER BY pickup_at ASC, dropoff_at ASC, do_location_id ASC, total_amount ASC).'
+  - "Group by pu_location_id, session_id and compute session_duration_min = ROUND(DATE_DIFF('second', MIN(pickup_at), MAX(pickup_at)) / 60.0, 2)."
+  - 'Filter HAVING COUNT(*) >= 10 and order by trip_count DESC, pu_location_id ASC, session_start ASC.'
+expectedQuery: |
+  WITH keyed_gaps AS (
+    SELECT
+      pu_location_id,
+      pickup_at,
+      dropoff_at,
+      do_location_id,
+      total_amount,
+      DATE_DIFF(
+        'second',
+        LAG(pickup_at) OVER (
+          PARTITION BY pu_location_id
+          ORDER BY pickup_at ASC, dropoff_at ASC, do_location_id ASC, total_amount ASC
+        ),
+        pickup_at
+      ) AS gap_seconds
+    FROM nyc_yellow_taxi
+    WHERE pu_location_id IN (161, 236, 237)
+  ),
+  sessionized AS (
+    SELECT
+      pu_location_id,
+      pickup_at,
+      total_amount,
+      SUM(CASE WHEN gap_seconds IS NULL OR gap_seconds > 600 THEN 1 ELSE 0 END) OVER (
+        PARTITION BY pu_location_id
+        ORDER BY pickup_at ASC, dropoff_at ASC, do_location_id ASC, total_amount ASC
+      ) AS session_id
+    FROM keyed_gaps
+  )
+  SELECT
+    pu_location_id,
+    session_id,
+    MIN(pickup_at) AS session_start,
+    MAX(pickup_at) AS session_end,
+    ROUND(DATE_DIFF('second', MIN(pickup_at), MAX(pickup_at)) / 60.0, 2) AS session_duration_min,
+    COUNT(*) AS trip_count,
+    ROUND(SUM(total_amount), 2) AS total_revenue
+  FROM sessionized
+  GROUP BY pu_location_id, session_id
+  HAVING COUNT(*) >= 10
+  ORDER BY trip_count DESC, pu_location_id ASC, session_start ASC;
+orderByMatters: true
+solution: |
+  WITH keyed_gaps AS (
+    SELECT
+      pu_location_id,
+      pickup_at,
+      dropoff_at,
+      do_location_id,
+      total_amount,
+      DATE_DIFF(
+        'second',
+        LAG(pickup_at) OVER (
+          PARTITION BY pu_location_id
+          ORDER BY pickup_at ASC, dropoff_at ASC, do_location_id ASC, total_amount ASC
+        ),
+        pickup_at
+      ) AS gap_seconds
+    FROM nyc_yellow_taxi
+    WHERE pu_location_id IN (161, 236, 237)
+  ),
+  sessionized AS (
+    SELECT
+      pu_location_id,
+      pickup_at,
+      total_amount,
+      SUM(CASE WHEN gap_seconds IS NULL OR gap_seconds > 600 THEN 1 ELSE 0 END) OVER (
+        PARTITION BY pu_location_id
+        ORDER BY pickup_at ASC, dropoff_at ASC, do_location_id ASC, total_amount ASC
+      ) AS session_id
+    FROM keyed_gaps
+  )
+  SELECT
+    pu_location_id,
+    session_id,
+    MIN(pickup_at) AS session_start,
+    MAX(pickup_at) AS session_end,
+    ROUND(DATE_DIFF('second', MIN(pickup_at), MAX(pickup_at)) / 60.0, 2) AS session_duration_min,
+    COUNT(*) AS trip_count,
+    ROUND(SUM(total_amount), 2) AS total_revenue
+  FROM sessionized
+  GROUP BY pu_location_id, session_id
+  HAVING COUNT(*) >= 10
+  ORDER BY trip_count DESC, pu_location_id ASC, session_start ASC;
+explanation: Partitioned session windows dynamically size bursts of pickup activity per key using a 10-minute inactivity timeout rather than slicing waves across rigid fixed boundaries.
+---
+
+Unlike tumbling or sliding windows, **session windows** close dynamically only after a partition key stays idle longer than a gap timeout (`600` seconds).
+
+Sessionize `nyc_yellow_taxi` pickups for Manhattan zones `pu_location_id IN (161, 236, 237)` partitioned by `pu_location_id` and ordered by `pickup_at ASC, dropoff_at ASC, do_location_id ASC, total_amount ASC`:
+
+1. Compute `gap_seconds = DATE_DIFF('second', LAG(pickup_at) OVER (...), pickup_at)`.
+2. Assign `session_id` via cumulative `SUM(CASE WHEN gap_seconds IS NULL OR gap_seconds > 600 THEN 1 ELSE 0 END)`.
+3. Keep burst sessions with `COUNT(*) >= 10` returning `pu_location_id`, `session_id`, `session_start`, `session_end`, `session_duration_min` (`ROUND(DATE_DIFF('second', MIN(pickup_at), MAX(pickup_at)) / 60.0, 2)`), `trip_count`, and `total_revenue` (`ROUND(SUM(total_amount), 2)`).
+
+Order by `trip_count DESC, pu_location_id ASC, session_start ASC`.

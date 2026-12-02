@@ -1,0 +1,299 @@
+---
+title: Batch vs Incremental Loads
+description: Choose safely between full truncate-and-reload, append-only loads, and keyed upsert merges while tracking high-watermark state monotonically.
+track: pipelines
+module: ingestion
+moduleNumber: 9
+order: 2
+difficulty: beginner
+estimatedMinutes: 20
+prerequisites:
+  - etl-vs-elt-architectures
+tags:
+  - batch
+  - incremental
+  - truncate-reload
+  - upsert
+  - watermark
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Every night at 02:00 UTC, an ingestion job runs `TRUNCATE TABLE orders; INSERT INTO orders SELECT * FROM prod.orders`. When the table held 50,000 rows, the job finished in four seconds. Eighteen months later, `prod.orders` holds 120 million rows: the nightly full copy now saturates network bandwidth, locks warehouse readers during reload, and stalls downstream dashboards past 09:00 AM. Switching blindly to `APPEND` solves runtime until an updated order status creates duplicate rows with both `pending` and `shipped` totals. Choosing the right load strategy and advancing high-watermark state safely prevents both performance collapse and silent double counting.
+
+## Core idea
+
+Three foundational load patterns govern batch data ingestion, each trading simplicity against source load and mutability support:
+
+1. **Full Truncate-and-Reload:** Replaces the entire destination table on every run (ideally via atomic `CREATE OR REPLACE TABLE` or staging-table swap so readers never observe an empty table mid-load). Ideal for small reference tables (`nyc_taxi_zones` at 265 rows, currency rates, product catalogs under ~100 MB) because it handles hard deletes, late edits, and schema backfills automatically with zero state management.
+2. **Incremental Append (`INSERT`):** Queries only records created strictly above a persisted **high watermark** (`WHERE created_at > last_watermark`). Append fits immutable event logs (clickstreams, sensor readings, taxi trips) where old rows never mutate. Throughput scales with batch delta size rather than total historical volume.
+3. **Incremental Upsert (`MERGE`):** Fetches records modified since the last watermark (`WHERE updated_at > last_watermark`), updates existing rows matching the primary key, and inserts new primary keys. Upsert handles mutable OLTP tables (`orders`, `customers`) at delta cost, though it still misses physical `DELETE` statements unless source tables use soft-delete timestamps or WAL CDC.
+
+```mermaid
+flowchart TD
+  Start["Evaluate Source Table"] --> Small{"Small (< 100 MB) or no updated_at?"}
+  Small -->|"Yes"| Full["Full Atomic Replace (Swap / Overwrite)"]
+  Small -->|"No"| Mutable{"Do existing rows mutate?"}
+  Mutable -->|"No (Immutable events)"| Append["Incremental Append (event_ts > watermark)"]
+  Mutable -->|"Yes (Mutable entities)"| Upsert["Incremental Upsert MERGE (updated_at > watermark)"]
+```
+
+**High-watermark state discipline:** Every incremental pipeline relies on a small state store (a metadata table, JSON checkpoint file, or orchestrator variable) holding the highest processed cursor value (`high_watermark`). Follow three non-negotiable rules:
+
+- **Commit-last ordering:** Persist the new `high_watermark` _only after_ the destination write commits. Saving the watermark before loading risks permanent data gaps if the load crashes.
+- **Monotonic advance without regression:** If an hourly run finds zero new rows (`empty batch`), leave the stored watermark untouched rather than setting it to `NULL` or wall-clock time.
+- **Tie-breaker or inclusive overlap:** If multiple rows share the exact same second (`2024-01-25 23:59:21`), strict `>` risks skipping remaining rows at that timestamp if pagination stopped mid-second. Either use `(updated_at, id)` composite keys or read `>=` with downstream deduplication.
+
+## Worked example
+
+First, quantify the workload difference in DuckDB between scanning the full `nyc_yellow_taxi` table and extracting a single incremental day (`2024-01-25`) above a midnight watermark cutoff:
+
+```sql
+WITH full_scan AS (
+  SELECT COUNT(*) AS full_rows FROM nyc_yellow_taxi
+),
+incremental_slice AS (
+  SELECT
+    COUNT(*) AS slice_rows,
+    MIN(pickup_at) AS min_pickup,
+    MAX(pickup_at) AS next_watermark,
+    ROUND(SUM(total_amount), 2) AS slice_revenue
+  FROM nyc_yellow_taxi
+  WHERE pickup_at > TIMESTAMP '2024-01-25 00:00:00'
+    AND TIMESTAMP '2024-01-26 00:00:00' >= pickup_at
+)
+SELECT
+  f.full_rows,
+  i.slice_rows,
+  ROUND(100.0 * i.slice_rows / f.full_rows, 2) AS pct_of_table,
+  i.next_watermark,
+  i.slice_revenue
+FROM full_scan f
+CROSS JOIN incremental_slice i;
+```
+
+DuckDB output:
+
+```text
+full_rows | slice_rows | pct_of_table | next_watermark      | slice_revenue
+----------+------------+--------------+---------------------+--------------
+    39478 |       1438 |         3.64 | 2024-01-25 23:59:21 |      39667.56
+```
+
+Reading just the `2024-01-25` slice extracts `1,438` rows (`3.64%` of the monthly sample) and establishes `2024-01-25 23:59:21` as the committed `next_watermark` for the next run.
+
+Second, implement monotonic watermark checkpoint advancement in pure Python across three simulated batches, including an empty batch (`batch 2`) and a repeated boundary record (`t2` in `batch 3`):
+
+```python
+def advance_watermark(
+    batches: list[list[dict[str, str]]],
+    watermark: str | None = None,
+) -> list[tuple[int, int, str | None]]:
+    current = watermark
+    results = []
+    for idx, batch in enumerate(batches, start=1):
+        eligible = [r for r in batch if current is None or r["updated_at"] > current]
+        if eligible:
+            max_ts = max(r["updated_at"] for r in eligible)
+            if current is None or max_ts > current:
+                current = max_ts
+        results.append((idx, len(eligible), current))
+    return results
+
+
+batches = [
+    [
+        {"id": "t1", "updated_at": "2024-01-25T10:00:00Z"},
+        {"id": "t2", "updated_at": "2024-01-25T12:30:00Z"},
+    ],
+    [],
+    [
+        {"id": "t2", "updated_at": "2024-01-25T12:30:00Z"},
+        {"id": "t3", "updated_at": "2024-01-25T14:15:00Z"},
+    ],
+]
+
+for batch_num, loaded_cnt, wm in advance_watermark(batches):
+    print(f"batch={batch_num} loaded={loaded_cnt} watermark={wm}")
+```
+
+Python output:
+
+```text
+batch=1 loaded=2 watermark=2024-01-25T12:30:00Z
+batch=2 loaded=0 watermark=2024-01-25T12:30:00Z
+batch=3 loaded=1 watermark=2024-01-25T14:15:00Z
+```
+
+Key mechanics verified:
+
+- `batch=2` receives zero records and preserves `2024-01-25T12:30:00Z` instead of resetting state to `None`.
+- `batch=3` filters out the already-loaded `t2` boundary row (`12:30:00Z`), accepts only `t3`, and advances the checkpoint monotonically to `2024-01-25T14:15:00Z`.
+
+## Common mistakes
+
+- **Running `TRUNCATE` followed by `INSERT` directly on a live BI table:** Symptom: analysts opening dashboards during the 3-minute load window see zero rows or incomplete counts. Fix: load into a staging table (`target_tmp`), validate row counts, and atomically swap or overwrite (`CREATE OR REPLACE TABLE` / `ALTER TABLE ... RENAME`) inside a transaction.
+- **Using incremental `APPEND` on a table that receives updates:** Symptom: when order `1042` transitions from `pending` to `paid`, `APPEND` keeps both versions and doubles reported order count and revenue. Fix: switch to keyed `MERGE` upserts or append to raw staging and deduplicate downstream by primary key and timestamp.
+- **Advancing the watermark to `NOW()` instead of `MAX(source_ts)`:** Symptom: source records delayed by network lag or long transactions (`created_at = 14:59:50`, committed at `15:00:05`) fall permanently behind a `15:00:00` wall-clock watermark and are skipped forever. Fix: advance the watermark strictly to the maximum observed `source_ts` of loaded rows, and pair with a safety lookback window when source timestamps lag commits.
+- **Updating the watermark before destination writes commit:** Symptom: the warehouse load fails on a constraint violation after the JSON state file already saved `14:15:00Z`, causing the next scheduled run to skip an entire batch silently. Fix: commit destination data first, then persist state.
+
+## Practice
+
+Build SQL watermark cutoffs, idempotent partition windows, and Python checkpoint state trackers in these exercises:
+
+- <a href={withBase('/problems/sql-103-watermark-incremental-taxi-cutoff/')}>Extract Incremental Taxi Trips Above a Watermark Cutoff</a>: query incremental rows deterministically above a cutoff
+  timestamp.
+- <a href={withBase('/problems/sql-104-idempotent-partition-replay-window/')}>Replay Idempotent Date Partitions Without Duplicates</a>: combine slice deletion and re-insertion safely for re-runs.
+- <a href={withBase('/problems/py-38-watermark-state-checkpoint/')}>Advance Incremental Watermark Checkpoints Across Batches</a>: handle lookback cutoffs, empty batches, and monotonic watermark
+  updates in Python.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="ingestion-batch-vs-incremental"
+  questions={[
+    {
+      id: 'q1-truncate-swap',
+      prompt: 'When performing a full refresh on a small 5,000-row lookup table, how do you prevent BI queries from seeing an empty table mid-reload?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Run TRUNCATE first, pause 10 seconds, then run INSERT.',
+          explanation: 'Pausing exposes an empty table even longer to concurrent readers.',
+        },
+        {
+          label: 'B',
+          text: 'Load into a staging table and execute an atomic table swap or CREATE OR REPLACE TABLE.',
+          explanation: 'Atomic swaps ensure concurrent BI readers see either the old complete snapshot or the new complete snapshot.',
+        },
+        {
+          label: 'C',
+          text: 'Disable SQL transactions completely.',
+          explanation: 'Transactions or atomic catalog swaps protect reader consistency.',
+        },
+        {
+          label: 'D',
+          text: 'Append rows without deleting old rows.',
+          explanation: 'Appending a full extract duplicates every existing row on every run.',
+        },
+      ],
+    },
+    {
+      id: 'q2-watermark-source',
+      prompt: 'Why should an incremental extractor store MAX(source_updated_at) from loaded rows rather than datetime.utcnow() as its next watermark?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'datetime.utcnow() is incompatible with SQL WHERE clauses.',
+          explanation: 'Wall-clock UTC timestamps work syntactically in SQL, yet diverge from source commit visibility.',
+        },
+        {
+          label: 'B',
+          text: 'MAX(source_updated_at) compresses Parquet row groups better.',
+          explanation: 'Watermark choice governs completeness, not compression ratios.',
+        },
+        {
+          label: 'C',
+          text: 'Using wall-clock NOW() can jump past late-committing or clock-skewed source rows whose timestamps precede NOW().',
+          explanation: 'Anchoring to observed source timestamps avoids advancing past rows that were not yet visible at query time.',
+        },
+        {
+          label: 'D',
+          text: 'MAX(source_updated_at) avoids needing a state store.',
+          explanation: 'You still persist the watermark either in a state store or by querying the target table.',
+        },
+      ],
+    },
+    {
+      id: 'q3-append-vs-merge',
+      prompt: 'Which load strategy is required when an incremental source table updates existing rows (for example, subscription status changing from trial to active)?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Incremental upsert (MERGE) keyed on the primary key, or append-to-raw followed by SQL deduplication.',
+          explanation: 'Blindly appending mutable rows into a serving table creates duplicate records per entity.',
+        },
+        {
+          label: 'B',
+          text: 'Blind INSERT APPEND directly into the final serving table.',
+          explanation: 'Direct append leaves stale trial rows alongside active rows.',
+        },
+        {
+          label: 'C',
+          text: 'Skipping updated_at checks and filtering only on created_at.',
+          explanation: 'Filtering on created_at alone misses every post-creation update.',
+        },
+        {
+          label: 'D',
+          text: 'Dropping the primary key column.',
+          explanation: 'Primary keys are required to identify which target row an update replaces.',
+        },
+      ],
+    },
+    {
+      id: 'q4-empty-batch',
+      prompt: 'What should happen to the stored high watermark when a scheduled incremental batch returns zero eligible rows?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Reset the watermark to NULL so the next run reloads everything.',
+          explanation: 'Resetting to NULL triggers an unintended full table reload.',
+        },
+        {
+          label: 'B',
+          text: 'Move the watermark backward by 24 hours.',
+          explanation: 'Regressing the watermark contradicts monotonic checkpointing.',
+        },
+        {
+          label: 'C',
+          text: 'Raise a fatal pipeline alert immediately on every quiet hour.',
+          explanation: 'Quiet periods with zero new events are normal for many sources.',
+        },
+        {
+          label: 'D',
+          text: 'Keep the previous committed watermark unchanged without regressing or overwriting it with None.',
+          explanation: 'Preserving the last committed watermark skips empty intervals safely and prevents state corruption.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (atomic swap avoids empty-table reads), 2-C (anchor watermark to loaded source timestamps, not wall-clock NOW), 3-A
+    (mutable entities require MERGE or downstream deduplication), 4-D (empty batches preserve the existing watermark unchanged).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'dlt Documentation: Incremental Loading & State',
+      url: 'https://dlthub.com/docs/general-usage/incremental-loading',
+      note: 'Practical implementation patterns for cursor watermarks, overlap, and state checkpoints.',
+    },
+    {
+      title: 'PostgreSQL Documentation: MERGE Statement',
+      url: 'https://www.postgresql.org/docs/current/sql-merge.html',
+      note: 'Standard SQL syntax and concurrency behavior for keyed incremental upserts.',
+    },
+    {
+      title: 'Airbyte Documentation: Incremental Sync Modes',
+      url: 'https://docs.airbyte.com/using-airbyte/core-concepts/sync-modes',
+      note: 'Comparison of Full Refresh Overwrite, Full Refresh Append, Incremental Append, and Incremental Deduped History.',
+    },
+  ]}
+/>

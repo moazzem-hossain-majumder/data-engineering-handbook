@@ -1,0 +1,70 @@
+---
+id: sql-103-watermark-incremental-taxi-cutoff
+title: Watermarked Incremental Taxi Extract Window
+type: sql
+difficulty: beginner
+module: ingestion
+tags:
+  - ingestion
+  - watermarks
+  - incremental
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+prompt: "Extract an incremental high-watermark batch from nyc_yellow_taxi strictly after the prior watermark TIMESTAMP '2024-01-25 00:00:00' and up through cutoff TIMESTAMP '2024-01-28 00:00:00' (pickup_at > TIMESTAMP '2024-01-25 00:00:00' AND pickup_at <= TIMESTAMP '2024-01-28 00:00:00'), keeping valid trips with fare_amount > 0 AND trip_distance > 0. Group by pickup_date (CAST(pickup_at AS DATE)) and vendor_id, returning pickup_date, vendor_id, extracted_trips (COUNT(*)), max_pickup_at (MAX(pickup_at)), and batch_revenue (ROUND(SUM(total_amount), 2)), ordered by pickup_date ASC, vendor_id ASC."
+starterCode: |
+  SELECT
+    CAST(pickup_at AS DATE) AS pickup_date,
+    vendor_id,
+    COUNT(*) AS extracted_trips
+  FROM nyc_yellow_taxi
+  WHERE pickup_at > TIMESTAMP '2024-01-25 00:00:00'
+  -- Add upper watermark <= TIMESTAMP '2024-01-28 00:00:00', valid trip filters, max_pickup_at, and batch_revenue
+  GROUP BY pickup_date, vendor_id;
+hints:
+  - "Filter pickup_at > TIMESTAMP '2024-01-25 00:00:00' AND pickup_at <= TIMESTAMP '2024-01-28 00:00:00' along with fare_amount > 0 AND trip_distance > 0."
+  - 'Compute MAX(pickup_at) AS max_pickup_at and ROUND(SUM(total_amount), 2) AS batch_revenue per (pickup_date, vendor_id).'
+  - 'Order by pickup_date ASC, vendor_id ASC.'
+expectedQuery: |
+  SELECT
+    CAST(pickup_at AS DATE) AS pickup_date,
+    vendor_id,
+    COUNT(*) AS extracted_trips,
+    MAX(pickup_at) AS max_pickup_at,
+    ROUND(SUM(total_amount), 2) AS batch_revenue
+  FROM nyc_yellow_taxi
+  WHERE pickup_at > TIMESTAMP '2024-01-25 00:00:00'
+    AND pickup_at <= TIMESTAMP '2024-01-28 00:00:00'
+    AND fare_amount > 0
+    AND trip_distance > 0
+  GROUP BY pickup_date, vendor_id
+  ORDER BY pickup_date ASC, vendor_id ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    CAST(pickup_at AS DATE) AS pickup_date,
+    vendor_id,
+    COUNT(*) AS extracted_trips,
+    MAX(pickup_at) AS max_pickup_at,
+    ROUND(SUM(total_amount), 2) AS batch_revenue
+  FROM nyc_yellow_taxi
+  WHERE pickup_at > TIMESTAMP '2024-01-25 00:00:00'
+    AND pickup_at <= TIMESTAMP '2024-01-28 00:00:00'
+    AND fare_amount > 0
+    AND trip_distance > 0
+  GROUP BY pickup_date, vendor_id
+  ORDER BY pickup_date ASC, vendor_id ASC;
+explanation: High-watermark incremental extraction uses a half-open (prior_watermark, batch_cutoff] range so consecutive runs neither skip boundary rows nor re-extract already checkpointed records.
+---
+
+Incremental ingestion jobs track a persistent **high watermark** so each run extracts only newly arrived records since the previous checkpoint.
+
+Filter `nyc_yellow_taxi` to the incremental slice `(2024-01-25 00:00:00, 2024-01-28 00:00:00]` (`pickup_at > TIMESTAMP '2024-01-25 00:00:00' AND pickup_at <= TIMESTAMP '2024-01-28 00:00:00'`) with `fare_amount > 0 AND trip_distance > 0`, then aggregate by `(pickup_date, vendor_id)`:
+
+- `pickup_date`: `CAST(pickup_at AS DATE)`
+- `vendor_id`
+- `extracted_trips`: `COUNT(*)`
+- `max_pickup_at`: `MAX(pickup_at)`
+- `batch_revenue`: `ROUND(SUM(total_amount), 2)`
+
+Order by `pickup_date ASC, vendor_id ASC`.

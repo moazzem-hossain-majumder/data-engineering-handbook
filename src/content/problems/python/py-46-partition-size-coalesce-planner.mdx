@@ -1,0 +1,87 @@
+---
+id: py-46-partition-size-coalesce-planner
+title: Plan Spark Partition Counts by Target Byte Size
+type: python
+difficulty: intermediate
+module: batch-processing
+tags:
+  - spark
+  - partitions
+  - coalesce
+  - batch-processing
+prompt: Implement plan_output_partitions(input_bytes, current_partitions, target_partition_mb=128, max_partitions=2000) to compute the target partition count and select between coalesce, repartition, or keep.
+starterCode: |
+  import math
+
+
+  def plan_output_partitions(
+      input_bytes: int,
+      current_partitions: int,
+      target_partition_mb: int = 128,
+      max_partitions: int = 2000,
+  ) -> dict[str, object]:
+      # Compute ideal partition count clamped to [1, max_partitions] and pick coalesce vs repartition vs keep
+      raise NotImplementedError
+hints:
+  - 'Compute target_bytes = target_partition_mb * 1024 * 1024 and ideal = max(1, min(max_partitions, math.ceil(input_bytes / target_bytes))) (or 1 when input_bytes == 0).'
+  - 'Use "coalesce" when ideal < current_partitions (avoiding a full shuffle when shrinking), "repartition" when ideal > current_partitions, and "keep" when equal.'
+  - 'Include estimated_mb_per_partition rounded to 2 decimals.'
+solution: |
+  import math
+
+
+  def plan_output_partitions(
+      input_bytes: int,
+      current_partitions: int,
+      target_partition_mb: int = 128,
+      max_partitions: int = 2000,
+  ) -> dict[str, object]:
+      if input_bytes < 0 or current_partitions < 1 or target_partition_mb < 1 or max_partitions < 1:
+          raise ValueError("Inputs must be valid non-negative bytes and positive counts")
+
+      target_bytes = target_partition_mb * 1024 * 1024
+      ideal = 1 if input_bytes == 0 else math.ceil(input_bytes / target_bytes)
+      target_partitions = max(1, min(max_partitions, ideal))
+
+      if target_partitions < current_partitions:
+          operation = "coalesce"
+      elif target_partitions > current_partitions:
+          operation = "repartition"
+      else:
+          operation = "keep"
+
+      est_mb = round((input_bytes / (1024 * 1024)) / target_partitions, 2)
+      return {
+          "target_partitions": target_partitions,
+          "operation": operation,
+          "estimated_mb_per_partition": est_mb,
+      }
+tests: |
+  def test_coalesce_small_files_and_repartition_large_dataset():
+      mib = 1024 * 1024
+      # 512 MiB split across 200 partitions -> coalesce to 4
+      res_small = plan_output_partitions(512 * mib, current_partitions=200, target_partition_mb=128)
+      assert res_small == {"target_partitions": 4, "operation": "coalesce", "estimated_mb_per_partition": 128.0}
+
+      # 10 GiB across 10 partitions -> repartition to 80
+      res_large = plan_output_partitions(10 * 1024 * mib, current_partitions=10, target_partition_mb=128)
+      assert res_large == {"target_partitions": 80, "operation": "repartition", "estimated_mb_per_partition": 128.0}
+
+
+  def test_clamps_bounds_and_keeps_exact_match():
+      mib = 1024 * 1024
+      assert plan_output_partitions(0, current_partitions=1)["operation"] == "keep"
+      capped = plan_output_partitions(500 * 1024 * mib, current_partitions=100, target_partition_mb=128, max_partitions=2000)
+      assert capped["target_partitions"] == 2000
+      assert capped["operation"] == "repartition"
+explanation: Sizing partitions around 128 MiB prevents metadata small-file storms with coalesce when shrinking and eliminates OOM spills with repartition when scaling up.
+---
+
+Implement `plan_output_partitions(input_bytes, current_partitions, target_partition_mb=128, max_partitions=2000)`.
+
+Requirements:
+
+- Validate `input_bytes >= 0` and positive integer partition parameters.
+- Compute `target_partitions = max(1, min(max_partitions, math.ceil(input_bytes / (target_partition_mb * 1024 * 1024))))`.
+- Select `"coalesce"` when shrinking, `"repartition"` when expanding, and `"keep"` when unchanged.
+- Return `{"target_partitions": int, "operation": str, "estimated_mb_per_partition": round(float, 2)}`.

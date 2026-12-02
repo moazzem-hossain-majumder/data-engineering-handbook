@@ -1,0 +1,283 @@
+---
+title: Flink and Spark Structured Streaming
+description: Compare Apache Flink continuous pipelined operators and Chandy-Lamport checkpoints against Spark Structured Streaming micro-batch triggers and RocksDB state stores.
+track: pipelines
+module: streaming
+moduleNumber: 13
+order: 6
+difficulty: intermediate
+estimatedMinutes: 20
+prerequisites:
+  - watermarks-and-late-data-handling
+  - batch-processing
+tags:
+  - flink
+  - spark-structured-streaming
+  - checkpoints
+  - rocksdb
+  - micro-batch
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+A fraud-detection team builds a real-time card-blocking job on Spark Structured Streaming expecting 50-millisecond alerts, only to watch Driver scheduling overhead and micro-batch boundaries stall p99 latency above 2 seconds. Months later, a lakehouse ingestion team builds a complex Apache Flink cluster just to compact JSON events into Iceberg every 5 minutes, paying continuous TaskManager overhead when Spark `trigger(availableNow=True)` would have run for pennies an hour. Understanding **Flink's continuous operator engine** versus **Spark's micro-batch loop** lets you match engine architecture directly to latency, state complexity, and lakehouse economics.
+
+## Core idea
+
+Both engines maintain fault-tolerant stateful aggregations using embedded **RocksDB** key-value state stores backed by durable object storage (`s3://`), yet execute work differently:
+
+1. **Apache Flink (Continuous Stateful Stream Engine):** Flink treats batch as a bounded special case of streaming. Long-lived operators continuously process records one-by-one in memory with **sub-100ms latency**, native per-key event timers, and Complex Event Processing (CEP). For fault tolerance without stopping the world, Flink injects lightweight **Chandy-Lamport checkpoint barriers** into the stream: when an operator receives barrier $k$ on an upstream channel, it aligns (or unaligned-snapshots) all input channels and flushes an incremental RocksDB state snapshot asynchronously to object storage.
+2. **Spark Structured Streaming (Micro-Batch Engine):** Spark models an unbounded stream as an ever-growing DataFrame. On every **trigger** (for instance, `processingTime="10 seconds"` or `availableNow=True`), the Driver records the target Kafka offset range `[start_offset, end_offset)` in a durable write-ahead log, compiles a standard Catalyst/Tungsten batch plan over that offset slice, updates RocksDB state stores across executors, and commits the batch cleanly to Delta/Iceberg/Parquet. Latency typically lands between `500ms` and several seconds (though Continuous Mode exists for stateless maps), while sharing 100% of Spark SQL code and AQE optimizations with batch ETL.
+3. **Engine Selection Guide:** Choose **Flink** for sub-second alerting, asymmetric multi-stream temporal joins, complex per-key timers, and high-frequency CDC materialization. Choose **Spark Structured Streaming** when feeding lakehouse Bronze/Silver tables (`trigger(availableNow=True)` turns continuous pipelines into cost-efficient scheduled incremental micro-batches!), or when teams already standardize on PySpark DataFrames.
+
+```mermaid
+flowchart LR
+  Input["Kafka Partition Offsets"] -->|"Continuous Record-by-Record + Barriers"| Flink["Flink TaskManagers (RocksDB + Chandy-Lamport)"]
+  Input -->|"Discrete Trigger [off_0..off_N)"| Spark["Spark Driver -> Micro-Batch Tasks (RocksDB State)"]
+  Flink -->|"p99 sub-100ms"| Alerts["Real-Time Fraud / CEP / Timers"]
+  Spark -->|"500ms - 5m Triggers"| Lake["Delta / Iceberg Lakehouse Tables"]
+```
+
+## Worked example
+
+First, simulate a Spark Structured Streaming `trigger(availableNow=True)` 6-hour micro-batch offset scan across `usgs_earthquakes` on `2024-01-15` in DuckDB, tracking per-batch counts alongside cumulative stateful alert totals:
+
+```sql
+WITH micro_batches AS (
+  SELECT
+    TIME_BUCKET(INTERVAL '6 hours', occurred_at) AS trigger_batch_end,
+    COUNT(*) AS events_in_batch,
+    ROUND(MAX(magnitude), 2) AS batch_max_mag,
+    COUNT(*) FILTER (WHERE magnitude >= 4.5) AS alert_quakes
+  FROM usgs_earthquakes
+  WHERE occurred_at >= TIMESTAMP '2024-01-15 00:00:00'
+    AND TIMESTAMP '2024-01-16 00:00:00' > occurred_at
+  GROUP BY trigger_batch_end
+)
+SELECT
+  trigger_batch_end,
+  events_in_batch,
+  batch_max_mag,
+  alert_quakes,
+  SUM(alert_quakes) OVER (ORDER BY trigger_batch_end) AS cumulative_state_alerts
+FROM micro_batches
+ORDER BY trigger_batch_end;
+```
+
+DuckDB output:
+
+```text
+trigger_batch_end   | events_in_batch | batch_max_mag | alert_quakes | cumulative_state_alerts
+--------------------+-----------------+---------------+--------------+------------------------
+2024-01-15 00:00:00 |               8 |           4.3 |            0 |                       0
+2024-01-15 06:00:00 |              21 |           5.0 |            4 |                       4
+2024-01-15 12:00:00 |              11 |           4.8 |            3 |                       7
+2024-01-15 18:00:00 |              19 |           5.2 |            8 |                      15
+```
+
+Notice how Spark persists cumulative RocksDB state (`0 -> 4 -> 7 -> 15`) across discrete micro-batch commits so each trigger reads only new rows without rescanning old history.
+
+Next, simulate Flink's **Chandy-Lamport checkpoint barrier alignment** across two parallel input channels in pure Python: when channel 0 sees `BARRIER_1` before channel 1, it buffers post-barrier records until channel 1 reaches `BARRIER_1`, ensuring the snapshot captures strictly pre-barrier state (`snapshot = 60`) before replaying buffered records (`post-barrier = 164`):
+
+```python
+ch0 = [("rec1", 10), ("BARRIER_1", None), ("rec2_post", 99)]
+ch1 = [("rec3", 20), ("rec4", 30), ("BARRIER_1", None), ("rec5_post", 5)]
+
+state_sum = 0
+buffered_post_barrier: list[tuple[str, int]] = []
+
+def consume_until_barrier(channel: list[tuple[str, int | None]]) -> list[tuple[str, int]]:
+    global state_sum
+    for idx, (key, val) in enumerate(channel):
+        if key == "BARRIER_1":
+            return [(k, v) for k, v in channel[idx + 1 :] if v is not None]
+        state_sum += val or 0
+    return []
+
+buffered_post_barrier.extend(consume_until_barrier(ch0))
+buffered_post_barrier.extend(consume_until_barrier(ch1))
+snapshot_sum = state_sum
+
+for _, val in buffered_post_barrier:
+    state_sum += val
+
+print(f"Aligned checkpoint snapshot={snapshot_sum}, post-barrier state={state_sum}")
+```
+
+Python output:
+
+```text
+Aligned checkpoint snapshot=60, post-barrier state=164
+```
+
+Key architectural takeaways illustrated:
+
+- **Exact checkpoint boundary:** `snapshot_sum = 60` (`10 + 20 + 30`) excludes both `rec2_post (99)` and `rec5_post (5)` cleanly even though channel 0 saw its barrier early, preventing double counting on recovery.
+- **Trigger decoupling in Spark:** `availableNow=True` processes all pending offsets in bounded micro-batches and shuts down compute cleanly until the next orchestrator trigger.
+
+## Common mistakes
+
+- **Using Spark Structured Streaming with `trigger(processingTime="100ms")` expecting Flink-grade sub-100ms p99 latency:** Symptom: Spark Driver spent 300ms planning metadata logs and scheduling executor tasks on empty or tiny micro-batches, causing growing lag. Fix: use Apache Flink when sub-second p99 streaming latency is a hard requirement, or use `10s+` micro-batches on Spark.
+- **Keeping a 24/7 Spark streaming cluster running idle just to load hourly lakehouse Parquet files:** Symptom: cloud compute bills run continuously at 100% node allocation even when data only changes periodically. Fix: switch to `trigger(availableNow=True)` invoked on a cron/Airflow schedule, keeping Spark's incremental offset checkpointing while paying only for active batch minutes!
+- **Under-provisioning RocksDB local SSDs or forgetting incremental checkpoints on large stateful Flink/Spark jobs:** Symptom: checkpoint alignment stalls under backpressure because full state snapshots write gigabytes over S3 every 60 seconds. Fix: enable incremental RocksDB checkpoints, mount fast NVMe scratch disks, and inspect barrier alignment durations for backpressure.
+- **Mixing unbounded non-watermarked stream-to-stream joins:** Symptom: both Spark and Flink hold 100% of historical keys from both streams in RocksDB until executors crash with OOM/disk full. Fix: always bound stream-stream joins with explicit event-time watermarks and time-interval join predicates.
+
+## Practice
+
+Apply sliding alert windows, keyed taxi sessionization, and monotonic watermark state aggregation in these exercises:
+
+- <a href={withBase('/problems/sql-124-sliding-5m-step-quake-alert-window/')}>Sliding 15-Minute Earthquake Alert Windows (5m Step)</a>: compute rolling 15-minute seismic alert frames in DuckDB.
+- <a href={withBase('/problems/sql-127-session-window-taxi-pickup-bursts/')}>Per-Zone Streaming Session Windows for Pickup Bursts</a>: group keyed taxi bursts by 10-minute inactivity gaps.
+- <a href={withBase('/problems/py-54-tumbling-watermark-window-aggregator/')}>Route Tumbling Event Windows with Bounded Watermarks</a>: implement stateful watermark aggregation and dead-letter
+  routing.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="streaming-flink-vs-spark"
+  questions={[
+    {
+      id: 'q1-chandy-lamport',
+      prompt: 'What role do Chandy-Lamport checkpoint barriers play in Apache Flink?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'They delete Kafka topics after processing.',
+          explanation: 'Checkpoints read streams non-destructively without deleting upstream Kafka data.',
+        },
+        {
+          label: 'B',
+          text: 'They flow inline with stream records to mark consistent global cut points so operators snapshot RocksDB state without pausing the whole cluster.',
+          explanation: 'Checkpoint barriers establish exact recoverable state cuts across distributed parallel operators.',
+        },
+        {
+          label: 'C',
+          text: 'They convert SQL queries into YAML.',
+          explanation: 'Barriers coordinate distributed fault-tolerant state snapshots.',
+        },
+        {
+          label: 'D',
+          text: 'They enforce 5-minute Spark micro-batches.',
+          explanation: 'Flink processes continuously rather than running Driver-scheduled micro-batches.',
+        },
+      ],
+    },
+    {
+      id: 'q2-spark-available-now',
+      prompt: 'Why is Spark Structured Streaming trigger(availableNow=True) popular for Bronze-to-Silver Delta/Iceberg ingestion?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'It runs sub-10ms fraud alerts continuously 24/7.',
+          explanation: 'availableNow drains pending offsets as finite batches and exits.',
+        },
+        {
+          label: 'B',
+          text: 'It disables Kafka offset checkpointing.',
+          explanation: 'Its main value is preserving exact incremental offset checkpoints across finite scheduled runs.',
+        },
+        {
+          label: 'C',
+          text: 'It drains all newly arrived Kafka/S3 data incrementally in bounded micro-batches using Spark checkpoint offsets and shuts down compute when finished.',
+          explanation: 'You get streaming incremental state guarantees at scheduled-batch compute cost.',
+        },
+        {
+          label: 'D',
+          text: 'It replaces Parquet with CSV.',
+          explanation: 'Lakehouse tables write columnar Parquet underneath Delta/Iceberg.',
+        },
+      ],
+    },
+    {
+      id: 'q3-unbounded-join-oom',
+      prompt: 'What happens if you join two live Kafka streams in Flink or Spark Structured Streaming without event-time watermarks or join time bounds?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Both sides retain every historical unmatched key forever in RocksDB state until disk/memory runs out.',
+          explanation: 'Without watermarks and time-range constraints (e.g., within 15 minutes), the engine can never evict old join candidates safely.',
+        },
+        {
+          label: 'B',
+          text: 'The engine automatically switches to at-most-once delivery.',
+          explanation: 'Delivery guarantees stay intact until state exhaustion crashes executors.',
+        },
+        {
+          label: 'C',
+          text: 'Kafka drops all unmatched keys after 10 seconds.',
+          explanation: 'Retention in Kafka does not automatically evict operator state inside Spark/Flink.',
+        },
+        {
+          label: 'D',
+          text: 'Only the last 10 rows per key are cached.',
+          explanation: 'Relational joins cannot arbitrarily drop keys unless configured via TTL or watermarks.',
+        },
+      ],
+    },
+    {
+      id: 'q4-engine-selection',
+      prompt: 'A team needs 40ms p99 alerting over out-of-order sensor telemetry with custom per-key event timers and complex sequence matching. Which engine fits better?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Hourly dbt run on Snowflake',
+          explanation: 'Hourly batch SQL misses 40ms latency requirements by orders of magnitude.',
+        },
+        {
+          label: 'B',
+          text: 'Spark trigger(availableNow=True)',
+          explanation: 'availableNow runs periodically as batch slices rather than continuous 40ms streaming.',
+        },
+        {
+          label: 'C',
+          text: 'Unix crontab + Python CSV script',
+          explanation: 'Cron operates on minute intervals without distributed timers or stateful checkpoints.',
+        },
+        {
+          label: 'D',
+          text: 'Apache Flink',
+          explanation: 'Flink continuous pipelined execution, native KeyedProcessFunction timers, and CEP target sub-100ms stateful workloads directly.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (Chandy-Lamport barriers align distributed checkpoints cleanly), 2-C (availableNow combines incremental streaming
+    checkpoints with batch-priced shutdown), 3-A (unbounded stream-stream joins leak state forever without watermarks/time bounds), 4-D (Flink fits sub-100ms timers and continuous CEP).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Apache Flink Documentation: Checkpointing & State Backends',
+      url: 'https://nightlies.apache.org/flink/flink-docs-stable/docs/concepts/stateful-stream-processing/',
+      note: 'Architecture reference for Chandy-Lamport checkpoint barriers, RocksDB state, and recovery.',
+    },
+    {
+      title: 'Spark Structured Streaming Programming Guide',
+      url: 'https://spark.apache.org/docs/latest/structured-streaming-programming-guide.html',
+      note: 'Micro-batch triggers (including availableNow), RocksDB state store, and offset write-ahead logs.',
+    },
+    {
+      title: 'Databricks Blog: trigger(availableNow=True) Pattern',
+      url: 'https://www.databricks.com/blog/2022/05/27/how-to-optimize-cost-and-performance-with-available-now-trigger.html',
+      note: 'Practical guidance for using Spark streaming checkpoints on cost-saving scheduled workloads.',
+    },
+  ]}
+/>

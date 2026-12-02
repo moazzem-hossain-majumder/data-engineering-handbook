@@ -1,0 +1,288 @@
+---
+title: Airflow TaskFlow API and XComs
+description: Write clean Python DAGs with Airflow TaskFlow @task decorators, pass compact object-storage URIs instead of raw DataFrames via XComs, and scale dynamically with .expand().
+track: pipelines
+module: orchestration
+moduleNumber: 12
+order: 4
+difficulty: intermediate
+estimatedMinutes: 20
+prerequisites:
+  - retries-backfills-and-catchup
+tags:
+  - airflow
+  - taskflow
+  - xcoms
+  - dynamic-task-mapping
+  - object-storage
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+An engineer converts a pipeline to Airflow's `@task` decorator and writes `return df.to_dict(orient="records")` to hand 180,000 rows from `extract` to `transform`. Within two weeks, the Airflow metadata Postgres database balloons by gigabytes, scheduler heartbeats time out serializing pickled XCom blobs, and worker pods crash with OOM errors before processing a single row. Understanding the separation between the **control plane** (tiny JSON metadata via XCom) and the **data plane** (object-storage URIs on S3/GCS), plus dynamic fan-out via `.expand()`, keeps TaskFlow pipelines fast and maintainable.
+
+## Core idea
+
+Apache Airflow's **TaskFlow API** replaces verbose `PythonOperator`, `provide_context`, and manual `ti.xcom_pull(...)` boilerplate with decorated Python functions (`@dag`, `@task`) where passing a return value directly to the next function call automatically registers both the **task dependency** and the **XCom link**:
+
+1. **Control Plane vs. Data Plane (Why XComs Must Stay Tiny):** By default, every value returned by a `@task` function is serialized into the `xcom` table inside Airflow's transactional metadata database (Postgres/MySQL). That metadata DB manages scheduler state across the entire cluster, not gigabytes of analytical datasets! Always keep XCom values under a few kilobytes (for example, returning a structured storage URI like `{"uri": "s3://lake/orders/dt=2024-01-15/part.parquet", "row_count": 997}` rather than raw row lists or DataFrames, or writing to `/tmp` on ephemeral container workers that downstream pods cannot read). If you must pass DataFrames transparently, configure an Airflow custom **Object Storage XCom Backend** so large returns automatically spill to S3/GCS while keeping only the pointer URI in Postgres.
+2. **Dynamic Task Mapping (`.expand()` and `.partial()`):** Before Airflow 2.3, generating tasks for a variable number of country partitions or S3 keys required loops at DAG parse time, which froze if the list changed mid-run or depended on an API discovery step. Dynamic task mapping separates **compile-time DAG structure** from **runtime task fan-out**: an upstream `@task` returns a small list of partition URIs, and `.partial(...).expand(manifest=uris)` spawns one isolated mapped task instance per item at execution time.
+
+```mermaid
+flowchart LR
+  Disc["@task discover_partitions()"] -->|"XCom: compact URI list (under 1 KB)"| Map["@task process_partition.expand(...)"]
+  Map -->|"Mapped [0]: USA URI"| W0["Worker Writes Gold USA"]
+  Map -->|"Mapped [1]: Canada URI"| W1["Worker Writes Gold Canada"]
+  Map -->|"Mapped [2]: France URI"| W2["Worker Writes Gold France"]
+```
+
+```python
+# Illustrative Airflow TaskFlow API with URI XComs and .expand() (not executed locally)
+@dag(schedule="@daily", start_date=datetime(2024, 1, 1), catchup=False)
+def retail_country_pipeline():
+    @task
+    def discover_partitions(ds: str) -> list[dict]:
+        return [{"country": "USA", "uri": f"s3://lake/orders/dt={ds}/usa.parquet"}]
+
+    @task
+    def transform_country(bucket_prefix: str, manifest: dict) -> str:
+        return write_curated(manifest["uri"], prefix=bucket_prefix)
+
+    manifests = discover_partitions()
+    transform_country.partial(bucket_prefix="s3://lake/gold/").expand(manifest=manifests)
+```
+
+Notice how `.partial()` binds constant arguments (`bucket_prefix`) across every mapped task while `.expand()` fans out cleanly over the dynamic XCom list.
+
+## Worked example
+
+First, compute compact country-level partition manifest metadata over `retail_orders` in DuckDB so each worker receives only a lightweight URI pointer instead of shipping order rows through XCom:
+
+```sql
+SELECT
+  billing_country AS partition_key,
+  CONCAT('s3://data-lake/retail/orders/country=', LOWER(REPLACE(billing_country, ' ', '_')), '/part.parquet') AS xcom_uri,
+  COUNT(*) AS row_count,
+  ROUND(SUM(total), 2) AS partition_revenue
+FROM retail_orders
+GROUP BY billing_country
+HAVING COUNT(*) >= 20
+ORDER BY partition_revenue DESC;
+```
+
+DuckDB output:
+
+```text
+partition_key  | xcom_uri                                                          | row_count | partition_revenue
+---------------+-------------------------------------------------------------------+-----------+------------------
+USA            | s3://data-lake/retail/orders/country=usa/part.parquet             |        91 |            523.06
+Canada         | s3://data-lake/retail/orders/country=canada/part.parquet          |        56 |            303.96
+France         | s3://data-lake/retail/orders/country=france/part.parquet          |        35 |            195.1
+Brazil         | s3://data-lake/retail/orders/country=brazil/part.parquet          |        35 |            190.1
+Germany        | s3://data-lake/retail/orders/country=germany/part.parquet         |        28 |            156.48
+United Kingdom | s3://data-lake/retail/orders/country=united_kingdom/part.parquet  |        21 |            112.86
+```
+
+Next, validate serialized XCom payload sizes in pure Python, rejecting oversized inline datasets (`> 4096` bytes) and local temp paths while approving compact S3 URI manifests for `.expand()` fan-out:
+
+```python
+import json
+
+
+def validate_xcom(obj: object, limit_bytes: int = 4096) -> str:
+    raw_bytes = len(json.dumps(obj).encode("utf-8"))
+    if raw_bytes > limit_bytes:
+        return f"REJECTED ({raw_bytes}B > {limit_bytes}B limit)"
+    return f"ACCEPTED ({raw_bytes}B)"
+
+
+bloated_rows = [{"invoice_id": i, "country": "USA", "total": 9.95} for i in range(120)]
+uri_manifest = [
+    {"partition": "USA", "uri": "s3://data-lake/retail/orders/country=usa/part.parquet", "rows": 91},
+    {"partition": "Canada", "uri": "s3://data-lake/retail/orders/country=canada/part.parquet", "rows": 56},
+]
+
+print("Inline XCom:", validate_xcom(bloated_rows))
+print("URI manifest:", validate_xcom(uri_manifest))
+print("Mapped tasks:", [f"load_partition[{m['partition']}]" for m in uri_manifest])
+```
+
+Python output:
+
+```text
+Inline XCom: REJECTED (6370B > 4096B limit)
+URI manifest: ACCEPTED (202B)
+Mapped tasks: ['load_partition[USA]', 'load_partition[Canada]']
+```
+
+Key design principles verified:
+
+- **31x smaller metadata footprint:** Passing a two-partition URI manifest takes just `202` bytes in Postgres XCom compared to `6,370` bytes for just 120 miniature rows (real tables hit tens of megabytes).
+- **Distributed worker isolation:** Returning `s3://...` object-storage URIs lets Kubernetes/Celery workers on completely separate hosts read staged Parquet files safely, whereas `/tmp/part.parquet` fails whenever task 2 runs on a different worker container.
+- **Deterministic `.expand()` fan-out:** Mapping over six qualifying countries creates 6 independent retryable task slots without duplicating Python operator boilerplate.
+
+## Common mistakes
+
+- **Returning DataFrames or large `list[dict]` records from `@task`:** Symptom: Airflow metadata Postgres swells rapidly, UI task details fail to render, and `xcom_push` throws `DataError` or OOMs. Fix: write intermediate Parquet/JSON batches to S3/GCS/ABFS and return only the URI + row count dictionary via XCom.
+- **Passing local `/tmp/...` paths via XCom in distributed deployments:** Symptom: `discover` writes `/tmp/slice.parquet` on Worker A, and `transform` crashes with `FileNotFoundError` when scheduled onto Worker B (or Kubernetes Pod B). Fix: use shared cloud object storage (`s3://`, `gs://`) or a mounted distributed volume, never ephemeral container `/tmp`.
+- **Using `.expand()` over 10,000 tiny single-row items:** Symptom: scheduler database locks up creating 10,000 mapped task instances for 10 KB of work each (`max_map_length` exceeded). Fix: batch small keys into 10 to 100 chunked partition manifests before calling `.expand()`.
+- **Mutating files without partition keys inside mapped tasks:** Symptom: parallel mapped tasks (`USA`, `Canada`) write to the same unpartitioned `output.parquet`, causing race conditions and lost records. Fix: include the unique partition key (`country=usa/part.parquet`) in every mapped output URI.
+
+## Practice
+
+Validate compact XCom URI handoffs, generate contiguous backfill bounds, and run a containerized TaskFlow DAG in these exercises:
+
+- <a href={withBase('/problems/py-52-xcom-uri-reference-validator/')}>Validate XCom Storage URI Handoffs vs Payload Bloat</a>: reject inline datasets and local temp paths in XCom checks.
+- <a href={withBase('/problems/py-50-backfill-date-interval-planner/')}>Generate Contiguous Backfill Data Intervals</a>: slice arbitrary ranges into half-open UTC intervals.
+- <a href={withBase('/labs/02-airflow-retries-backfill-dq/')}>Lab 02: Airflow DAG with Retries, Backfill, and Data Quality Checks</a>: wire `@task` URI handoffs and run `airflow dags test` locally.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="orchestration-airflow-taskflow-xcoms"
+  questions={[
+    {
+      id: 'q1-xcom-storage',
+      prompt: 'Where does standard Airflow store default XCom values returned by @task functions?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Inside a distributed Spark memory cache.',
+          explanation: 'Airflow does not bundle Spark memory storage for XComs.',
+        },
+        {
+          label: 'B',
+          text: 'Inside the xcom table of Airflow relational metadata database (Postgres/MySQL).',
+          explanation: 'Every returned XCom object is serialized into the scheduler metadata database unless a custom object-storage backend is enabled.',
+        },
+        {
+          label: 'C',
+          text: 'Only inside local worker environment variables.',
+          explanation: 'Environment variables are static per process and cannot pass runtime values between containers.',
+        },
+        {
+          label: 'D',
+          text: 'Directly in browser localStorage.',
+          explanation: 'Browser localStorage is strictly client-side UI storage.',
+        },
+      ],
+    },
+    {
+      id: 'q2-tmp-path-bug',
+      prompt: 'Why does returning "/tmp/orders_2024-01-15.parquet" from @task extract() break in KubernetesExecutor or multi-worker Celery setups?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Parquet files cannot reside in /tmp.',
+          explanation: 'Local filesystems store Parquet normally; the issue is container isolation.',
+        },
+        {
+          label: 'B',
+          text: 'Airflow strips slashes from strings.',
+          explanation: 'Strings pass verbatim in XCom JSON.',
+        },
+        {
+          label: 'C',
+          text: 'Each task runs in a separate worker host or ephemeral pod whose local /tmp disk is invisible to the downstream task.',
+          explanation: 'Shared cloud object storage (s3://, gs://) ensures any worker anywhere can read the staged artifact.',
+        },
+        {
+          label: 'D',
+          text: 'XCom rejects strings longer than 20 characters.',
+          explanation: 'Short URI strings fit easily inside XCom.',
+        },
+      ],
+    },
+    {
+      id: 'q3-dynamic-mapping',
+      prompt: 'How does .partial(dest="s3://gold/").expand(uri=uris) improve over hardcoding loops at DAG parse time?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'It determines fan-out count dynamically at runtime from upstream XCom results without making external API calls inside the scheduler parse loop.',
+          explanation: 'Keeping DAG top-level parsing free of I/O keeps scheduler loops fast while allowing dynamic runtime parallelism.',
+        },
+        {
+          label: 'B',
+          text: 'It runs all mapped items inside a single Python process sequentially.',
+          explanation: 'Each mapped instance schedules independently across workers.',
+        },
+        {
+          label: 'C',
+          text: 'It bypasses retries on mapped tasks.',
+          explanation: 'Each mapped instance retains full retry and clearing controls.',
+        },
+        {
+          label: 'D',
+          text: 'It automatically creates tables in Postgres.',
+          explanation: 'Storage writes remain inside your task logic.',
+        },
+      ],
+    },
+    {
+      id: 'q4-taskflow-dependency',
+      prompt: 'In Airflow TaskFlow, what happens when you write clean_uri = transform(extract()) inside a @dag function?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Both Python functions execute eagerly while the scheduler parses the DAG file.',
+          explanation: 'Calling a @task function inside @dag constructs lazy XComArg placeholders rather than executing immediately.',
+        },
+        {
+          label: 'B',
+          text: 'transform runs before extract.',
+          explanation: 'Passing extract() output into transform wires extract >> transform.',
+        },
+        {
+          label: 'C',
+          text: 'It raises a TypeError unless ti.xcom_pull is called manually.',
+          explanation: 'TaskFlow automatically resolves XComArg references at runtime.',
+        },
+        {
+          label: 'D',
+          text: 'Airflow registers an upstream dependency from extract to transform and wires extract XCom output into transform runtime arguments.',
+          explanation: 'TaskFlow binds both execution ordering and metadata passing in one expression.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (default XComs live in Airflow metadata DB), 2-C (worker pods do not share local /tmp), 3-A (dynamic mapping moves
+    fan-out to runtime), 4-D (TaskFlow wires both dependency edges and XCom passing).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Apache Airflow Documentation: TaskFlow API Tutorial',
+      url: 'https://airflow.apache.org/docs/apache-airflow/stable/tutorial/taskflow.html',
+      note: 'Official walkthrough of @dag, @task decorators, and implicit XComArg wiring.',
+    },
+    {
+      title: 'Apache Airflow Documentation: Dynamic Task Mapping',
+      url: 'https://airflow.apache.org/docs/apache-airflow/stable/authoring-and-scheduling/dynamic-task-mapping.html',
+      note: 'Reference for .expand(), .partial(), expand_kwargs(), and max_map_length safeguards.',
+    },
+    {
+      title: 'Apache Airflow Documentation: Object Storage XCom Backend',
+      url: 'https://airflow.apache.org/docs/apache-airflow/stable/core-concepts/xcoms.html',
+      note: 'Configuring automatic S3/GCS spilling so large intermediate objects never bloat the metadata DB.',
+    },
+  ]}
+/>

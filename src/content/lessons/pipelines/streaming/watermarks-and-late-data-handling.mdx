@@ -1,0 +1,300 @@
+---
+title: Watermarks and Late Data Handling
+description: Calibrate bounded out-of-orderness watermarks, manage allowed lateness re-firing without unbounded state growth, and route expired tail records to side-output dead-letter sinks.
+track: pipelines
+module: streaming
+moduleNumber: 13
+order: 5
+difficulty: advanced
+estimatedMinutes: 25
+prerequisites:
+  - windowing-tumbling-sliding-session
+tags:
+  - watermarks
+  - allowed-lateness
+  - dead-letter-queue
+  - late-data
+  - state-ttl
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+An event-time tumbling window `[14:00, 14:10)` cannot wait forever for slow mobile devices before emitting totals, yet closing strictly at `14:10` drops every ride or transaction arriving 90 seconds late. Hold windows open indefinitely (`allowedLateness = infinite`) and your RocksDB state backend swells until out-of-disk crashes take down the cluster. Setting an empirical **bounded out-of-orderness watermark**, pairing it with **allowed lateness** re-firing, and routing stragglers to a **side-output dead-letter sink** balances completeness, latency, and bounded memory.
+
+## Core idea
+
+A **watermark** `W(t)` is a monotonically non-decreasing event-time clock carried through the stream graph asserting: "the system believes no more events at or before `W(t)` will arrive."
+
+1. **Bounded Out-of-Orderness Watermarks:** Given observed maximum event timestamp `T_max` and a calibrated slack `D` (`max_out_of_orderness`, say 5 minutes), the generator emits `W = max(prev_W, T_max - D)`. When `W` crosses a window's `window_end`, the operator triggers window emission. Crucially, multi-partition operators advance their local watermark to `min(watermark_partition_0, watermark_partition_1, ..., watermark_partition_k)`: **one silent idle partition stalls every window downstream** unless you configure an **idleness timeout** (`withIdleness(Duration.ofMinutes(2))`)!
+2. **Three Strategies for Late Data (`W >= event_ts`):**
+   - **Drop silently:** Fastest and keeps zero post-window state, suitable only when rare stragglers (below 0.5%) do not alter business KPIs.
+   - **Allowed Lateness + Re-Firing:** Retain window accumulator state in RocksDB until `watermark > window_end + allowed_lateness` (for example, `allowed_lateness = 1 hour`). Late events inside that grace band mutate the preserved state and emit **updated** (or retracted + updated) downstream results via keyed upserts.
+   - **Side-Output Dead-Letter Sinks:** Events arriving even _past_ `window_end + allowed_lateness` (or past strict drop cutoffs) get diverted to a dedicated Kafka topic or S3 prefix (`late_events_dlq`) instead of vanishing silently, allowing hourly batch reconciliation jobs to patch affected partitions offline while RocksDB drops expired window state cleanly.
+
+```mermaid
+flowchart LR
+  In["Event (ts) Enters Operator"] -->|"ts > watermark"| OnTime["On-Time Window State"]
+  In -->|"watermark >= window_end within lateness"| Grace["Allowed Lateness: Re-Fire Update"]
+  In -->|"watermark > window_end + lateness"| DLQ["Side-Output Dead-Letter Sink (S3/Kafka)"]
+```
+
+```python
+# Illustrative Flink watermark + side-output pattern (not executed locally)
+# WatermarkStrategy.forBoundedOutOfOrderness(Duration.ofMinutes(5))
+#   .withIdleness(Duration.ofMinutes(2))
+#   .sideOutputLateData(late_output_tag)
+```
+
+## Worked example
+
+First, calibrate a real-world watermark slack threshold using DuckDB over `nyc_yellow_taxi` + `nyc_taxi_zones`. Measure empirical trip transit lag (`pickup_at` to `dropoff_at`) percentiles across NYC boroughs so you know what `p95` and `p99` delays actually look like before guessing a watermark constant:
+
+```sql
+SELECT
+  z.borough,
+  COUNT(*) AS valid_trips,
+  ROUND(PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY DATE_DIFF('minute', t.pickup_at, t.dropoff_at)), 1) AS p50_lag_min,
+  ROUND(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY DATE_DIFF('minute', t.pickup_at, t.dropoff_at)), 1) AS p95_lag_min,
+  ROUND(PERCENTILE_CONT(0.99) WITHIN GROUP (ORDER BY DATE_DIFF('minute', t.pickup_at, t.dropoff_at)), 1) AS p99_lag_min
+FROM nyc_yellow_taxi t
+JOIN nyc_taxi_zones z ON t.pu_location_id = z.location_id
+WHERE t.dropoff_at >= t.pickup_at
+  AND t.trip_distance > 0
+  AND z.borough NOT IN ('Unknown', 'N/A')
+GROUP BY z.borough
+HAVING COUNT(*) >= 50
+ORDER BY p99_lag_min DESC;
+```
+
+DuckDB output:
+
+```text
+borough   | valid_trips | p50_lag_min | p95_lag_min | p99_lag_min
+----------+-------------+-------------+-------------+------------
+Brooklyn  |         295 |        24.0 |        77.0 |       118.4
+Bronx     |          73 |        31.0 |        66.8 |        93.4
+Queens    |        3493 |        31.0 |        64.0 |        84.2
+Manhattan |       34702 |        11.0 |        30.0 |        49.0
+```
+
+Look how starkly boroughs differ: setting a 30-minute watermark captures `95%` of Manhattan trips, yet misses over `5%` of Queens/Bronx/Brooklyn trips unless `allowed_lateness` extends past `80` to `120` minutes!
+
+Next, simulate a bounded out-of-orderness (`delay=10s`), `30s` tumbling window engine with `20s` allowed lateness and dead-letter routing in Python:
+
+```python
+from collections import defaultdict
+
+stream = [
+    (10, 5),   # [0, 30) on time
+    (25, 8),   # [0, 30) on time
+    (55, 10),  # wm -> 45: closes [0, 30) initial firing (13)
+    (18, 4),   # late for [0, 30), within 30 + 20 = 50 -> allowed lateness re-fires (17)
+    (95, 12),  # wm -> 85: exceeds 30 + 20 = 50 -> [0, 30) state purged
+    (12, 9),   # arrives at wm=85 > 50 -> routed to DLQ
+]
+
+win_size, max_oo, allowed_late = 30, 10, 20
+wm = 0
+windows: dict[tuple[int, int], int] = defaultdict(int)
+dlq = []
+
+for ts, val in stream:
+    wm = max(wm, ts - max_oo)
+    w_start = (ts // win_size) * win_size
+    w_end = w_start + win_size
+    if w_end + allowed_late >= wm:
+        windows[(w_start, w_end)] += val
+        status = "ACCEPTED" if ts > wm else "LATE_REFIRE"
+    else:
+        dlq.append((ts, val, wm))
+        status = "DEAD_LETTER"
+    print(f"ts={ts:2d} val={val:2d} wm={wm:2d} win=[{w_start},{w_end}) -> {status}")
+
+print("Final windows:", dict(sorted(windows.items())))
+print("Dead-letter late:", dlq)
+```
+
+Python output:
+
+```text
+ts=10 val= 5 wm= 0 win=[0,30) -> ACCEPTED
+ts=25 val= 8 wm=15 win=[0,30) -> ACCEPTED
+ts=55 val=10 wm=45 win=[30,60) -> ACCEPTED
+ts=18 val= 4 wm=45 win=[0,30) -> LATE_REFIRE
+ts=95 val=12 wm=85 win=[90,120) -> ACCEPTED
+ts=12 val= 9 wm=85 win=[0,30) -> DEAD_LETTER
+Final windows: {(0, 30): 17, (30, 60): 10, (90, 120): 12}
+Dead-letter late: [(12, 9, 85)]
+```
+
+Key behaviors illustrated:
+
+- **Grace-period preservation:** Event `(18, 4)` arrives after `[0, 30)` closed at `wm=45`, yet `30 + 20 >= 45` lets it update `[0, 30)` cleanly from `13` to `17`.
+- **Bounded memory cleanup:** Once `wm` advances to `85`, `[0, 30)` expires past `50` so state is reclaimed, routing straggler `(12, 9)` safely to `dlq`.
+
+## Common mistakes
+
+- **Setting `allowed_lateness` infinitely high (or forgetting State TTL on keyed operators):** Symptom: RocksDB state grows forever across months until executors hit disk exhaustion or checkpoint timeouts. Fix: cap `allowed_lateness` tightly (`15m` to `2h`) and divert extreme stragglers into a dead-letter side output for batch backfill.
+- **Ignoring idle Kafka partitions in multi-partition watermark tracking:** Symptom: Partition 3 receives zero events overnight during a quiet regional window, pinning `min(partition_watermarks)` at midnight and freezing every downstream window across all partitions until morning! Fix: enable source **idleness timeouts** so idle partitions stop holding back the operator watermark.
+- **Emitting allowed-lateness updates into append-only downstream tables without upsert keys:** Symptom: every late re-fire appends a duplicate window row (`count=13`, then `count=17`), causing `SUM(count)` to report `30` instead of `17`! Fix: write re-fired window updates via keyed `UPSERT`/`MERGE` on `(window_start, window_end, group_key)` or retract previous rows.
+- **Guessing watermark slack without measuring real empirical lag:** Symptom: setting `5 seconds` of slack drops 20% of legitimate mobile events; setting `6 hours` delays real-time alerts by 6 hours. Fix: measure real `p95` and `p99` lag distributions first and pair tight primary watermarks with bounded `allowed_lateness`.
+
+## Practice
+
+Calibrate empirical watermark percentiles, simulate monotonic watermarks with dead-letter counts, and audit drop rates in these exercises:
+
+- <a href={withBase('/problems/sql-128-late-data-watermark-drop-count/')}>Event-Time Watermark Late-Data Drop Rate Audit</a>: measure late drops per earthquake network under a 7-day watermark.
+- <a href={withBase('/problems/py-54-tumbling-watermark-window-aggregator/')}>Route Tumbling Event Windows with Bounded Watermarks</a>: implement monotonic watermark progression and dead-letter
+  accounting in Python.
+- <a href={withBase('/problems/sql-125-event-vs-ingest-lag-watermark-audit/')}>Event-Time vs Ingest-Time Lag Watermark Calibration</a>: benchmark p50/p95 pickup-to-dropoff lag across NYC zones.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="streaming-watermarks-late-data"
+  questions={[
+    {
+      id: 'q1-idle-partition-stall',
+      prompt: 'A Kafka topic has 8 partitions. Partitions 0-6 process steady traffic all night, while Partition 7 receives zero events for 4 hours. Why do ALL event-time windows freeze downstream?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Kafka shuts down Partition 7 brokers automatically.',
+          explanation: 'Brokers keep idle partitions online; the stall occurs in operator watermark synchronization.',
+        },
+        {
+          label: 'B',
+          text: 'Operators compute their effective watermark as the minimum across all active upstream partitions; without an idleness timeout, Partition 7 pins the watermark in the past.',
+          explanation: 'Configure source watermark idleness timeouts so quiet partitions are temporarily ignored during min-watermark calculation.',
+        },
+        {
+          label: 'C',
+          text: 'Tumbling windows require equal traffic on every partition.',
+          explanation: 'Uneven traffic only stalls watermarks when a partition stops advancing without idleness handling.',
+        },
+        {
+          label: 'D',
+          text: 'RocksDB locks empty partitions.',
+          explanation: 'RocksDB stores keyed operator state rather than locking empty Kafka partitions.',
+        },
+      ],
+    },
+    {
+      id: 'q2-allowed-lateness-sink',
+      prompt: 'You enable allowedLateness=1h on a tumbling window so late arrivals re-fire updated totals. What breaks if the downstream Postgres sink only executes plain INSERT?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Postgres rejects re-fired timestamps automatically.',
+          explanation: 'Postgres appends plain INSERT rows normally unless constrained.',
+        },
+        {
+          label: 'B',
+          text: 'Watermark stops advancing.',
+          explanation: 'Watermarks advance regardless of sink write mode.',
+        },
+        {
+          label: 'C',
+          text: 'Each late re-fire inserts another row for the same window, causing downstream SUM() queries to double-count initial and updated emissions.',
+          explanation: 'Re-firing updates require an idempotent upsert/merge sink keyed by window boundaries.',
+        },
+        {
+          label: 'D',
+          text: 'Dead-letter queues delete the table.',
+          explanation: 'Dead-letter routes are completely separate output paths.',
+        },
+      ],
+    },
+    {
+      id: 'q3-watermark-tradeoff',
+      prompt: 'How does increasing bounded out-of-orderness delay D from 10 seconds to 10 minutes impact a tumbling window?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Initial window results emit roughly 10 minutes later (higher latency), while capturing more delayed events on the first emission with fewer late re-fires.',
+          explanation: 'Watermark slack trades emission latency directly against initial completeness.',
+        },
+        {
+          label: 'B',
+          text: 'Initial window results emit 10 minutes earlier.',
+          explanation: 'Larger D holds windows open longer before the watermark passes window_end.',
+        },
+        {
+          label: 'C',
+          text: 'RocksDB memory drops to zero.',
+          explanation: 'Holding windows open longer retains window state slightly longer.',
+        },
+        {
+          label: 'D',
+          text: 'It switches the job from event time to processing time.',
+          explanation: 'Watermarks are strictly an event-time completeness mechanism.',
+        },
+      ],
+    },
+    {
+      id: 'q4-side-output-dlq',
+      prompt: 'Why route events exceeding window_end + allowed_lateness to a side-output dead-letter sink instead of increasing allowed_lateness to 30 days?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Side-output sinks disable Kafka offsets.',
+          explanation: 'Consumer offsets work identically.',
+        },
+        {
+          label: 'B',
+          text: 'Flink cannot parse timestamps older than 1 day.',
+          explanation: 'Flink handles arbitrary timestamps.',
+        },
+        {
+          label: 'C',
+          text: 'Dead-letter queues execute faster SQL joins.',
+          explanation: 'DLQs isolate late records for auditing and offline replay.',
+        },
+        {
+          label: 'D',
+          text: 'Retaining 30 days of open window state exhausts RocksDB disk/memory and bloats checkpoints, whereas DLQ side outputs keep streaming state small while preserving stragglers for batch repair.',
+          explanation: 'Bounded state plus dead-letter reconciliation gives predictable streaming stability and zero silent data loss.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (one idle partition pins min-watermark unless idleness timeouts are set), 2-C (re-fired window updates require keyed
+    UPSERT/MERGE sinks), 3-A (larger out-of-order delay trades emission latency for first-pass completeness), 4-D (DLQ side outputs prevent 30-day state explosion without dropping stragglers).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Apache Flink Documentation: Generating Watermarks',
+      url: 'https://nightlies.apache.org/flink/flink-docs-stable/docs/dev/datastream/event-time/generating_watermarks/',
+      note: 'Detailed API reference for bounded out-of-orderness watermarks and idle-partition handling.',
+    },
+    {
+      title: 'Apache Flink Documentation: Allowed Lateness & Side Outputs',
+      url: 'https://nightlies.apache.org/flink/flink-docs-stable/docs/dev/datastream/operators/windows/#allowed-lateness',
+      note: 'How late-arriving records trigger window re-fires or route cleanly to side-output DLQ tags.',
+    },
+    {
+      title: 'Spark Structured Streaming: Watermarking & Late Data',
+      url: 'https://spark.apache.org/docs/latest/structured-streaming-programming-guide.html#handling-late-data-and-watermarking',
+      note: 'How Spark advances watermarks between micro-batches and prunes expired state store keys.',
+    },
+  ]}
+/>

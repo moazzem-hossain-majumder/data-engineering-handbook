@@ -1,0 +1,70 @@
+---
+id: py-44-polars-lazy-pushdown-filter
+title: Filter and Aggregate Telco Churn Cohorts with Polars LazyFrame
+type: python
+difficulty: beginner
+module: batch-processing
+tags:
+  - polars
+  - lazy
+  - parquet
+  - batch-processing
+datasets:
+  - telco_customer_churn
+prompt: Implement tenured_contract_summary(parquet_path) using a Polars LazyFrame loaded via pyarrow.parquet to summarize customer counts, churn percentage, and average monthly charges per contract type for subscribers with tenure >= 12 months.
+starterCode: |
+  import polars as pl
+  import pyarrow.parquet as pq
+
+
+  def tenured_contract_summary(parquet_path: str) -> list[dict[str, object]]:
+      lf = pl.from_arrow(pq.read_table(parquet_path)).lazy()
+      # Filter tenure_months >= 12, aggregate by contract_type, sort ascending, and return .to_dicts()
+      raise NotImplementedError
+hints:
+  - 'Filter with lf.filter(pl.col("tenure_months") >= 12) before grouping by "contract_type".'
+  - 'Use pl.len().alias("customer_count"), (pl.col("churned").cast(pl.Float64).mean() * 100).round(2).alias("churn_pct"), and pl.col("monthly_charges").mean().round(2).alias("avg_monthly_charges").'
+  - 'Sort by "contract_type" ascending, call .collect(), and return .to_dicts().'
+solution: |
+  import polars as pl
+  import pyarrow.parquet as pq
+
+
+  def tenured_contract_summary(parquet_path: str) -> list[dict[str, object]]:
+      lf = pl.from_arrow(pq.read_table(parquet_path)).lazy()
+      df = (
+          lf.filter(pl.col("tenure_months") >= 12)
+          .group_by("contract_type")
+          .agg(
+              pl.len().alias("customer_count"),
+              (pl.col("churned").cast(pl.Float64).mean() * 100).round(2).alias("churn_pct"),
+              pl.col("monthly_charges").mean().round(2).alias("avg_monthly_charges"),
+          )
+          .sort("contract_type")
+          .collect()
+      )
+      return df.to_dicts()
+tests: |
+  import os
+
+
+  def test_tenured_contract_churn_breakdown():
+      path = os.path.join(os.environ.get("DATA_DIR", "/data"), "telco_customer_churn.parquet")
+      rows = tenured_contract_summary(path)
+      assert [r["contract_type"] for r in rows] == ["Month-to-month", "One year", "Two year"]
+      assert rows[0]["customer_count"] == 1967
+      assert rows[0]["churn_pct"] == 33.76
+      assert rows[1]["churn_pct"] == 11.52
+      assert rows[2]["churn_pct"] == 2.93
+      assert rows[0]["avg_monthly_charges"] == 74.52
+explanation: Polars LazyFrame delays scanning until collect(), allowing single-node vectorized filtering and aggregation without Spark cluster overhead.
+---
+
+Implement `tenured_contract_summary(parquet_path: str) -> list[dict[str, object]]` using a Polars `LazyFrame`.
+
+Requirements:
+
+- Load `telco_customer_churn.parquet` with `pl.from_arrow(pq.read_table(parquet_path)).lazy()`.
+- Filter rows where `tenure_months >= 12`.
+- Group by `contract_type` computing `customer_count`, `churn_pct` (`ROUND(mean(churned) * 100, 2)`), and `avg_monthly_charges` (`ROUND(mean(monthly_charges), 2)`).
+- Sort by `contract_type` ascending, `.collect()`, and return `.to_dicts()`.

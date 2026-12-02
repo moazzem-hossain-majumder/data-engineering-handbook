@@ -1,0 +1,66 @@
+---
+title: 'Lab 03: dbt Warehouse Project Running on DuckDB'
+labNumber: 3
+module: transformation-with-dbt
+difficulty: intermediate
+estimatedMinutes: 60
+prerequisites:
+  - sql-in-depth
+  - dbt-project-layout-and-layers
+  - materializations-and-incremental-strategies
+  - schema-and-singular-tests
+folder: labs/03-dbt-duckdb-warehouse
+stack:
+  - dbt-core 1.9
+  - dbt-duckdb
+  - DuckDB
+  - pytest
+  - Docker Compose
+summary: Build a modular staging-to-mart dbt project backed by DuckDB and Chinook Parquet data, featuring delete+insert incremental models, SCD Type 2 snapshots, schema tests, and singular reconciliation assertions.
+lastReviewed: '2026-12-02'
+---
+
+## Goal
+
+Structure and execute a standalone dbt project on DuckDB (`dbt build`) transforming normalized Chinook Parquet sources into curated customer dimension and incremental order fact models with automated schema, relationship, and singular SQL tests.
+
+## Architecture Overview
+
+1. `staging` models (`stg_retail_customers`, `stg_retail_orders`, `stg_retail_order_items`) standardize column names and cast types 1:1 over `read_parquet(...)`.
+2. `marts` models materialize `dim_customers` (table) and `fct_orders` (incremental `delete+insert` on `invoice_id` with a 3-day lookback window).
+3. `snapshots/snap_customers.sql` captures SCD Type 2 history via `check` strategy over `city` and `country`, while `tests/` asserts invoice total reconciliation against line-item sums.
+
+## Workspace Layout
+
+```text
+labs/03-dbt-duckdb-warehouse/
+  README.md
+  docker-compose.yml
+  Dockerfile
+  requirements.txt
+  starter/
+  solution/
+    dbt_project.yml
+    profiles.yml
+    models/
+      staging/
+      marts/
+    snapshots/
+    tests/
+  tests/
+    test_dbt_lab.py
+```
+
+## Quick Start Commands
+
+```bash
+cd labs/03-dbt-duckdb-warehouse
+docker compose run --rm dbt bash -lc "cd solution && dbt build --profiles-dir ."
+docker compose run --rm dbt pytest -q tests/test_dbt_lab.py
+docker compose down -v
+```
+
+## Acceptance Criteria
+
+- `dbt build` runs cleanly twice in a row with zero failures across incremental `fct_orders` merges, snapshot runs, generic schema tests, and singular reconciliation SQL tests.
+- Removing the lookback predicate in `starter/` fails incremental idempotency verification.

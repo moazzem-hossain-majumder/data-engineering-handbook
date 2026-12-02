@@ -1,0 +1,99 @@
+---
+id: sql-125-event-vs-ingest-lag-watermark-audit
+title: Event-Time vs Ingest-Time Lag Watermark Calibration
+type: sql
+difficulty: intermediate
+module: streaming
+tags:
+  - streaming
+  - watermarks
+  - lateness
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+  - nyc_taxi_zones
+prompt: "Audit event-time (pickup_at) to completion/ingest-time (dropoff_at) lag across busy pickup zones in nyc_yellow_taxi to calibrate a 45-minute watermark. Keep valid trips with dropoff_at >= pickup_at AND fare_amount > 0, compute lag_minutes = DATE_DIFF('minute', pickup_at, dropoff_at), join nyc_taxi_zones z ON v.pu_location_id = z.location_id (excluding z.borough IN ('Unknown', 'N/A')), and group by z.location_id, z.borough, z.zone for zones with COUNT(*) >= 500. Return location_id, borough, zone, trip_count (COUNT(*)), p50_lag_min (ROUND(PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY lag_minutes), 2)), p95_lag_min (ROUND(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY lag_minutes), 2)), late_over_45m (COUNT(*) FILTER (WHERE lag_minutes > 45)), and late_over_45m_pct (ROUND(100.0 * late_over_45m / trip_count, 2)), ordered by p95_lag_min DESC, location_id ASC."
+starterCode: |
+  WITH valid_lags AS (
+    SELECT
+      pu_location_id,
+      DATE_DIFF('minute', pickup_at, dropoff_at) AS lag_minutes
+    FROM nyc_yellow_taxi
+    WHERE dropoff_at >= pickup_at
+      AND fare_amount > 0
+  )
+  SELECT
+    z.location_id,
+    z.borough,
+    z.zone,
+    COUNT(*) AS trip_count
+  FROM valid_lags v
+  JOIN nyc_taxi_zones z
+    ON v.pu_location_id = z.location_id
+  -- Exclude 'Unknown' and 'N/A', keep HAVING COUNT(*) >= 500, and compute p50_lag_min, p95_lag_min, late_over_45m, late_over_45m_pct
+  GROUP BY z.location_id, z.borough, z.zone;
+hints:
+  - 'Use PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY v.lag_minutes) and PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY v.lag_minutes) inside ROUND(..., 2).'
+  - "Filter z.borough NOT IN ('Unknown', 'N/A') and HAVING COUNT(*) >= 500."
+  - 'Compute late_over_45m via COUNT(*) FILTER (WHERE v.lag_minutes > 45) and order by p95_lag_min DESC, z.location_id ASC.'
+expectedQuery: |
+  WITH valid_lags AS (
+    SELECT
+      pu_location_id,
+      DATE_DIFF('minute', pickup_at, dropoff_at) AS lag_minutes
+    FROM nyc_yellow_taxi
+    WHERE dropoff_at >= pickup_at
+      AND fare_amount > 0
+  )
+  SELECT
+    z.location_id,
+    z.borough,
+    z.zone,
+    COUNT(*) AS trip_count,
+    ROUND(PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY v.lag_minutes), 2) AS p50_lag_min,
+    ROUND(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY v.lag_minutes), 2) AS p95_lag_min,
+    COUNT(*) FILTER (WHERE v.lag_minutes > 45) AS late_over_45m,
+    ROUND(100.0 * COUNT(*) FILTER (WHERE v.lag_minutes > 45) / COUNT(*), 2) AS late_over_45m_pct
+  FROM valid_lags v
+  JOIN nyc_taxi_zones z
+    ON v.pu_location_id = z.location_id
+  WHERE z.borough NOT IN ('Unknown', 'N/A')
+  GROUP BY z.location_id, z.borough, z.zone
+  HAVING COUNT(*) >= 500
+  ORDER BY p95_lag_min DESC, z.location_id ASC;
+orderByMatters: true
+solution: |
+  WITH valid_lags AS (
+    SELECT
+      pu_location_id,
+      DATE_DIFF('minute', pickup_at, dropoff_at) AS lag_minutes
+    FROM nyc_yellow_taxi
+    WHERE dropoff_at >= pickup_at
+      AND fare_amount > 0
+  )
+  SELECT
+    z.location_id,
+    z.borough,
+    z.zone,
+    COUNT(*) AS trip_count,
+    ROUND(PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY v.lag_minutes), 2) AS p50_lag_min,
+    ROUND(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY v.lag_minutes), 2) AS p95_lag_min,
+    COUNT(*) FILTER (WHERE v.lag_minutes > 45) AS late_over_45m,
+    ROUND(100.0 * COUNT(*) FILTER (WHERE v.lag_minutes > 45) / COUNT(*), 2) AS late_over_45m_pct
+  FROM valid_lags v
+  JOIN nyc_taxi_zones z
+    ON v.pu_location_id = z.location_id
+  WHERE z.borough NOT IN ('Unknown', 'N/A')
+  GROUP BY z.location_id, z.borough, z.zone
+  HAVING COUNT(*) >= 500
+  ORDER BY p95_lag_min DESC, z.location_id ASC;
+explanation: Quantifying p95 event-to-ingest lag per source partition reveals tail-heavy zones like JFK and LaGuardia airports where a fixed 45-minute watermark would drop 7% to 29% of trips.
+---
+
+Choosing an allowed-lateness watermark requires profiling the empirical gap between **event time** (`pickup_at`) and downstream **arrival time** (`dropoff_at`).
+
+1. Filter `nyc_yellow_taxi` to `dropoff_at >= pickup_at AND fare_amount > 0` and compute `lag_minutes = DATE_DIFF('minute', pickup_at, dropoff_at)`.
+2. Join `nyc_taxi_zones` (`borough NOT IN ('Unknown', 'N/A')`) and keep zones with `COUNT(*) >= 500`.
+3. Return `location_id`, `borough`, `zone`, `trip_count`, `p50_lag_min`, `p95_lag_min` (`ROUND(PERCENTILE_CONT(...) WITHIN GROUP (ORDER BY lag_minutes), 2)`), `late_over_45m` (`lag_minutes > 45`), and `late_over_45m_pct`.
+
+Order by `p95_lag_min DESC, location_id ASC`.

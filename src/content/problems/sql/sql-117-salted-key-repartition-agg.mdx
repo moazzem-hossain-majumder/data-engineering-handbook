@@ -1,0 +1,93 @@
+---
+id: sql-117-salted-key-repartition-agg
+title: Two-Phase Salted Key Repartition Aggregation
+type: sql
+difficulty: intermediate
+module: batch-processing
+tags:
+  - batch-processing
+  - spark
+  - salting
+  - github
+datasets:
+  - github_events
+prompt: "Implement two-phase salted aggregation over github_events to eliminate skew on hot repo_id keys. In phase 1 (salted_partial CTE), assign deterministic salt_id = CAST(event_id AS BIGINT) % 8 and group by (repo_id, salt_id) to compute MAX(repo_name) AS repo_name, partial_events (COUNT(*)), partial_push_events (COUNT(*) FILTER (WHERE event_type = 'PushEvent')), and partial_commits (SUM(COALESCE(commit_count, 0))). In phase 2, collapse by repo_id (keeping HAVING SUM(partial_events) >= 50) to return repo_id, repo_name (MAX(repo_name)), salted_buckets (COUNT(*)), total_events, push_events, and total_commits, ordered by total_events DESC, repo_id ASC."
+starterCode: |
+  WITH salted_partial AS (
+    SELECT
+      repo_id,
+      CAST(event_id AS BIGINT) % 8 AS salt_id,
+      MAX(repo_name) AS repo_name,
+      COUNT(*) AS partial_events
+    FROM github_events
+    -- Add partial_push_events and partial_commits
+    GROUP BY repo_id, salt_id
+  )
+  SELECT
+    repo_id,
+    MAX(repo_name) AS repo_name,
+    COUNT(*) AS salted_buckets
+  FROM salted_partial
+  -- Collapse partial_events, partial_push_events, partial_commits and filter HAVING SUM(partial_events) >= 50
+  GROUP BY repo_id;
+hints:
+  - "In phase 1, group by (repo_id, CAST(event_id AS BIGINT) % 8) and compute additive partials: COUNT(*), COUNT(*) FILTER (WHERE event_type = 'PushEvent'), and SUM(COALESCE(commit_count, 0))."
+  - 'In phase 2, group by repo_id and sum the partial columns; COUNT(*) across phase-1 rows counts salted_buckets (up to 8).'
+  - 'Apply HAVING SUM(partial_events) >= 50 and order by total_events DESC, repo_id ASC.'
+expectedQuery: |
+  WITH salted_partial AS (
+    SELECT
+      repo_id,
+      CAST(event_id AS BIGINT) % 8 AS salt_id,
+      MAX(repo_name) AS repo_name,
+      COUNT(*) AS partial_events,
+      COUNT(*) FILTER (WHERE event_type = 'PushEvent') AS partial_push_events,
+      SUM(COALESCE(commit_count, 0)) AS partial_commits
+    FROM github_events
+    GROUP BY repo_id, salt_id
+  )
+  SELECT
+    repo_id,
+    MAX(repo_name) AS repo_name,
+    COUNT(*) AS salted_buckets,
+    SUM(partial_events) AS total_events,
+    SUM(partial_push_events) AS push_events,
+    SUM(partial_commits) AS total_commits
+  FROM salted_partial
+  GROUP BY repo_id
+  HAVING SUM(partial_events) >= 50
+  ORDER BY total_events DESC, repo_id ASC;
+orderByMatters: true
+solution: |
+  WITH salted_partial AS (
+    SELECT
+      repo_id,
+      CAST(event_id AS BIGINT) % 8 AS salt_id,
+      MAX(repo_name) AS repo_name,
+      COUNT(*) AS partial_events,
+      COUNT(*) FILTER (WHERE event_type = 'PushEvent') AS partial_push_events,
+      SUM(COALESCE(commit_count, 0)) AS partial_commits
+    FROM github_events
+    GROUP BY repo_id, salt_id
+  )
+  SELECT
+    repo_id,
+    MAX(repo_name) AS repo_name,
+    COUNT(*) AS salted_buckets,
+    SUM(partial_events) AS total_events,
+    SUM(partial_push_events) AS push_events,
+    SUM(partial_commits) AS total_commits
+  FROM salted_partial
+  GROUP BY repo_id
+  HAVING SUM(partial_events) >= 50
+  ORDER BY total_events DESC, repo_id ASC;
+explanation: Salting hot keys across 8 sub-partitions splits heavy skew across parallel tasks during phase 1 before a lightweight phase-2 reduction restores exact global sums.
+---
+
+Bot-driven repositories in `github_events` concentrate hundreds of events onto single `repo_id` keys. **Two-phase salting** fans hot keys across `N` salt buckets during shuffle stage 1 and merges additive partial aggregates in stage 2.
+
+1. **Stage 1 (`salted_partial`)**: Assign `salt_id = CAST(event_id AS BIGINT) % 8` and aggregate by `(repo_id, salt_id)` to compute `MAX(repo_name)`, `partial_events`, `partial_push_events` (`event_type = 'PushEvent'`), and `partial_commits` (`SUM(COALESCE(commit_count, 0))`).
+2. **Stage 2**: Group by `repo_id`, keeping repositories with `SUM(partial_events) >= 50`.
+3. Return `repo_id`, `repo_name`, `salted_buckets` (`COUNT(*)`), `total_events`, `push_events`, and `total_commits`.
+
+Order by `total_events DESC, repo_id ASC`.

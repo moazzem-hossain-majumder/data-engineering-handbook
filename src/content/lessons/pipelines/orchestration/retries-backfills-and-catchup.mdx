@@ -1,0 +1,293 @@
+---
+title: Retries, Backfills, and Catchup
+description: Configure exponential retry backoff with jitter, prevent catchup storms using catchup=False and max_active_runs, and clear failed partitions cleanly without duplicate side effects.
+track: pipelines
+module: orchestration
+moduleNumber: 12
+order: 3
+difficulty: intermediate
+estimatedMinutes: 20
+prerequisites:
+  - scheduling-sensors-and-slas
+tags:
+  - retries
+  - exponential-backoff
+  - backfills
+  - catchup
+  - max-active-runs
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+An engineer deploys a new daily Airflow DAG with `start_date = datetime(2022, 1, 1)` and forgets to set `catchup=False`. Within seconds, the scheduler queues 730 historical DAG runs at once, spawning thousands of parallel API calls that trip rate limits, crash the source Postgres replica, and starve live production jobs. Meanwhile, a separate task configured with constant 5-second retries hammers a recovering warehouse during an outage instead of backing off. Mastering **exponential retry backoff**, **catchup controls**, **`max_active_runs`**, and **clean partition clearing** turns chaotic incidents into bounded recoveries.
+
+## Core idea
+
+Resilient batch orchestration balances automatic recovery against controlled concurrency:
+
+1. **Exponential Retry Backoff:** Transient network drops, cloud API 429 throttles, and brief warehouse lock contentions resolve better when wait intervals double between attempts (`retry_delay * 2**(attempt - 1)`), capped by `max_retry_delay` and spread slightly with random jitter so 50 failed tasks do not retry at the exact same millisecond (thundering herd). Distinguish retryable failures (HTTP 503, socket timeout) from deterministic failures (SQL syntax error, missing schema column) that should fail fast rather than wasting retries.
+2. **`catchup=False` vs. Intentional Catchup:** In Airflow, `catchup=True` (historically the default) instructs the scheduler to create runs for _every_ missed interval between `start_date` and today. Set `catchup=False` for most operational DAGs so deployments trigger only the latest closed interval, and run explicit CLI/UI backfills when historical history is truly required.
+3. **Concurrency Caps (`max_active_runs`, `depends_on_past`, `max_active_tasks`):** Even during a deliberate 90-day backfill, setting `max_active_runs=2` ensures at most two historical dates execute concurrently, protecting source database pools and warehouse queues. Use `depends_on_past=True` only when day $N$ physically reads day $N-1$'s output state (cumulative tables), because any single day failure halts all subsequent days until cleared.
+4. **Clearing Failed Partitions Safely:** When a day fails at step 3 (`load_gold`), **Clear** only the failed task and its downstream dependents for that specific `logical_date` (or date range) rather than building duplicate ad-hoc fix scripts. Because steps 1 through 3 write idempotently via partition replacement, re-running cleared slices leaves zero duplicates.
+
+```mermaid
+flowchart LR
+  Fail["Task Fails (HTTP 429)"] -->|"attempt 1: 60s"| Retry1["Retry 1"]
+  Retry1 -->|"attempt 2: 120s"| Retry2["Retry 2"]
+  Retry2 -->|"attempt 3: 240s"| Retry3["Retry 3 (Success or Alert)"]
+  Backfill["90-Day Backfill Request"] -->|"catchup=False + max_active_runs=2"| Pool["2 Active Runs at a Time"]
+```
+
+```python
+# Illustrative Airflow default_args + DAG throttling (not executed locally)
+default_args = {
+    "retries": 4,
+    "retry_delay": timedelta(seconds=60),
+    "retry_exponential_backoff": True,
+    "max_retry_delay": timedelta(minutes=15),
+}
+# DAG(..., catchup=False, max_active_runs=2)
+```
+
+## Worked example
+
+First, verify idempotent backfill recovery on Q1 2024 `open_meteo_weather` in DuckDB. Suppose January and March succeeded, February suffered a mid-run failure, and clearing February executes an atomic partition replacement (`DELETE` February + `INSERT` February):
+
+```sql
+WITH existing_q1 AS (
+  SELECT obs_date, city, temp_max_c, precip_mm
+  FROM open_meteo_weather
+  WHERE obs_date >= DATE '2024-01-01' AND DATE '2024-04-01' > obs_date
+),
+feb_replay AS (
+  SELECT obs_date, city, temp_max_c, precip_mm
+  FROM open_meteo_weather
+  WHERE obs_date >= DATE '2024-02-01' AND DATE '2024-03-01' > obs_date
+),
+idempotent_target AS (
+  SELECT * FROM existing_q1
+  WHERE NOT (obs_date >= DATE '2024-02-01' AND DATE '2024-03-01' > obs_date)
+  UNION ALL
+  SELECT * FROM feb_replay
+)
+SELECT
+  DATE_TRUNC('month', obs_date)::DATE AS month_partition,
+  COUNT(*) AS row_count,
+  COUNT(DISTINCT city) AS cities,
+  ROUND(SUM(precip_mm), 1) AS total_precip_mm
+FROM idempotent_target
+GROUP BY month_partition
+ORDER BY month_partition;
+```
+
+DuckDB output:
+
+```text
+month_partition | row_count | cities | total_precip_mm
+----------------+-----------+--------+----------------
+2024-01-01      |       124 |      4 |           385.2
+2024-02-01      |       116 |      4 |           469.3
+2024-03-01      |       124 |      4 |           630.7
+```
+
+Leap-year February holds `116` rows (`29` days times `4` cities) cleanly without duplicating a single city-day or touching January (`124`) or March (`124`).
+
+Next, compute a capped exponential backoff retry schedule and slice a 5-week backfill into bounded `max_active_runs=2` execution waves in Python:
+
+```python
+def retry_schedule(base_sec: int = 60, retries: int = 4, max_delay_sec: int = 600) -> list[tuple[int, int]]:
+    delays = []
+    for attempt in range(1, retries + 1):
+        delay = min(base_sec * (2 ** (attempt - 1)), max_delay_sec)
+        delays.append((attempt, delay))
+    return delays
+
+
+def throttled_batches(intervals: list[str], max_active_runs: int = 2) -> list[list[str]]:
+    return [intervals[i : i + max_active_runs] for i in range(0, len(intervals), max_active_runs)]
+
+
+print("Retry backoff (sec):", retry_schedule())
+weeks = ["2024-01-01", "2024-01-08", "2024-01-15", "2024-01-22", "2024-01-29"]
+print("Backfill waves:", throttled_batches(weeks, max_active_runs=2))
+```
+
+Python output:
+
+```text
+Retry backoff (sec): [(1, 60), (2, 120), (3, 240), (4, 480)]
+Backfill waves: [['2024-01-01', '2024-01-08'], ['2024-01-15', '2024-01-22'], ['2024-01-29']]
+```
+
+Key operational properties shown:
+
+- **Progressive wait spacing:** Retry delays grow from `60s` to `480s` (capped cleanly below `600s` for higher counts), giving upstream APIs and databases breathing room to recover.
+- **Wave isolation under `max_active_runs=2`:** Even with 5 weeks pending, at most two backfill partitions hit source systems simultaneously.
+- **Zero side-effect drift on clear:** Clearing `2024-02-01` replays only `[2024-02-01, 2024-03-01)` cleanly.
+
+## Common mistakes
+
+- **Deploying a new DAG with a historical `start_date` while leaving `catchup=True`:** Symptom: hundreds of unexpected historical runs fire immediately on deploy, saturating workers and billing alerts. Fix: set `catchup=False` explicitly on operational DAGs unless automatic historical catchup is intentional.
+- **Running multi-month backfills with default high `max_active_runs`:** Symptom: 30 simultaneous daily Spark or dbt runs contend for warehouse locks and overwhelm upstream OLTP replicas. Fix: set `max_active_runs=1` or `2` (or pass `--max-active-runs` during CLI backfills).
+- **Retrying non-idempotent append tasks:** Symptom: transient failure at 90% completion followed by retry inserts duplicate rows into target tables. Fix: convert every task to scoped partition overwrite or `MERGE` before enabling `retries > 0`.
+- **Setting `depends_on_past=True` unnecessarily on independent daily partitions:** Symptom: one bad file on `2024-01-03` blocks `Jan 04..31` indefinitely even though daily partitions are completely independent. Fix: reserve `depends_on_past=True` strictly for cumulative stateful tasks.
+
+## Practice
+
+Build deterministic interval generators, verify full partition completeness, and test Airflow retry backoff in these exercises:
+
+- <a href={withBase('/problems/py-50-backfill-date-interval-planner/')}>Generate Contiguous Backfill Data Intervals</a>: emit contiguous UTC half-open intervals for bounded backfills.
+- <a href={withBase('/problems/sql-121-backfill-interval-boundary-completeness/')}>DAG Data-Interval Boundary Completeness Check</a>: audit expected vs actual partition row counts across intervals.
+- <a href={withBase('/labs/02-airflow-retries-backfill-dq/')}>Lab 02: Airflow DAG with Retries, Backfill, and Data Quality Checks</a>: implement exponential retries, `catchup=False`, and
+  `max_active_runs=1`.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="orchestration-retries-backfills-catchup"
+  questions={[
+    {
+      id: 'q1-catchup-storm',
+      prompt: 'You deploy a new daily DAG with start_date=2023-01-01 in late 2024 and forget catchup=False. What happens immediately?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'The scheduler queues hundreds of historical daily runs from 2023-01-01 up to the latest closed interval.',
+          explanation: 'With catchup=True, Airflow schedules every missed interval since start_date up to max_active_runs.',
+        },
+        {
+          label: 'B',
+          text: 'Airflow skips straight to today automatically.',
+          explanation: 'Skipping missed runs only occurs when catchup=False.',
+        },
+        {
+          label: 'C',
+          text: 'The DAG fails syntax validation.',
+          explanation: 'Historical start_date with catchup=True is syntactically valid, which is why deploy storms happen.',
+        },
+        {
+          label: 'D',
+          text: 'Only the January 1, 2023 run executes and then stops.',
+          explanation: 'The scheduler advances through all missed intervals until caught up.',
+        },
+      ],
+    },
+    {
+      id: 'q2-exponential-backoff',
+      prompt: 'Why is retry_exponential_backoff=True preferred over a fixed 10-second retry_delay when calling external APIs?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'It reduces Python memory usage per operator.',
+          explanation: 'Backoff controls timing between attempts rather than worker RAM.',
+        },
+        {
+          label: 'B',
+          text: 'It makes SQL queries automatically idempotent.',
+          explanation: 'Idempotency depends on write patterns, not retry intervals.',
+        },
+        {
+          label: 'C',
+          text: 'Increasing wait intervals avoid hammering a rate-limited or recovering service while giving brief outages time to heal.',
+          explanation: 'Exponential backoff (ideally with jitter and max_retry_delay) prevents thundering-herd retry storms.',
+        },
+        {
+          label: 'D',
+          text: 'It turns failed tasks into skipped tasks.',
+          explanation: 'Exhausted retries still transition the task to failed.',
+        },
+      ],
+    },
+    {
+      id: 'q3-depends-on-past',
+      prompt: 'What operational risk does setting depends_on_past=True introduce if a daily task fails on Tuesday?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Tuesday deletes Monday data.',
+          explanation: 'depends_on_past governs scheduling dependencies, not storage mutations.',
+        },
+        {
+          label: 'B',
+          text: 'Wednesday and every subsequent day remain stuck waiting until Tuesday succeeds or is manually cleared.',
+          explanation: 'Only use depends_on_past=True when each day mathematically depends on the prior day output.',
+        },
+        {
+          label: 'C',
+          text: 'All retries are disabled automatically.',
+          explanation: 'Retries still execute normally on Tuesday.',
+        },
+        {
+          label: 'D',
+          text: 'max_active_runs doubles automatically.',
+          explanation: 'max_active_runs remains fixed; in fact effective concurrency drops to 1.',
+        },
+      ],
+    },
+    {
+      id: 'q4-clear-failed-partition',
+      prompt: 'After fixing a data-quality bug in a single failed partition (2024-02-01), why is clearing that task instance safe when writes are idempotent?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Airflow automatically rolls back external Postgres tables before clearing.',
+          explanation: 'Airflow resets metadata task state only; it cannot roll back committed external tables.',
+        },
+        {
+          label: 'B',
+          text: 'Clearing rewrites the DAG Python code automatically.',
+          explanation: 'Clearing resets run state so the current code re-executes.',
+        },
+        {
+          label: 'C',
+          text: 'Clearing ignores downstream tasks.',
+          explanation: 'Clearing typically cascades to downstream tasks in that same DAG run so marts stay consistent.',
+        },
+        {
+          label: 'D',
+          text: 'The re-run overwrites only the 2024-02-01 slice atomically without creating duplicates or touching other dates.',
+          explanation: 'Idempotent partition replacement ensures cleared replays yield clean deterministic target state.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-A (catchup=True schedules all missed runs from start_date), 2-C (exponential backoff avoids hammering rate-limited
+    APIs), 3-B (depends_on_past stalls all future dates when one day fails), 4-D (idempotent partition overwrites make clearing safe).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Apache Airflow Documentation: Catchup & Backfill',
+      url: 'https://airflow.apache.org/docs/apache-airflow/stable/core-concepts/dag-run.html#catchup',
+      note: 'Official mechanics of catchup=False, backfill CLI commands, and max_active_runs.',
+    },
+    {
+      title: 'AWS Architecture Blog: Exponential Backoff And Jitter',
+      url: 'https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/',
+      note: 'Classic mathematical analysis proving why backoff plus jitter prevents retry thundering herds.',
+    },
+    {
+      title: 'Astronomer Guides: Rerunning Airflow DAGs and Tasks',
+      url: 'https://www.astronomer.io/docs/learn/rerunning-dags',
+      note: 'Practical workflows for clearing failed tasks, downstream cascades, and safe backfills.',
+    },
+  ]}
+/>

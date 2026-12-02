@@ -1,0 +1,318 @@
+---
+title: API Ingestion and Pagination
+description: Extract REST APIs cleanly with cursor, offset, and RFC 8288 Link pagination, proactive rate limiting, checkpoint persistence, and nested JSON normalization.
+track: pipelines
+module: ingestion
+moduleNumber: 9
+order: 3
+difficulty: intermediate
+estimatedMinutes: 20
+prerequisites:
+  - batch-vs-incremental-loads
+tags:
+  - api
+  - pagination
+  - rate-limiting
+  - checkpoint
+  - json-normalization
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Calling an external SaaS API with `requests.get(url).json()` works for the first 100 rows in staging and breaks silently in production. Without pagination loops, you drop 99% of the catalog; without rate-limit pacing, burst loops trigger HTTP `429 Too Many Requests` bans; without page-level checkpoints, a transient `502` on page 84 forces a full restart from page 1; and without structured JSON normalization, nested line-item arrays land in the warehouse as opaque strings that every downstream SQL analyst has to parse repeatedly.
+
+## Core idea
+
+Production REST API extractors manage four distinct responsibilities from request to warehouse table:
+
+1. **Pagination Strategy:**
+   - **Offset (`?offset=200&limit=100`):** Easy to reason about, yet unstable on live tables where new inserts shift row positions between page requests (causing duplicates or missed records).
+   - **Cursor / Keyset (`?cursor=eyJpZCI6MTAwfQ`):** Server returns an opaque token pointing to the next stable position. Concurrent writes upstream do not shift page boundaries. Guard against buggy servers by tracking seen cursors and capping `max_pages`.
+   - **RFC 8288 `Link` Headers:** APIs such as GitHub return `Link: <https://api.example.com/events?page=2>; rel="next"`. Parse the exact `rel="next"` target URI verbatim instead of rebuilding query strings manually.
+2. **Rate Limiting and Retries:** Honor server `Retry-After` headers on HTTP `429` or `503`, back off exponentially with jitter on `5xx` errors, set explicit `(connect, read)` socket timeouts, and enforce a client-side sliding request window using `time.monotonic()`.
+3. **Resumable Checkpoint Persistence:** For multi-hour API backfills, persist the latest committed cursor or watermark every N pages (or per page after writing raw chunks to object storage) so crash recovery resumes from page 84 instead of page 1.
+4. **Normalizing Nested JSON:** Modern REST endpoints return deeply nested dictionaries (`customer: {id, tier}`) and variable-length child arrays (`items: [{sku, qty}]`). Rather than forcing analysts to run slow JSON path expressions across raw blobs forever, normalizers flatten nested objects with separator columns (`customer__id`) and unnest child arrays into child relational tables (`orders__items`) linked via deterministic `_dlt_id` and `_dlt_parent_id` keys.
+
+```mermaid
+sequenceDiagram
+  participant Worker as API Extractor
+  participant API as Upstream REST API
+  participant Raw as Raw Stage & Checkpoint
+  Worker->>API: GET /orders?cursor=c1 (timeout=10s)
+  API-->>Worker: 429 Too Many Requests (Retry-After: 2)
+  Note over Worker: Sleep Retry-After + jitter
+  Worker->>API: GET /orders?cursor=c1
+  API-->>Worker: 200 OK (items + next_cursor=c2)
+  Worker->>Raw: Normalize orders + orders__items, commit checkpoint=c2
+```
+
+## Worked example
+
+First, write a pure Python cursor paginator with cycle detection and `dlt`-style nested JSON normalization that flattens nested `customer` dicts (`__`) and splits `lines` arrays into a relational child table:
+
+```python
+import hashlib
+
+pages = {
+    None: {
+        "items": [{"id": 10, "customer": {"id": "c1", "tier": "pro"}, "lines": [{"sku": "A", "qty": 2}]}],
+        "next_cursor": "cur_2",
+    },
+    "cur_2": {
+        "items": [{"id": 11, "customer": {"id": "c2", "tier": "free"}, "lines": [{"sku": "B", "qty": 1}, {"sku": "C", "qty": 3}]}],
+        "next_cursor": None,
+    },
+}
+
+cursor = None
+seen = set()
+orders_table, lines_table = [], []
+
+while True:
+    page = pages[cursor]
+    for order in page["items"]:
+        oid = hashlib.sha256(f"order:{order['id']}".encode()).hexdigest()[:12]
+        orders_table.append(
+            {
+                "_dlt_id": oid,
+                "id": order["id"],
+                "customer__id": order["customer"]["id"],
+                "customer__tier": order["customer"]["tier"],
+            }
+        )
+        for idx, line in enumerate(order["lines"]):
+            lines_table.append({"_dlt_parent_id": oid, "_list_idx": idx, "sku": line["sku"], "qty": line["qty"]})
+    cursor = page["next_cursor"]
+    if not cursor or cursor in seen:
+        break
+    seen.add(cursor)
+
+print("orders:", orders_table)
+print("lines:", lines_table)
+```
+
+Python output:
+
+```text
+orders: [{'_dlt_id': '3ef779dc54e0', 'id': 10, 'customer__id': 'c1', 'customer__tier': 'pro'}, {'_dlt_id': '2ca71297fac5', 'id': 11, 'customer__id': 'c2', 'customer__tier': 'free'}]
+lines: [{'_dlt_parent_id': '3ef779dc54e0', '_list_idx': 0, 'sku': 'A', 'qty': 2}, {'_dlt_parent_id': '2ca71297fac5', '_list_idx': 0, 'sku': 'B', 'qty': 1}, {'_dlt_parent_id': '2ca71297fac5', '_list_idx': 1, 'sku': 'C', 'qty': 3}]
+```
+
+Notice how deterministic SHA-256 parent IDs (`3ef779dc54e0`, `2ca71297fac5`) link every child line item back to its parent order without relying on database auto-increment sequences, making batch retries safe. When running against a real HTTP endpoint, wrap each `pages[cursor]` call inside a retry helper with explicit connect and read timeouts (`timeout=(5.0, 30.0)`), honor `Retry-After` headers on `429` status codes, and persist `cursor` alongside extracted chunks so a transient network drop on page 84 resumes from page 84 instead of restarting from page 1.
+
+Key extraction mechanics verified:
+
+- **Prefix flattening (`customer__tier`):** Single nested dictionaries collapse cleanly onto the parent row so analysts avoid repeated JSON extraction expressions in SQL.
+- **Deterministic child keys (`_dlt_parent_id`, `_list_idx`):** Array elements normalize into child tables while preserving original list order and referential integrity across re-runs.
+- **Loop cycle guard (`cursor in seen`):** Tracking previously visited cursor tokens stops buggy API responses from spinning workers in infinite loops.
+
+Second, because API pagination windows and retry overlaps frequently deliver duplicate records across page boundaries, verify downstream deduplication on `github_events` in DuckDB by simulating two overlapping API extraction windows (`15:25..15:28` and `15:27..15:30:48`):
+
+```sql
+WITH page_1 AS (
+  SELECT event_id, repo_name, event_type, created_at, 1 AS page_num
+  FROM github_events
+  WHERE created_at >= TIMESTAMP '2024-01-15 15:25:00'
+    AND created_at <= TIMESTAMP '2024-01-15 15:28:00'
+),
+page_2_overlap AS (
+  SELECT event_id, repo_name, event_type, created_at, 2 AS page_num
+  FROM github_events
+  WHERE created_at >= TIMESTAMP '2024-01-15 15:27:00'
+    AND created_at <= TIMESTAMP '2024-01-15 15:30:48'
+),
+combined AS (
+  SELECT * FROM page_1
+  UNION ALL
+  SELECT * FROM page_2_overlap
+),
+deduped AS (
+  SELECT *, ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY page_num DESC) AS rn
+  FROM combined
+)
+SELECT
+  (SELECT COUNT(*) FROM combined) AS raw_api_rows,
+  COUNT(*) AS deduped_rows,
+  (SELECT COUNT(*) FROM combined) - COUNT(*) AS overlap_duplicates_removed
+FROM deduped
+WHERE rn = 1;
+```
+
+DuckDB output:
+
+```text
+raw_api_rows | deduped_rows | overlap_duplicates_removed
+-------------+--------------+---------------------------
+        4212 |         3571 |                        641
+```
+
+`ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY page_num DESC)` collapses the `641` overlapping events deterministically, keeping the latest fetched version (`page_num = 2`).
+
+## Common mistakes
+
+- **Paginating live APIs with numeric `offset` parameters:** Symptom: new orders inserted while your 20-minute loop crawls page 12 push earlier rows onto page 13, causing duplicates on one page and dropped rows when items shift backward on deletions. Fix: use opaque keyset cursors or filter by an `updated_at` window paired with downstream primary-key deduplication.
+- **Omitting `seen_cursors` and `max_pages` loop guards:** Symptom: a misbehaving upstream endpoint echoes the same `next_cursor` forever, keeping an ingestion container spinning until cloud spend or orchestration timeouts terminate it. Fix: track seen cursors in a set and fail loudly if a cursor repeats or `pages >= max_pages`.
+- **Ignoring `Retry-After` on HTTP `429` responses:** Symptom: tight retry loops keep hammering a rate-limited endpoint, escalating temporary 10-second throttling into multi-hour IP or API-key bans. Fix: respect `Retry-After` seconds explicitly and pace requests proactively with a client-side token bucket or sliding window.
+- **Flattening variable-length arrays into numbered columns (`item_0`, `item_1`, ...):** Symptom: schemas break dynamically whenever an order arrives with 25 line items instead of 3. Fix: keep single nested objects flattened (`customer__tier`) and split arrays of objects into normalized child tables (`orders__items`) joined via `_dlt_parent_id`.
+
+## Practice
+
+Build nested JSON normalizers, Singer stream parsers, and SQL overlap deduplication queries across these problems:
+
+- <a href={withBase('/problems/py-41-dlt-nested-json-normalizer/')}>Normalize Nested JSON Orders into Relational dlt Tables</a>: flatten nested dictionaries and extract child arrays with deterministic
+  `_dlt_id` keys.
+- <a href={withBase('/problems/py-39-singer-record-state-parser/')}>Parse Singer JSONL Schema, Record, and State Messages</a>: coerce typed fields across JSONL streams and capture committed state
+  bookmarks.
+- <a href={withBase('/problems/sql-108-api-dedup-overlapping-lookback-window/')}>Deduplicate Overlapping API Lookback Windows in SQL</a>: collapse multi-fetch API rows cleanly to one latest version
+  per key.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="ingestion-api-pagination"
+  questions={[
+    {
+      id: 'q1-offset-vs-cursor',
+      prompt: 'Why does offset pagination lose or duplicate records when extracting from a live, frequently updated API?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Offset parameters cannot exceed 1,000 in HTTP URLs.',
+          explanation: 'URL query parameters accept large integers; the bug is positional drift.',
+        },
+        {
+          label: 'B',
+          text: 'Inserts or deletes occurring mid-extract shift row positions between requests, whereas cursors anchor to stable record boundaries.',
+          explanation: 'Keyset cursors avoid positional drift across concurrent upstream writes.',
+        },
+        {
+          label: 'C',
+          text: 'Offset pagination disables TLS encryption.',
+          explanation: 'Pagination style has no impact on HTTPS transport security.',
+        },
+        {
+          label: 'D',
+          text: 'Cursor endpoints never return nested JSON.',
+          explanation: 'Both offset and cursor endpoints return the same JSON item shapes.',
+        },
+      ],
+    },
+    {
+      id: 'q2-dlt-parent-child',
+      prompt: 'How should a normalizer handle a nested list of objects (such as order.items[]) versus a single nested object (such as order.customer)?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Create columns item_0 through item_99 on the parent orders table.',
+          explanation: 'Fixed array-index columns break when arrays grow and bloat wide sparse tables.',
+        },
+        {
+          label: 'B',
+          text: 'Drop arrays during extraction.',
+          explanation: 'Dropping line items loses core transactional grain.',
+        },
+        {
+          label: 'C',
+          text: 'Flatten single nested objects onto the parent table (customer__id) and split arrays into a child table linked by _dlt_parent_id.',
+          explanation: 'Splitting arrays into child tables preserves 1:N grain cleanly without schema explosion.',
+        },
+        {
+          label: 'D',
+          text: 'Store all columns in one giant string column.',
+          explanation: 'Unparsed string blobs force fragile JSON parsing on every downstream BI query.',
+        },
+      ],
+    },
+    {
+      id: 'q3-rate-limit-429',
+      prompt: 'What should an API client do first when an upstream endpoint returns HTTP 429 Too Many Requests with a Retry-After header?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Pause for at least the Retry-After duration (plus small jitter) before retrying, rather than retrying immediately.',
+          explanation: 'Honoring Retry-After respects server quota windows and prevents extended client lockouts.',
+        },
+        {
+          label: 'B',
+          text: 'Spawn 10 parallel threads to finish the loop faster.',
+          explanation: 'Increasing concurrency worsens rate-limit saturation and triggers IP bans.',
+        },
+        {
+          label: 'C',
+          text: 'Overwrite the stored checkpoint with None.',
+          explanation: 'Resetting state wastes earlier progress and forces extra API calls.',
+        },
+        {
+          label: 'D',
+          text: 'Ignore the 429 body and parse it as an empty page.',
+          explanation: 'Treating a 429 response as an empty page silently truncates your extract.',
+        },
+      ],
+    },
+    {
+      id: 'q4-overlap-dedup',
+      prompt: 'Why is downstream deduplication still needed even when your Python extractor tracks page cursors properly?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'SQL databases randomly duplicate rows on SELECT.',
+          explanation: 'SQL queries are deterministic; duplicates originate in at-least-once extraction or overlapping windows.',
+        },
+        {
+          label: 'B',
+          text: 'JSON keys are unordered.',
+          explanation: 'Key ordering inside JSON objects does not create extra rows.',
+        },
+        {
+          label: 'C',
+          text: 'HTTP headers double every TCP packet.',
+          explanation: 'TCP handles packet deduplication at the transport layer.',
+        },
+        {
+          label: 'D',
+          text: 'Retries after partial page crashes and intentional lookback overlaps re-emit previously seen IDs (at-least-once delivery).',
+          explanation: 'Combining at-least-once extraction with deterministic SQL ROW_NUMBER() deduplication guarantees exact final counts.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (keyset cursors prevent positional shift), 2-C (flatten single objects and split arrays into child tables), 3-A
+    (honor Retry-After with jitter), 4-D (at-least-once retries and lookback windows require downstream deduplication).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'dlt Documentation: Relational Normalization',
+      url: 'https://dlthub.com/docs/dlt-ecosystem/verified-sources/rest_api',
+      note: 'Declarative REST API pagination, cursor persistence, and automatic child-table normalization.',
+    },
+    {
+      title: 'IETF RFC 8288: Web Linking',
+      url: 'https://httpwg.org/specs/rfc8288.html',
+      note: 'Specification for HTTP Link headers and rel="next" pagination tokens.',
+    },
+    {
+      title: 'GitHub REST API: Using Pagination',
+      url: 'https://docs.github.com/en/rest/using-the-rest-api/using-pagination-in-the-rest-api',
+      note: 'Production example of cursor-based Link headers and secondary rate-limit etiquette.',
+    },
+  ]}
+/>

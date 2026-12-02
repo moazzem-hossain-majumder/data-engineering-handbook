@@ -272,7 +272,7 @@ export const MODULES: ModuleSpec[] = [
     trackSlug: 'pipelines',
     prerequisites: ['Module 3', 'Module 5', 'Module 6'],
     targetLessons: 7,
-    targetProblems: 15,
+    targetProblems: 10,
     summary:
       'Build idempotent batch and watermarked incremental extractors, handle backfills, compare dlt and Airbyte, and stream CDC with Debezium.',
     topics: [
@@ -293,7 +293,7 @@ export const MODULES: ModuleSpec[] = [
     trackSlug: 'pipelines',
     prerequisites: ['Module 4', 'Module 7'],
     targetLessons: 7,
-    targetProblems: 15,
+    targetProblems: 8,
     summary:
       'Structure modular SQL projects with sources, refs, incremental merge strategies, snapshots, schema tests, macros, and packages.',
     topics: ['models & refs', 'incremental strategies', 'snapshots', 'tests & docs', 'macros'],
@@ -308,7 +308,7 @@ export const MODULES: ModuleSpec[] = [
     trackSlug: 'pipelines',
     prerequisites: ['Module 3', 'Module 6'],
     targetLessons: 8,
-    targetProblems: 20,
+    targetProblems: 12,
     summary:
       'Diagnose Spark driver/executor stages, shuffles, data skew, and AQE, and know when DuckDB or Polars beats a cluster.',
     topics: ['Spark architecture', 'joins & broadcast', 'skew & AQE', 'DuckDB & Polars'],
@@ -323,7 +323,7 @@ export const MODULES: ModuleSpec[] = [
     trackSlug: 'pipelines',
     prerequisites: ['Module 9', 'Module 10'],
     targetLessons: 6,
-    targetProblems: 10,
+    targetProblems: 6,
     summary:
       'Design reliable DAGs and asset graphs with Airflow TaskFlow, deferrable operators, Dagster assets, Prefect, and Kestra.',
     topics: [
@@ -344,7 +344,7 @@ export const MODULES: ModuleSpec[] = [
     trackSlug: 'pipelines',
     prerequisites: ['Module 5', 'Module 11'],
     targetLessons: 7,
-    targetProblems: 15,
+    targetProblems: 9,
     summary:
       'Reason about event time, Kafka partitions and consumer offsets, exactly-once semantics, watermarks, late data, and Flink/Spark windows.',
     topics: [

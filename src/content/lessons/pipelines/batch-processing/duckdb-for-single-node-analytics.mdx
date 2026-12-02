@@ -1,0 +1,310 @@
+---
+title: DuckDB for Single-Node Analytics
+description: Run sub-second single-node analytics on Parquet files using DuckDB vectorized execution, out-of-core spilling, projection/filter pushdown, and zero-copy Arrow.
+track: pipelines
+module: batch-processing
+moduleNumber: 11
+order: 7
+difficulty: beginner
+estimatedMinutes: 20
+prerequisites:
+  - parquet-and-orc-columnar-internals
+tags:
+  - duckdb
+  - vectorized
+  - arrow
+  - out-of-core
+  - parquet
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Many production pipelines weigh `5 GB` to `80 GB`, yet teams spin up a 6-node Spark cluster every morning just to join two Parquet tables and emit a daily report. They wait 45 seconds for JVM executors to boot, debug shuffle timeouts, and pay cluster markup for work a single modern VM finishes in under 4 seconds. **DuckDB** brings an in-process columnar OLAP engine straight inside Python or CLI scripts, querying Parquet directly on local NVMe or object storage with zero server daemon and zero distributed shuffle overhead.
+
+## Core idea
+
+DuckDB achieves multi-million-row-per-second analytical throughput on a single machine through four architectural design choices:
+
+1. **Vectorized Execution Engine:** Rather than processing one tuple per function call (classic row-oriented interpretation) or compiling JVM bytecode per stage, DuckDB processes data in fixed-size **vectors of 2,048 values** (`DataChunk`). Keeping 2,048 contiguous primitives inside CPU L1/L2 cache enables SIMD hardware vectorization and slashes branch mispredictions.
+2. **Direct Parquet Projection & Filter Pushdown:** DuckDB scans Parquet files directly (`FROM read_parquet('events/*.parquet')`) without a pre-load step. Its optimizer pushes `SELECT` column projections down so only referenced column chunks decompress, and pushes `WHERE` predicates into Parquet row-group min/max **zone maps** to skip non-matching blocks altogether.
+3. **Late Materialization:** During selective multi-column scans (`WHERE trip_distance >= 5.0`), DuckDB evaluates filters first on compressed dictionary/numeric vectors, builds a compact selection vector of surviving row offsets, and fetches heavy string payload columns _only_ for rows that passed the filter.
+4. **Out-of-Core Spilling & Zero-Copy Arrow:** When a massive hash join or `ORDER BY` exceeds `SET memory_limit = '8GB'`, DuckDB spills partitioned hash tables cleanly to `temp_directory` on NVMe SSD instead of crashing with OOM. And when passing query outputs to PyArrow or Polars (`con.sql(...).to_arrow_table()`), DuckDB hands over Arrow C Data Interface pointers in memory with **zero byte copying**.
+
+```mermaid
+flowchart LR
+  PQ["Parquet Files (Column Chunks + Zone Maps)"] -->|"Projection + Filter Pushdown"| Vec["Vectorized Engine (2,048-Row DataChunks)"]
+  Vec -->|"Late Materialization"| JoinAgg["Parallel Hash Join / Aggregate"]
+  JoinAgg -->|"Fits memory_limit"| Arrow["Zero-Copy Arrow Table / Parquet Out"]
+  JoinAgg -->|"Exceeds memory_limit"| Spill["Temp NVMe Disk Spill (Out-of-Core)"]
+```
+
+## Worked example
+
+First, inspect DuckDB's physical plan (`EXPLAIN`) and execute a filtered Parquet zone aggregation over `nyc_yellow_taxi` and `nyc_taxi_zones` directly in SQL:
+
+```sql
+EXPLAIN
+SELECT pu_location_id, COUNT(*) AS trips, ROUND(SUM(total_amount), 2) AS rev
+FROM nyc_yellow_taxi
+WHERE trip_distance >= 5.0
+GROUP BY pu_location_id;
+```
+
+DuckDB output (top physical plan operators):
+
+```text
+┌─────────────────────────────┐
+│┌───────────────────────────┐│
+││    Physical Plan          ││
+│└───────────────────────────┘│
+└─────────────────────────────┘
+╭───────────────────────────╮
+│         Projection        │
+│    ────────────────────   │
+│      pu_location_id       │
+│           trips           │
+│            rev            │
+│          ~265 rows        │
+╰─────────────┬─────────────╯
+╭─────────────┴─────────────╮
+│    Perfect Hash Group By  │
+╰─────────────┬─────────────╯
+```
+
+Look at that `Perfect Hash Group By` operator: because `pu_location_id` spans a compact integer key space, DuckDB hashes directly into a flat array without pointer chasing! Now run the full filtered borough revenue rollup in SQL:
+
+```sql
+SELECT
+  z.borough,
+  COUNT(*) AS long_trips,
+  ROUND(AVG(t.trip_distance), 2) AS avg_miles,
+  ROUND(SUM(t.total_amount), 2) AS total_rev
+FROM nyc_yellow_taxi t
+JOIN nyc_taxi_zones z ON t.pu_location_id = z.location_id
+WHERE t.trip_distance >= 5.0
+GROUP BY z.borough
+ORDER BY total_rev DESC
+LIMIT 5;
+```
+
+DuckDB output:
+
+```text
+borough   | long_trips | avg_miles | total_rev
+----------+------------+-----------+----------
+Queens    |       3184 |     13.90 | 243518.59
+Manhattan |       2744 |      9.31 | 154213.09
+Brooklyn  |        138 |     10.45 |   6402.07
+Bronx     |         42 |     10.64 |   1804.90
+Unknown   |         23 |     11.17 |   1515.64
+```
+
+Next, run DuckDB inside Python with an explicit `memory_limit`, query both Parquet files directly via `read_parquet(...)`, and hand the aggregated result straight to PyArrow via zero-copy `con.sql(...).to_arrow_table()`:
+
+```python
+import os
+import duckdb
+
+data_dir = os.environ.get("DATA_DIR", "public/data")
+con = duckdb.connect()
+con.execute("SET memory_limit = '512MB'")
+
+arrow_tbl = con.sql(f"""
+SELECT
+  z.borough,
+  COUNT(*) AS long_trips,
+  ROUND(SUM(t.total_amount), 2) AS total_rev
+FROM read_parquet('{data_dir}/nyc_yellow_taxi.parquet') t
+JOIN read_parquet('{data_dir}/nyc_taxi_zones.parquet') z
+  ON t.pu_location_id = z.location_id
+WHERE t.trip_distance >= 5.0
+GROUP BY z.borough
+ORDER BY total_rev DESC
+LIMIT 4
+""").to_arrow_table()
+
+print("Zero-copy Arrow schema:", [(f.name, str(f.type)) for f in arrow_tbl.schema])
+for row in arrow_tbl.to_pylist():
+    print(row)
+```
+
+Python output:
+
+```text
+Zero-copy Arrow schema: [('borough', 'string'), ('long_trips', 'int64'), ('total_rev', 'double')]
+{'borough': 'Queens', 'long_trips': 3184, 'total_rev': 243518.59}
+{'borough': 'Manhattan', 'long_trips': 2744, 'total_rev': 154213.09}
+{'borough': 'Brooklyn', 'long_trips': 138, 'total_rev': 6402.07}
+{'borough': 'Bronx', 'long_trips': 42, 'total_rev': 1804.9}
+```
+
+Notice two engineering wins:
+
+- **Direct `read_parquet(...)` pushdown:** DuckDB never loaded unused taxi columns (`vendor_id`, `tip_amount`, `payment_type`) into Python RAM before joining.
+- **Zero-copy `con.sql(...).to_arrow_table()`:** Using the relation API `.to_arrow_table()` exports typed Arrow buffers directly over the Arrow C Data Interface without extra row-by-row conversion copies.
+
+## Common mistakes
+
+- **Loading Parquet into Pandas (`pd.read_parquet`) before querying with DuckDB:** Symptom: Python spends 10x more memory materializing every column and string object into Pandas before DuckDB ever touches the query, defeating column pruning and zone-map skipping. Fix: point DuckDB directly at `read_parquet('path/*.parquet')` in SQL.
+- **Writing `SELECT *` on wide 80-column tables during exploratory queries:** Symptom: late materialization and column pruning cannot drop unused payload strings, blowing up I/O and memory. Fix: list only the exact columns needed in `SELECT`.
+- **Running large out-of-core sorts inside containers with tiny `/tmp` mounts:** Symptom: DuckDB begins spilling cleanly when `memory_limit` fills, then aborts with `No space left on device` when `/tmp` runs out of ephemeral space. Fix: mount an ample scratch volume and configure `SET temp_directory = '/scratch/duckdb_tmp'`.
+- **Using `.fetchall()` to load millions of rows back into Python lists:** Symptom: DuckDB finishes the query in 200 ms, then Python burns 8 GB allocating tuple objects. Fix: keep outputs summarized in SQL, export directly via `COPY (...) TO 'out.parquet' (FORMAT PARQUET)`, or pass Arrow tables via `.to_arrow_table()`.
+
+## Practice
+
+Practice column-pruned Parquet queries and pre-aggregated joins directly in DuckDB:
+
+- <a href={withBase('/problems/sql-115-duckdb-parquet-projection-zone-summary/')}>Summarize NYC Taxi Zones with Column Projection</a>: push filters and column selection directly into Parquet scans.
+- <a href={withBase('/problems/sql-120-shuffle-minimized-preagg-country-tracks/')}>Minimize Join Volume by Pre-Aggregating Retail Tracks</a>: pre-aggregate fact keys before joining dimensions inside
+  DuckDB.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="batch-duckdb-single-node"
+  questions={[
+    {
+      id: 'q1-vectorized-model',
+      prompt: 'How does DuckDB vectorized execution speed up single-node analytical aggregations compared with row-at-a-time engines?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'It requires at least 10 Spark worker nodes.',
+          explanation: 'DuckDB runs in-process on a single node without Spark workers.',
+        },
+        {
+          label: 'B',
+          text: 'It processes batches of 2,048 contiguous column values inside CPU cache, amortizing function dispatch and enabling SIMD loops.',
+          explanation: 'Operating over compact DataChunk arrays maximizes cache locality and SIMD throughput.',
+        },
+        {
+          label: 'C',
+          text: 'It converts Parquet files into unindexed CSV text before scanning.',
+          explanation: 'DuckDB reads columnar Parquet chunks directly without converting to CSV.',
+        },
+        {
+          label: 'D',
+          text: 'It skips WHERE predicates until after sorting.',
+          explanation: 'DuckDB pushes WHERE predicates down as early as possible.',
+        },
+      ],
+    },
+    {
+      id: 'q2-late-materialization',
+      prompt: 'What does "late materialization" accomplish in DuckDB during a selective Parquet query?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'It evaluates filters on compact numeric/dictionary columns first and fetches wide payload columns only for surviving row offsets.',
+          explanation: 'Delaying extraction of un-filtered columns saves decompression and memory bandwidth.',
+        },
+        {
+          label: 'B',
+          text: 'It delays running the query until midnight.',
+          explanation: 'Materialization refers to column reconstruction, not job scheduling.',
+        },
+        {
+          label: 'C',
+          text: 'It forces Pandas DataFrames to load all columns upfront.',
+          explanation: 'Loading upfront in Pandas defeats late materialization.',
+        },
+        {
+          label: 'D',
+          text: 'It writes temporary tables to S3 before every SELECT.',
+          explanation: 'Late materialization operates inside local scan pipelines.',
+        },
+      ],
+    },
+    {
+      id: 'q3-pandas-trap',
+      prompt: 'Why is df = pd.read_parquet("big.parquet"); duckdb.sql("SELECT a, SUM(b) FROM df GROUP BY a") far worse than querying read_parquet("big.parquet") directly?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'DuckDB cannot aggregate integers from Pandas.',
+          explanation: 'DuckDB queries Pandas DataFrames smoothly, though Pandas must load data first.',
+        },
+        {
+          label: 'B',
+          text: 'read_parquet() disables multi-threading.',
+          explanation: 'DuckDB parallelizes read_parquet() across all CPU threads.',
+        },
+        {
+          label: 'C',
+          text: 'pd.read_parquet materializes every column into Python RAM upfront, bypassing DuckDB Parquet projection pushdown and row-group skipping.',
+          explanation: 'Letting DuckDB own the Parquet scan avoids reading unused columns and skips non-matching row groups.',
+        },
+        {
+          label: 'D',
+          text: 'Pandas uses Zstd compression inside RAM.',
+          explanation: 'Pandas materializes uncompressed NumPy/PyArrow/object buffers in RAM.',
+        },
+      ],
+    },
+    {
+      id: 'q4-out-of-core',
+      prompt: 'What happens in DuckDB when a large hash join exceeds the configured memory_limit?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'DuckDB silently drops half the input rows.',
+          explanation: 'DuckDB never drops rows to save RAM.',
+        },
+        {
+          label: 'B',
+          text: 'DuckDB automatically starts an AWS EMR Spark cluster.',
+          explanation: 'DuckDB stays strictly single-node.',
+        },
+        {
+          label: 'C',
+          text: 'DuckDB switches to row-by-row Python execution.',
+          explanation: 'DuckDB executes natively in C++.',
+        },
+        {
+          label: 'D',
+          text: 'DuckDB spills partitioned buffers out-of-core to temp_directory on disk so the query still completes cleanly.',
+          explanation: 'Graceful out-of-core spilling lets single-node jobs handle datasets larger than physical RAM.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (vectorized 2,048-value DataChunks), 2-A (late materialization reconstructs payload columns only for surviving
+    rows), 3-C (query Parquet directly so DuckDB pushes down projections and filters), 4-D (out-of-core spilling handles datasets exceeding memory_limit).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'DuckDB Documentation: Parquet Support and Pushdown',
+      url: 'https://duckdb.org/docs/data/parquet/overview',
+      note: 'How DuckDB scans multi-file Parquet globs with projection pushdown, filter pushdown, and multi-threading.',
+    },
+    {
+      title: 'DuckDB Documentation: Apache Arrow Integration',
+      url: 'https://duckdb.org/docs/guides/python/sql_on_arrow',
+      note: 'Zero-copy interchange between DuckDB relations, PyArrow tables, and Polars via the Arrow C Data Interface.',
+    },
+    {
+      title: 'DuckDB Blog: Out-of-Core Aggregation and Hash Joins',
+      url: 'https://duckdb.org/2024/03/29/external-aggregation.html',
+      note: 'Engineering internals behind DuckDB disk spilling when working sets exceed RAM.',
+    },
+  ]}
+/>

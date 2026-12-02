@@ -1,0 +1,297 @@
+---
+title: 'Windowing: Tumbling, Sliding, and Session'
+description: Slice unbounded event streams into finite aggregations using non-overlapping tumbling windows, overlapping hopping/sliding windows, and key-based inactivity-gap session windows.
+track: pipelines
+module: streaming
+moduleNumber: 13
+order: 4
+difficulty: intermediate
+estimatedMinutes: 20
+prerequisites:
+  - event-time-vs-processing-time
+tags:
+  - windowing
+  - tumbling-window
+  - sliding-window
+  - session-window
+  - aggregations
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+An unbounded Kafka topic never ends, so a query like `SELECT COUNT(*) FROM events` can never wait for "all rows" before returning an answer. Stream processors slice infinite time into finite **windows** so aggregations emit timely results. Picking the wrong window geometry either drops rolling alert thresholds at boundary seams (missing a 15-minute earthquake cluster split across `14:58` and `15:02`), explodes memory state by 60x via tiny slide steps, or fails to isolate variable user activity bursts. Mastering **tumbling**, **hopping/sliding**, and **session** windows matches state cost directly to analytical accuracy.
+
+## Core idea
+
+Streaming systems define three primary event-time window shapes:
+
+1. **Tumbling Windows (Fixed, Non-Overlapping):** Adjacent contiguous intervals of fixed length $W$ (for example, 10 minutes: `[15:00, 15:10)`, `[15:10, 15:20)`). Every event maps deterministically to **exactly one** window via `floor(ts / W) * W`. Tumbling windows carry minimal state footprint (`1x`) and work best for periodic rollups, billing summaries, and Grafana dashboards.
+2. **Hopping / Sliding Windows (Fixed, Overlapping):** Defined by two parameters: **window size** $W$ and **slide/hop step** $S$ (for example, `size = 15 minutes`, `slide = 5 minutes`). An event at `15:07` simultaneously belongs to `[14:55, 15:10)`, `[15:00, 15:15)`, and `[15:05, 15:20)`. Each incoming record replicates across $W / S$ active windows (`15 / 5 = 3x` state amplification; a 60-minute window sliding every 1 second amplifies state `3,600x`!). Prefer hopping windows for rolling SLA monitors and anomaly alerts without boundary blind spots, and pre-aggregate into base $S$-minute slices (`5m` panes) to cut memory overhead!
+3. **Session Windows (Data-Driven, Keyed Inactivity Gaps):** Instead of aligning to a rigid wall clock, session windows group consecutive events per **key** (`user_id`, `pu_location_id`) separated by less than a configurable **inactivity gap** $G$ (for example, `10 minutes`). Whenever silence exceeds $G$, the session closes. Crucially, if a late event arrives bridging the gap between two previously separated sessions, the stream engine **merges** both sessions into one continuous span!
+
+```mermaid
+flowchart LR
+  Stream["Event Stream (ts)"] -->|"Size=10m (No Overlap)"| Tumb["Tumbling: [00,10), [10,20) (1x State)"]
+  Stream -->|"Size=15m, Slide=5m"| Slide["Hopping/Sliding: [00,15), [05,20) (3x State)"]
+  Stream -->|"Key + Gap > 10m"| Sess["Session: [t1..t3], [t4..t7] (Variable Span)"]
+```
+
+## Worked example
+
+First, compare **5-minute tumbling windows** directly against **15-minute sliding windows (5-minute hop)** over `github_events` in DuckDB using `TIME_BUCKET` and `RANGE BETWEEN` pane pre-aggregation:
+
+```sql
+WITH base_5m AS (
+  SELECT
+    TIME_BUCKET(INTERVAL '5 minutes', created_at) AS step_start,
+    COUNT(*) AS events_in_5m
+  FROM github_events
+  WHERE created_at >= TIMESTAMP '2024-01-15 15:00:00'
+    AND TIMESTAMP '2024-01-15 15:30:00' > created_at
+  GROUP BY step_start
+)
+SELECT
+  step_start AS window_end_minus_5m,
+  events_in_5m AS tumbling_5m_count,
+  SUM(events_in_5m) OVER (
+    ORDER BY step_start
+    RANGE BETWEEN INTERVAL '10 minutes' PRECEDING AND CURRENT ROW
+  ) AS sliding_15m_count
+FROM base_5m
+ORDER BY step_start;
+```
+
+DuckDB output:
+
+```text
+window_end_minus_5m | tumbling_5m_count | sliding_15m_count
+--------------------+-------------------+------------------
+2024-01-15 15:00:00 |              3300 |              3300
+2024-01-15 15:05:00 |              3333 |              6633
+2024-01-15 15:10:00 |              3391 |             10024
+2024-01-15 15:15:00 |              3308 |             10032
+2024-01-15 15:20:00 |              3097 |              9796
+2024-01-15 15:25:00 |              3078 |              9483
+```
+
+Look how cleanly **pane pre-aggregation** (`base_5m`) computes rolling 15-minute windows (`3333 + 3391 + 3308 = 10,032` at `15:15`) without duplicating all `20,000` raw events three times!
+
+Next, implement a keyed **session window** builder (`inactivity_gap = 600s`) in pure Python over out-of-order clickstream events, demonstrating why per-key timestamp sorting merges out-of-order arrivals properly:
+
+```python
+from collections import defaultdict
+
+# Unsorted (user_id, event_ts_seconds) events
+clicks = [
+    ("u1", 100),
+    ("u1", 850),
+    ("u1", 210),   # Arrives out of order; belongs in first u1 session
+    ("u2", 50),
+    ("u1", 920),
+    ("u2", 900),
+]
+
+grouped: dict[str, list[int]] = defaultdict(list)
+for uid, ts in clicks:
+    grouped[uid].append(ts)
+
+sessions = []
+for uid in sorted(grouped):
+    times = sorted(grouped[uid])
+    start = prev = times[0]
+    cnt = 1
+    for ts in times[1:]:
+        if ts - prev > 600:
+            sessions.append((uid, start, prev, cnt))
+            start = ts
+            cnt = 1
+        else:
+            cnt += 1
+        prev = ts
+    sessions.append((uid, start, prev, cnt))
+
+for s in sessions:
+    print(f"user={s[0]} start={s[1]} end={s[2]} events={s[3]}")
+```
+
+Python output:
+
+```text
+user=u1 start=100 end=210 events=2
+user=u1 start=850 end=920 events=2
+user=u2 start=50 end=50 events=1
+user=u2 start=900 end=900 events=1
+```
+
+Key windowing insights shown:
+
+- **Explicit gap split (`> 600`):** For `u1`, `[100, 210]` stays together (`110s` gap within `600s`), then a `640s` silence (`850 - 210 > 600`) opens a fresh `[850, 920]` session.
+- **Single-event sessions:** Both `u2` clicks stand isolated beyond `600s`, yielding two 1-event sessions of duration `0s`.
+
+## Common mistakes
+
+- **Setting tiny sliding window steps on long windows (`1h` window, `1s` slide) without pane pre-aggregation:** Symptom: state store memory and checkpoint sizes balloon by `3,600x` (`1 hour / 1 second`), crashing RocksDB or JVM heaps. Fix: choose coarser slide steps (`1m` or `5m`), or fold records into `1m` pre-aggregated slices (`base_panes`) before summing across the sliding horizon.
+- **Using `ROWS BETWEEN` instead of `RANGE BETWEEN` in SQL sliding windows:** Symptom: `ROWS BETWEEN 2 PRECEDING AND CURRENT ROW` silently skips missing empty minutes and merges non-contiguous timestamps! Fix: aggregate onto uniform time buckets or use `RANGE BETWEEN INTERVAL '10 minutes' PRECEDING AND CURRENT ROW` over timestamps.
+- **Sessionizing unsorted events without sorting or session-merging:** Symptom: processing `("u1", 850)` before `("u1", 210)` splits `100` and `210` into broken sessions unless sorted by `(key, event_ts)` (or merged via Flink session windows). Fix: maintain sorted key state or use native engine session-merge operators.
+- **Forgetting `PARTITION BY key` on session windows:** Symptom: activity from User B resets the inactivity timer for User A, collapsing unrelated users into giant multi-hour global sessions. Fix: always key session windows by entity ID (`user_id`, `zone_id`, `session_key`).
+
+## Practice
+
+Write tumbling, 5-minute-step sliding, and keyed inactivity-gap session window queries in DuckDB across these exercises:
+
+- <a href={withBase('/problems/sql-123-kafka-tumbling-10m-event-counts/')}>Kafka 10-Minute Tumbling Window Event Counts</a>: aggregate non-overlapping 10-minute GitHub event buckets.
+- <a href={withBase('/problems/sql-124-sliding-5m-step-quake-alert-window/')}>Sliding 15-Minute Earthquake Alert Windows (5m Step)</a>: evaluate rolling seismic burst alerts via `RANGE BETWEEN`.
+- <a href={withBase('/problems/sql-127-session-window-taxi-pickup-bursts/')}>Per-Zone Streaming Session Windows for Pickup Bursts</a>: build keyed 10-minute inactivity session windows in SQL.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="streaming-windowing-types"
+  questions={[
+    {
+      id: 'q1-sliding-amplification',
+      prompt: 'A naive streaming operator assigns every incoming event directly to each overlapping 1-hour sliding window with a 1-minute slide step. Roughly how many windows store each event?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: '1 window',
+          explanation: 'Only non-overlapping tumbling windows map each event to exactly 1 window.',
+        },
+        {
+          label: 'B',
+          text: '2 windows',
+          explanation: '60 minutes divided by 1 minute equals 60 overlapping windows.',
+        },
+        {
+          label: 'C',
+          text: '60 windows (60m size divided by 1m slide step)',
+          explanation: 'Overlapping window replication (W / S) drives memory pressure unless pre-aggregated into 1-minute panes.',
+        },
+        {
+          label: 'D',
+          text: 'Zero windows until session timeout.',
+          explanation: 'Sliding windows have fixed boundaries rather than inactivity timeouts.',
+        },
+      ],
+    },
+    {
+      id: 'q2-session-merge',
+      prompt:
+        'Suppose User A clicks at t=100s and t=900s under a 600s session inactivity gap, opening two separate sessions. Then a late mobile event arrives with t=450s. What happens in a proper event-time session window?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'The t=450s event opens a third permanent isolated session.',
+          explanation: '450 - 100 = 350 <= 600 and 900 - 450 = 450 <= 600, bridging both gaps.',
+        },
+        {
+          label: 'B',
+          text: 'Because 450s sits within 600s of both 100s and 900s, the engine merges both sessions into one [100s, 900s] session.',
+          explanation: 'Dynamic session merging restores true user engagement spans when bridging late events arrive before watermark closure.',
+        },
+        {
+          label: 'C',
+          text: 't=900s is permanently deleted.',
+          explanation: 'All three timestamps remain inside the merged session.',
+        },
+        {
+          label: 'D',
+          text: 'The inactivity gap changes automatically to 900s.',
+          explanation: 'The configured gap stays 600s; the bridge shrinks inter-event gaps below 600s.',
+        },
+      ],
+    },
+    {
+      id: 'q3-boundary-blind-spot',
+      prompt:
+        'You monitor API errors with 10-minute tumbling windows and alert when errors >= 50. Forty errors happen at 14:08-14:09 and 40 more at 14:10-14:11 (80 errors in 4 minutes), yet no alert fires. Why?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'The burst split across the fixed 14:10 tumbling boundary into two separate counts of 40; a sliding/hopping window catches cross-boundary spikes cleanly.',
+          explanation: 'Overlapping sliding windows eliminate fixed boundary blind spots.',
+        },
+        {
+          label: 'B',
+          text: 'Tumbling windows discard odd minutes.',
+          explanation: 'Tumbling windows capture all minutes cleanly, just partitioned along fixed edges.',
+        },
+        {
+          label: 'C',
+          text: 'Kafka hashes timestamps by count.',
+          explanation: 'Kafka partitions by message key.',
+        },
+        {
+          label: 'D',
+          text: 'Session windows require zero gaps.',
+          explanation: 'The scenario described fixed 10-minute tumbling windows.',
+        },
+      ],
+    },
+    {
+      id: 'q4-rows-vs-range',
+      prompt: 'Why is RANGE BETWEEN INTERVAL ... PRECEDING safer than ROWS BETWEEN ... PRECEDING for SQL sliding time windows?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'ROWS BETWEEN works only on strings.',
+          explanation: 'ROWS counts physical preceding tuples regardless of data type.',
+        },
+        {
+          label: 'B',
+          text: 'RANGE removes GROUP BY.',
+          explanation: 'Window clauses work with or without GROUP BY.',
+        },
+        {
+          label: 'C',
+          text: 'RANGE deletes late rows.',
+          explanation: 'Window frames read rows without mutating data.',
+        },
+        {
+          label: 'D',
+          text: 'RANGE measures actual elapsed timestamp intervals even when some time buckets are empty, whereas ROWS blindly counts N non-empty rows.',
+          explanation: 'Empty quiet periods break row-count lookbacks while time-interval RANGE frames stay temporally exact.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-C (1h window sliding every 1m amplifies state 60x), 2-B (bridging late arrivals merge adjacent session windows), 3-A
+    (tumbling boundaries split spikes; sliding windows catch them), 4-D (RANGE respects timestamp distance across sparse gaps).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Apache Flink Documentation: Windows Overview',
+      url: 'https://nightlies.apache.org/flink/flink-docs-stable/docs/dev/datastream/operators/windows/',
+      note: 'Reference for Tumbling, Sliding, Session, and Global windows plus WindowAssigner merging.',
+    },
+    {
+      title: 'DuckDB Documentation: Window Functions (RANGE vs ROWS)',
+      url: 'https://duckdb.org/docs/sql/functions/window_functions.html#framing',
+      note: 'Detailed syntax for INTERVAL-based RANGE frames and TIME_BUCKET window preparation.',
+    },
+    {
+      title: 'Confluent Kafka Streams: Windowing Concepts',
+      url: 'https://kafka.apache.org/documentation/streams/developer-guide/dsl-api.html#windowing',
+      note: 'Practical memory tradeoffs for hopping, tumbling, and session state stores.',
+    },
+  ]}
+/>

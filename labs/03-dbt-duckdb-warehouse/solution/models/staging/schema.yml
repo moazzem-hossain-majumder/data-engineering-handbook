@@ -1,0 +1,33 @@
+version: 2
+
+models:
+  - name: stg_retail_customers
+    columns:
+      - name: customer_id
+        tests:
+          - not_null
+          - unique
+  - name: stg_retail_orders
+    columns:
+      - name: invoice_id
+        tests:
+          - not_null
+          - unique
+      - name: customer_id
+        tests:
+          - not_null
+          - relationships:
+              to: ref('stg_retail_customers')
+              field: customer_id
+  - name: stg_retail_order_items
+    columns:
+      - name: invoice_line_id
+        tests:
+          - not_null
+          - unique
+      - name: invoice_id
+        tests:
+          - not_null
+          - relationships:
+              to: ref('stg_retail_orders')
+              field: invoice_id

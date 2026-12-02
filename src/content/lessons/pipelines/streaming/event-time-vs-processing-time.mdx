@@ -1,0 +1,305 @@
+---
+title: Event Time vs Processing Time
+description: Separate event time, ingestion time, and processing time clocks in streaming pipelines, and understand why processing-time aggregation corrupts metrics during lag spikes or replays.
+track: pipelines
+module: streaming
+moduleNumber: 13
+order: 1
+difficulty: beginner
+estimatedMinutes: 15
+prerequisites:
+  - watermarks-and-late-arrivals
+tags:
+  - event-time
+  - processing-time
+  - ingestion-time
+  - skew
+  - streaming
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+At 14:00 UTC, a mobile checkout service loses cellular connectivity on a commuter train and buffers 400 purchase events locally. Twenty-five minutes later, the train exits the tunnel and flushes all 400 queued events into Kafka at 14:25 UTC. Or imagine your Flink consumer crashes at 09:00 AM, falls 45 minutes behind, and drains 100,000 backlogged messages at 09:45 AM. If your streaming job buckets metrics by the worker wall clock (**processing time**), 09:00 through 09:44 looks like a complete revenue blackout followed by a 45x fake spike at 09:45. Anchoring stream computations on **event time** keeps metrics invariant to network delays, mobile offline buffers, and consumer replays.
+
+## Core idea
+
+Every record traveling through a streaming pipeline carries up to three distinct time domains:
+
+1. **Event Time (`event_ts`):** When the real-world occurrence happened on the originating device, sensor, or OLTP server (for example, `occurred_at` or `pickup_at`). Event time is immutable and reflects true business causality, yet records rarely arrive strictly sorted by event time.
+2. **Ingestion Time (`ingest_ts`):** When the message broker (Kafka, Kinesis, or Pub/Sub) accepted and appended the record into a partition log. Ingestion time ignores client clock drift and offline buffers, yet still shifts later whenever upstream producers retry or experience network outages.
+3. **Processing Time (`process_ts`):** The system wall clock of the stream worker (Flink TaskManager or Spark executor) when it reads the record. Processing time requires zero buffering or watermarks and yields lowest latency, yet makes historical metrics non-deterministic: replaying the exact same topic tomorrow produces completely different hourly totals!
+
+```mermaid
+flowchart LR
+  Dev["Mobile Event (event_time = 14:02)"] -->|"Offline 23m"| Kafka["Kafka Broker Append (ingest_time = 14:25)"]
+  Kafka -->|"Consumer Lag 15m"| Worker["Stream Worker Reads (processing_time = 14:40)"]
+```
+
+Why does `processing_time` corrupt historical reporting?
+
+- **Out-of-order skew collapses onto worker spikes:** During consumer restarts or historical backfills, hours of buffered events rush through the pipeline in seconds. Grouping by `processing_time` crushes an entire afternoon into one artificial 1-minute spike.
+- **Unreproducible backfills:** Re-running a broken aggregation from Kafka retention yesterday vs today changes `processing_time` completely, breaking auditability.
+- **Client clock skew caution:** While event time beats processing time for business windows, untrusted mobile device clocks occasionally report years like `1970` or `2099`. Production pipelines compare `event_ts` against `ingest_ts` (bounded clock-skew clamps) to sanitize corrupt client timestamps before windowing.
+
+```python
+# Illustrative streaming clock extraction (not executed locally without Flink)
+# Window by event_ts (Watermarked), audit lag via (ingest_ts - event_ts)
+lag_seconds = record["ingest_ts"] - record["event_ts"]
+```
+
+## Worked example
+
+First, compare grouping January 15, 2024 earthquakes from `usgs_earthquakes` by true **event time** (`occurred_at`) versus a simulated **processing time** where `reviewed` events arrive after a 6-hour seismologist delay and `automatic` events arrive after 5 minutes:
+
+```sql
+WITH simulated_arrival AS (
+  SELECT
+    id,
+    occurred_at AS event_time,
+    CASE
+      WHEN status = 'reviewed' THEN occurred_at + INTERVAL '6 hours'
+      ELSE occurred_at + INTERVAL '5 minutes'
+    END AS processing_time
+  FROM usgs_earthquakes
+  WHERE occurred_at >= TIMESTAMP '2024-01-15 00:00:00'
+    AND TIMESTAMP '2024-01-16 00:00:00' > occurred_at
+),
+event_buckets AS (
+  SELECT TIME_BUCKET(INTERVAL '6 hours', event_time) AS bucket_6h, COUNT(*) AS event_cnt
+  FROM simulated_arrival
+  GROUP BY 1
+),
+proc_buckets AS (
+  SELECT TIME_BUCKET(INTERVAL '6 hours', processing_time) AS bucket_6h, COUNT(*) AS proc_cnt
+  FROM simulated_arrival
+  GROUP BY 1
+)
+SELECT
+  COALESCE(e.bucket_6h, p.bucket_6h) AS window_start,
+  COALESCE(e.event_cnt, 0) AS by_event_time,
+  COALESCE(p.proc_cnt, 0) AS by_processing_time
+FROM event_buckets e
+FULL OUTER JOIN proc_buckets p ON e.bucket_6h = p.bucket_6h
+ORDER BY window_start;
+```
+
+DuckDB output:
+
+```text
+window_start        | by_event_time | by_processing_time
+--------------------+---------------+-------------------
+2024-01-15 00:00:00 |             8 |                  0
+2024-01-15 06:00:00 |            21 |                  8
+2024-01-15 12:00:00 |            11 |                 22
+2024-01-15 18:00:00 |            19 |                 10
+2024-01-16 00:00:00 |             0 |                 19
+```
+
+Both columns sum to `59` total earthquakes, yet `by_processing_time` turns `00:00` into a fake `0`, doubles the `12:00` bucket from `11` to `22`, and pushes `19` evening quakes across midnight into `2024-01-16 00:00:00`.
+
+Next, simulate an offline mobile buffer replay in pure Python across 30-minute buckets to see identical distortion on out-of-order arrivals:
+
+```python
+from collections import defaultdict
+
+# Tuples of (event_id, event_minute, processing_minute)
+events_stream = [
+    ("e1", 10, 12),
+    ("e2", 14, 15),
+    ("e3", 18, 72),  # Buffered offline for 54 minutes
+    ("e4", 22, 74),  # Buffered offline for 52 minutes
+    ("e5", 62, 65),
+    ("e6", 68, 70),
+    ("e7", 71, 75),
+    ("e8", 74, 78),
+]
+
+by_event = defaultdict(int)
+by_proc = defaultdict(int)
+for _, ev_min, proc_min in events_stream:
+    by_event[(ev_min // 30) * 30] += 1
+    by_proc[(proc_min // 30) * 30] += 1
+
+print("Event-time 30m buckets:", dict(sorted(by_event.items())))
+print("Proc-time  30m buckets:", dict(sorted(by_proc.items())))
+```
+
+Python output:
+
+```text
+Event-time 30m buckets: {0: 4, 60: 4}
+Proc-time  30m buckets: {0: 2, 60: 6}
+```
+
+Key takeaways shown cleanly:
+
+- **Invariant event-time truth:** Even though `e3` and `e4` arrived over 50 minutes late, event-time bucketing preserves `{0: 4, 60: 4}` deterministically regardless of consumer speed.
+- **Reproducible replays:** Re-reading `events_stream` tomorrow shifts `proc_min` forward to tomorrow's clock while `ev_min` keeps producing `{0: 4, 60: 4}`.
+
+## Common mistakes
+
+- **Using `CURRENT_TIMESTAMP` inside streaming `GROUP BY` windows:** Symptom: whenever a downstream consumer restarts or replays a Kafka topic from earliest offset, dashboards show an enormous spike at the restart minute and empty historical buckets. Fix: extract and assign timestamps strictly from the payload event-time column (`occurred_at`, `created_at`).
+- **Trusting raw client device clocks without skew validation:** Symptom: a user phone with a misconfigured clock (`2099-01-01`) jumps the stream watermark 70 years into the future, causing every real event afterward to drop as late! Fix: clamp or quarantine events whose `abs(event_ts - ingest_ts)` exceeds a sanity bound before watermark generation.
+- **Confusing broker `LogAppendTime` (`ingestion_time`) with `event_time`:** Symptom: when producers suffer a 20-minute batching outage before publishing to Kafka, `LogAppendTime` paints all 20 minutes into the recovery burst. Fix: configure producers to embed the true `event_ts` inside the message payload and reserve `ingest_ts` for lag auditing.
+- **Monitoring stream health using only `event_time` without `ingest_time - event_time` lag:** Symptom: an upstream outage delays events by 3 hours, yet operators fail to notice because event-time charts eventually backfill quietly. Fix: track both `event_time` business metrics and `ingest_time - event_time` delivery lag alerts.
+
+## Practice
+
+Audit event-to-ingest latency percentiles and route out-of-order events into event-time tumbling windows in these exercises:
+
+- <a href={withBase('/problems/sql-125-event-vs-ingest-lag-watermark-audit/')}>Event-Time vs Ingest-Time Lag Watermark Calibration</a>: quantify p50/p95 lag and tail fractions across taxi pickup
+  zones.
+- <a href={withBase('/problems/py-54-tumbling-watermark-window-aggregator/')}>Route Tumbling Event Windows with Bounded Watermarks</a>: aggregate events by event time while advancing watermarks
+  monotonically.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="streaming-event-vs-processing-time"
+  questions={[
+    {
+      id: 'q1-replay-spike',
+      prompt:
+        'A Kafka consumer shuts down for 2 hours, restarts, and drains the backlog at 20x normal speed. A dashboard suddenly shows a huge spike at restart time followed by flat metrics. Which clock was used for windowing?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Event time embedded in the message payload.',
+          explanation: 'Event-time grouping places each replayed message back into its original occurrence window.',
+        },
+        {
+          label: 'B',
+          text: 'Source database commit LSN only.',
+          explanation: 'LSNs track transaction order rather than creating a wall-clock spike at consumer restart.',
+        },
+        {
+          label: 'C',
+          text: 'Processing time (consumer worker wall clock).',
+          explanation: 'Processing time assigns every backlogged message to the restart instant, creating artificial replay spikes.',
+        },
+        {
+          label: 'D',
+          text: 'UTC leap-second offset.',
+          explanation: 'Leap seconds shift clocks by 1 second, not 2 hours.',
+        },
+      ],
+    },
+    {
+      id: 'q2-three-clocks',
+      prompt: 'Which streaming clock records when a Kafka broker appended a message into a partition log?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Event time',
+          explanation: 'Event time is set when the event occurred at the source.',
+        },
+        {
+          label: 'B',
+          text: 'Ingestion time',
+          explanation: 'Ingestion time reflects broker append time, sitting chronologically between event creation and stream worker processing.',
+        },
+        {
+          label: 'C',
+          text: 'Processing time',
+          explanation: 'Processing time is read on the downstream stream worker, not the broker.',
+        },
+        {
+          label: 'D',
+          text: 'Logical date',
+          explanation: 'Logical date is a batch orchestrator interval concept.',
+        },
+      ],
+    },
+    {
+      id: 'q3-bad-device-clock',
+      prompt: 'What breaks if a mobile device with a misconfigured clock sends event_ts = 2040-01-01 into an event-time watermarked pipeline without validation?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'The global watermark can jump years into the future, causing legitimate real-time events to be classified as fatally late and dropped.',
+          explanation: 'Always validate and clamp absurdly future event_ts values against ingest_ts before advancing watermarks.',
+        },
+        {
+          label: 'B',
+          text: 'Kafka automatically changes partition count.',
+          explanation: 'Message timestamps never alter topic partition topology.',
+        },
+        {
+          label: 'C',
+          text: 'Consumer offsets reset to zero.',
+          explanation: 'Offsets track partition byte/record positions independently of timestamps.',
+        },
+        {
+          label: 'D',
+          text: 'SQL GROUP BY disables sorting.',
+          explanation: 'The hazard is watermark poisoning, not SQL syntax.',
+        },
+      ],
+    },
+    {
+      id: 'q4-when-processing-time-ok',
+      prompt: 'When is processing-time windowing actually acceptable in production?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'For daily financial revenue reconciliation.',
+          explanation: 'Financial ledgers require deterministic event-time accounting.',
+        },
+        {
+          label: 'B',
+          text: 'When backfilling 30 days of historical Kafka topics.',
+          explanation: 'Backfills using processing time collapse 30 days into today.',
+        },
+        {
+          label: 'C',
+          text: 'For mobile apps with offline queuing.',
+          explanation: 'Offline queues require event-time restoration.',
+        },
+        {
+          label: 'D',
+          text: 'For ephemeral real-time infrastructure telemetry (like counting bytes/sec processed right now by a worker) where historical replay fidelity is unnecessary.',
+          explanation: 'Operational throughput metrics intentionally measure current worker activity in wall-clock time.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-C (backlog replay spikes indicate processing-time windowing), 2-B (ingestion time is broker append time), 3-A
+    (future-dated events can poison watermarks if unclamped), 4-D (processing time fits ephemeral worker throughput gauges).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Tyler Akidau: The World Beyond Batch (Streaming 101)',
+      url: 'https://www.oreilly.com/radar/the-world-beyond-batch-streaming-101/',
+      note: 'Canonical explanation of event time vs processing time domains and why time skew makes streaming hard.',
+    },
+    {
+      title: 'Apache Flink Documentation: Timely Stream Processing',
+      url: 'https://nightlies.apache.org/flink/flink-docs-stable/docs/concepts/time/',
+      note: 'How Flink separates event time and processing time inside operators and timers.',
+    },
+    {
+      title: 'Spark Structured Streaming: Event-Time Windows',
+      url: 'https://spark.apache.org/docs/latest/structured-streaming-programming-guide.html#window-operations-on-event-time',
+      note: 'Applying event-time columns and watermarks consistently across streaming DataFrames.',
+    },
+  ]}
+/>

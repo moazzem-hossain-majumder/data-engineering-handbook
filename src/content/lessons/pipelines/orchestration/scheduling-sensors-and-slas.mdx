@@ -1,0 +1,296 @@
+---
+title: Scheduling, Sensors, and SLAs
+description: Compare cron vs dataset-driven timetables, avoid worker starvation by choosing reschedule or deferrable async sensors over poke mode, and enforce SLA breach tracking.
+track: pipelines
+module: orchestration
+moduleNumber: 12
+order: 2
+difficulty: beginner
+estimatedMinutes: 20
+prerequisites:
+  - dags-dependencies-and-idempotency
+tags:
+  - scheduling
+  - cron
+  - sensors
+  - deferrable
+  - sla
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Your finance transformation DAG runs on a `0 2 * * *` cron schedule, yet the vendor drops daily settlement files to object storage anywhere between 01:40 AM and 03:15 AM. To wait for the file, someone adds 15 blocking `poke` sensors across different pipelines inside a 16-slot worker pool. By 02:10 AM, all 16 worker slots are busy sleeping inside sensor loops, even critical production tasks sit queued forever, and nobody receives an alert when the 04:00 AM reporting **Service Level Agreement (SLA)** slips. Choosing the right trigger and sensor architecture eliminates worker deadlocks and surfaces delays early.
+
+## Core idea
+
+Orchestrators separate **when a run is created** (schedules and data-aware triggers) from **how a running task waits for external readiness** (sensors):
+
+1. **Cron vs. Timetables and Datasets:** Five-field cron expressions (`0 * * * *`) handle fixed UTC cadences cleanly, yet struggle with market holidays, business calendars, or cross-DAG dependencies. **Custom Timetables** encode business-day logic cleanly without dummy tasks, while **Dataset-driven scheduling** triggers a downstream DAG automatically as soon as an upstream producer task marks an outlet dataset (`s3://lake/clean_orders/`) updated, eliminating fragile arbitrary time buffers.
+2. **Three Sensor Execution Modes:**
+   - **`poke` mode:** Holds a worker process/slot continuously while sleeping between probes (`poke_interval=60`). Acceptable only for waits under a few minutes; long waits exhaust worker pools and deadlock DAGs.
+   - **`reschedule` mode:** Probes once; if the upstream artifact is absent, it frees the worker slot immediately and re-queues itself for `poke_interval` later. Saves worker capacity at the cost of extra scheduler state transitions.
+   - **`deferrable` mode (Async Triggers):** Suspends the worker task completely and hands an asynchronous coroutine to a lightweight **Triggerer** process (`asyncio`). One Triggerer instance watches thousands of S3 keys, Snowflake queries, or API polls simultaneously while holding zero worker slots.
+3. **SLAs and Latency Thresholds:** An SLA marks the maximum acceptable elapsed duration after `data_interval_end` (or wall-clock window start) before an operational breach fires an alert (`sla_miss_callback`), distinct from hard `execution_timeout` kills.
+
+```mermaid
+flowchart LR
+  Sensor["Wait Task Starts"] -->|"mode = poke"| Hold["Worker Slot Held Asleep (Starves Pool)"]
+  Sensor -->|"mode = reschedule"| Free["Free Slot + Re-queue Every 60s"]
+  Sensor -->|"deferrable = True"| Trig["Triggerer Async Loop (Zero Worker Slots)"]
+  Trig -->|"Event Fires"| Resume["Resume Downstream Tasks"]
+```
+
+```python
+# Illustrative Airflow deferrable sensor vs dataset outlet (not executed locally)
+wait_landing = S3KeySensor(
+    task_id="wait_for_settlement",
+    bucket_key="s3://vendor-drops/settlement/{{ ds }}/done.flag",
+    deferrable=True,
+    poke_interval=120,
+    timeout=7200,
+)
+```
+
+## Worked example
+
+First, inspect `nyc_yellow_taxi` pickups on `2024-01-15` across four afternoon hours in DuckDB to see why fixed cron cutoffs (`HH:05`) miss late-finishing trips and require either data-aware triggers or SLA monitoring:
+
+```sql
+SELECT
+  DATE_TRUNC('hour', pickup_at) AS batch_hour,
+  COUNT(*) AS trips_started,
+  MAX(dropoff_at) AS last_trip_finished_at,
+  DATE_DIFF('minute', DATE_TRUNC('hour', pickup_at) + INTERVAL '1 hour', MAX(dropoff_at)) AS minutes_past_hour_end,
+  COUNT(*) FILTER (WHERE DATE_DIFF('minute', pickup_at, dropoff_at) > 45) AS trips_over_45m
+FROM nyc_yellow_taxi
+WHERE pickup_at >= TIMESTAMP '2024-01-15 16:00:00'
+  AND TIMESTAMP '2024-01-15 20:00:00' > pickup_at
+GROUP BY DATE_TRUNC('hour', pickup_at)
+ORDER BY batch_hour;
+```
+
+DuckDB output:
+
+```text
+batch_hour          | trips_started | last_trip_finished_at | minutes_past_hour_end | trips_over_45m
+--------------------+---------------+-----------------------+-----------------------+---------------
+2024-01-15 16:00:00 |            76 | 2024-01-15 17:56:37   |                    56 |              5
+2024-01-15 17:00:00 |            70 | 2024-01-15 18:35:51   |                    35 |              1
+2024-01-15 18:00:00 |            65 | 2024-01-15 19:43:30   |                    43 |              3
+2024-01-15 19:00:00 |            65 | 2024-01-15 20:43:19   |                    43 |              3
+```
+
+Notice the 16:00 hour includes trips still dropping off `56` minutes after `17:00:00`, plus `5` trips exceeding a 45-minute trip SLA! A brittle cron run at `17:05` processes incomplete drops, whereas waiting on an upstream completion dataset or deferred sensor waits accurately until data lands.
+
+Next, simulate worker-pool contention across `poke`, `reschedule`, and `deferrable` sensor modes when 10 parallel upstream checks wait across a 4-slot worker pool:
+
+```python
+def simulate_sensors(mode: str, num_sensors: int = 10, worker_slots: int = 4, checks_needed: int = 3) -> dict[str, int]:
+    if mode == "poke":
+        active = min(num_sensors, worker_slots)
+        return {
+            "worker_slots_held": active,
+            "queued_sensors": num_sensors - active,
+            "scheduler_reschedules": 0,
+            "triggerer_coroutines": 0,
+        }
+    if mode == "reschedule":
+        return {
+            "worker_slots_held": 0,
+            "queued_sensors": 0,
+            "scheduler_reschedules": num_sensors * checks_needed,
+            "triggerer_coroutines": 0,
+        }
+    if mode == "deferrable":
+        return {
+            "worker_slots_held": 0,
+            "queued_sensors": 0,
+            "scheduler_reschedules": num_sensors,
+            "triggerer_coroutines": num_sensors,
+        }
+    raise ValueError(f"Unknown mode: {mode}")
+
+
+for mode in ("poke", "reschedule", "deferrable"):
+    print(mode, simulate_sensors(mode))
+```
+
+Python output:
+
+```text
+poke {'worker_slots_held': 4, 'queued_sensors': 6, 'scheduler_reschedules': 0, 'triggerer_coroutines': 0}
+reschedule {'worker_slots_held': 0, 'queued_sensors': 0, 'scheduler_reschedules': 30, 'triggerer_coroutines': 0}
+deferrable {'worker_slots_held': 0, 'queued_sensors': 0, 'scheduler_reschedules': 10, 'triggerer_coroutines': 10}
+```
+
+Key architectural takeaways from the simulation:
+
+- **Total pool exhaustion in `poke` mode:** Four sensors hold all 4 worker slots hostage while `6` tasks sit starved in the queue, blocking even unrelated high-priority jobs.
+- **Zero slot retention in `reschedule` and `deferrable`:** Neither retains idle worker slots between probes, freeing compute for real transforms.
+- **Lower scheduler churn with `deferrable`:** Instead of `30` scheduler wakeups (`num_sensors * checks_needed`), the async Triggerer handles polling in memory and signals the scheduler only once per sensor when ready.
+
+## Common mistakes
+
+- **Using `mode="poke"` for multi-hour external file waits:** Symptom: worker pools fill to 100% CPU/slot capacity with sleeping sensor tasks, causing unrelated DAGs to hang in `queued`. Fix: switch long waits to `deferrable=True` (with a running Triggerer) or `mode="reschedule"`.
+- **Chaining cross-DAG cron schedules by guessing upstream finish times:** Symptom: DAG B runs at `02:30` assuming DAG A always finishes by `02:25`; whenever DAG A slows down, DAG B reads yesterday's stale tables. Fix: trigger DAG B via Dataset outlets or an `ExternalTaskSensor` / asset dependency.
+- **Setting `poke_interval=5` on cloud object-store sensors across hundreds of partitions:** Symptom: thousands of rapid `HEAD` / `LIST` requests trigger S3/GCS API throttling and metadata chatter. Fix: set realistic `poke_interval` values (`60` to `300` seconds) and exponential backoff where supported.
+- **Confusing `sla` with `execution_timeout`:** Symptom: expecting an SLA breach to abort a runaway query, leaving the job spinning for 12 hours after sending an SLA email. Fix: configure both `sla` (alerting deadline) and `execution_timeout` (hard task cancellation).
+
+## Practice
+
+Detect micro-batch SLA breaches, verify DAG execution readiness, and configure reliable Airflow scheduling in these exercises:
+
+- <a href={withBase('/problems/sql-122-sla-breach-hour-window-detection/')}>Micro-Batch SLA Threshold Breach Detection</a>: classify streaming-to-batch window volume SLA breaches in DuckDB.
+- <a href={withBase('/problems/py-49-dag-cycle-and-ready-tasks/')}>Detect DAG Cycles and Schedule Ready Tasks</a>: verify upstream readiness and acyclic execution order.
+- <a href={withBase('/labs/02-airflow-retries-backfill-dq/')}>Lab 02: Airflow DAG with Retries, Backfill, and Data Quality Checks</a>: configure interval-safe schedules and quality gates in Airflow.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="orchestration-scheduling-sensors-slas"
+  questions={[
+    {
+      id: 'q1-poke-starvation',
+      prompt: 'Why can launching 20 S3 sensors with mode="poke" on a 16-slot Airflow worker cluster deadlock the entire platform?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'S3 prohibits more than 10 concurrent GET requests.',
+          explanation: 'Object storage scales to thousands of concurrent requests; the bottleneck is local worker slots.',
+        },
+        {
+          label: 'B',
+          text: 'Each poke sensor holds a worker slot while sleeping between checks, leaving zero slots for upstream tasks that produce the files.',
+          explanation: 'Worker slot starvation prevents even the producer tasks from running to satisfy the sensors.',
+        },
+        {
+          label: 'C',
+          text: 'Poke sensors bypass the metadata database completely.',
+          explanation: 'Poke sensors still register task instances in the metadata DB.',
+        },
+        {
+          label: 'D',
+          text: 'Poke sensors delete upstream partitions on timeout.',
+          explanation: 'Sensors only poll readiness and fail on timeout without deleting files.',
+        },
+      ],
+    },
+    {
+      id: 'q2-deferrable-benefit',
+      prompt: 'What advantage does a deferrable async sensor provide over mode="reschedule"?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'It runs inside the downstream SQL database instead of Python.',
+          explanation: 'Deferrable triggers execute inside Airflow Triggerer asyncio loops.',
+        },
+        {
+          label: 'B',
+          text: 'It eliminates the need for timeouts.',
+          explanation: 'Deferrable sensors still honor timeout settings cleanly.',
+        },
+        {
+          label: 'C',
+          text: 'It suspends the task completely off workers and monitors thousands of waits inside lightweight asyncio coroutines on the Triggerer.',
+          explanation: 'Deferring frees worker slots while drastically reducing repeated scheduler state transitions.',
+        },
+        {
+          label: 'D',
+          text: 'It skips failed upstream dependencies automatically.',
+          explanation: 'Deferrable sensors still wait for the target condition or fail on timeout.',
+        },
+      ],
+    },
+    {
+      id: 'q3-dataset-vs-cron',
+      prompt: 'When does Dataset-driven (data-aware) scheduling beat a hardcoded 02:30 AM cron trigger for a downstream reporting DAG?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'When the upstream ingestion DAG has variable runtime and you want downstream models to launch immediately after upstream completion.',
+          explanation: 'Dataset triggers react to actual completion events, avoiding both premature runs and wasted buffer gaps.',
+        },
+        {
+          label: 'B',
+          text: 'When the downstream DAG has no upstream dependencies at all.',
+          explanation: 'Standalone time-based jobs work fine on fixed cron or timetable schedules.',
+        },
+        {
+          label: 'C',
+          text: 'When you want to run tasks every 5 seconds continuously.',
+          explanation: 'Sub-minute continuous processing belongs in a streaming engine rather than batch dataset triggers.',
+        },
+        {
+          label: 'D',
+          text: 'When tasks must execute out of dependency order.',
+          explanation: 'Datasets strictly enforce producer-before-consumer order.',
+        },
+      ],
+    },
+    {
+      id: 'q4-sla-vs-timeout',
+      prompt: 'What happens if you configure sla=timedelta(hours=1) on a task without setting execution_timeout?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'The orchestrator terminates the worker process at minute 60.',
+          explanation: 'Hard termination requires execution_timeout; SLA alone only notifies.',
+        },
+        {
+          label: 'B',
+          text: 'The task retries automatically every minute.',
+          explanation: 'Retry policy is controlled by retries and retry_delay.',
+        },
+        {
+          label: 'C',
+          text: 'Upstream tasks are marked failed.',
+          explanation: 'SLA breaches notify downstream operators without rewriting completed upstream states.',
+        },
+        {
+          label: 'D',
+          text: 'An SLA miss event and alert fire after the deadline, while the running task continues executing until it finishes or hits another limit.',
+          explanation: 'SLAs alert on lateness whereas execution_timeout kills stuck tasks.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (poke mode holds worker slots hostage), 2-C (deferrable Triggerer asyncio monitors waits with zero worker slots),
+    3-A (dataset triggers launch immediately after variable upstream tasks finish), 4-D (SLA records/alerts on lateness without killing the running task).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Apache Airflow Documentation: Deferrable Operators & Triggers',
+      url: 'https://airflow.apache.org/docs/apache-airflow/stable/authoring-and-scheduling/deferring.html',
+      note: 'Architecture guide explaining Triggerer asyncio loops and migrating sensors from poke to deferrable.',
+    },
+    {
+      title: 'Apache Airflow Documentation: Data-Aware Scheduling (Datasets)',
+      url: 'https://airflow.apache.org/docs/apache-airflow/stable/authoring-and-scheduling/datasets.html',
+      note: 'How dataset outlets replace brittle cross-DAG cron offsets with explicit lineage triggers.',
+    },
+    {
+      title: 'Apache Airflow Documentation: Timetables',
+      url: 'https://airflow.apache.org/docs/apache-airflow/stable/authoring-and-scheduling/timetables.html',
+      note: 'Writing custom non-cron calendars for trading days, holidays, and irregular business schedules.',
+    },
+  ]}
+/>

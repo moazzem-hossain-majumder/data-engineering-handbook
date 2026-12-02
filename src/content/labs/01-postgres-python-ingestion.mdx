@@ -1,0 +1,63 @@
+---
+title: 'Lab 01: Postgres Ingestion Pipeline with Python'
+labNumber: 1
+module: ingestion
+difficulty: beginner
+estimatedMinutes: 45
+prerequisites:
+  - python-for-data
+  - databases
+  - batch-vs-incremental-loads
+folder: labs/01-postgres-python-ingestion
+stack:
+  - PostgreSQL 16
+  - Python 3.11
+  - psycopg 3
+  - PyArrow
+  - Docker Compose
+summary: Build an idempotent incremental loader reading NYC Yellow Taxi Parquet slices into PostgreSQL 16 with ON CONFLICT upserts, monotonic watermark checkpoints, and count reconciliation.
+lastReviewed: '2026-12-02'
+---
+
+## Goal
+
+Run an incremental ingestion job locally against a containerized PostgreSQL 16 warehouse table without creating duplicate rows when the same hourly batch or backfill window runs twice.
+
+## Architecture Overview
+
+1. `postgres` (`postgres:16-alpine`) stores two tables: `public.taxi_trips` (keyed by deterministic `trip_key`) and `public.ingest_watermarks` (storing the latest safely committed `pickup_at` timestamp).
+2. `ingestor` reads slices from `public/data/nyc_yellow_taxi.parquet`, filters records using a configurable lookback window beyond the committed watermark, and writes batches inside a single transaction using `INSERT ... ON CONFLICT (trip_key) DO UPDATE`.
+3. A post-load reconciliation query confirms inserted and updated row counts match the filtered batch count before committing the watermark row.
+
+## Workspace Layout
+
+```text
+labs/01-postgres-python-ingestion/
+  README.md
+  docker-compose.yml
+  Dockerfile
+  requirements.txt
+  starter/
+    ingest.py
+  solution/
+    ingest.py
+  tests/
+    test_ingestion.py
+```
+
+## Quick Start Commands
+
+Start PostgreSQL, verify the starter failure mode, run the reference solution twice to verify idempotency, and execute the pytest integration suite:
+
+```bash
+cd labs/01-postgres-python-ingestion
+docker compose up -d postgres
+docker compose run --rm ingestor pytest -q tests/test_ingestion.py
+docker compose down -v
+```
+
+## Acceptance Criteria
+
+- Re-running the same time slice updates existing keys cleanly without inflating `COUNT(*)` in `public.taxi_trips`.
+- An empty slice does not regress or mutate the stored row in `public.ingest_watermarks`.
+- Failed batches roll back cleanly before watermark commit so subsequent retries pick up all missed rows.

@@ -1,0 +1,193 @@
+---
+id: py-41-dlt-nested-json-normalizer
+title: Normalize Nested JSON Orders into Relational dlt Tables
+type: python
+difficulty: advanced
+module: ingestion
+tags:
+  - dlt
+  - normalization
+  - json
+  - ingestion
+prompt: Implement normalize_orders_dlt(orders, load_id) to flatten nested dicts with double underscores and extract child line-item lists into relational tables linked by deterministic _dlt_id and _dlt_parent_id keys.
+starterCode: |
+  import hashlib
+
+
+  def normalize_orders_dlt(
+      orders: list[dict[str, object]],
+      load_id: str,
+  ) -> dict[str, list[dict[str, object]]]:
+      # Flatten nested dicts with "__", split child lists into f"{table}__{key}", and link via _dlt_id / _dlt_parent_id
+      raise NotImplementedError
+hints:
+  - 'Use a recursive helper _normalize_row(table_name, raw_row, parent_id, list_idx) that flattens nested dicts using f"{prefix}__{key}" for scalar columns.'
+  - 'Generate deterministic _dlt_id values with hashlib.sha256(f"{load_id}|{table_name}|{row_seq}".encode("utf-8")).hexdigest()[:16].'
+  - 'When a field value is a list of dicts, recurse into child table f"{table_name}__{key}" passing parent_id=row_dlt_id and list_idx=i; attach _dlt_load_id only to top-level "orders" rows.'
+solution: |
+  import hashlib
+
+
+  def _make_dlt_id(load_id: str, table_name: str, seq_idx: int) -> str:
+      digest = hashlib.sha256(f"{load_id}|{table_name}|{seq_idx}".encode("utf-8")).hexdigest()
+      return digest[:16]
+
+
+  def _flatten_scalars(
+      obj: dict[str, object],
+      prefix: str = "",
+  ) -> tuple[dict[str, object], list[tuple[str, list[object]]]]:
+      scalars: dict[str, object] = {}
+      child_lists: list[tuple[str, list[object]]] = []
+
+      for key, value in obj.items():
+          if not isinstance(key, str) or not key:
+              raise ValueError(f"Invalid field key: {key!r}")
+          full_key = f"{prefix}__{key}" if prefix else key
+
+          if isinstance(value, dict):
+              sub_scalars, sub_lists = _flatten_scalars(value, full_key)
+              scalars.update(sub_scalars)
+              child_lists.extend(sub_lists)
+          elif isinstance(value, list):
+              child_lists.append((full_key, value))
+          else:
+              scalars[full_key] = value
+
+      return scalars, child_lists
+
+
+  def normalize_orders_dlt(
+      orders: list[dict[str, object]],
+      load_id: str,
+  ) -> dict[str, list[dict[str, object]]]:
+      if not isinstance(load_id, str) or not load_id.strip():
+          raise ValueError("load_id must be a non-empty string")
+
+      tables: dict[str, list[dict[str, object]]] = {
+          "orders": [],
+          "orders__items": [],
+      }
+
+      def _process_row(
+          table_name: str,
+          raw_row: dict[str, object],
+          parent_id: str | None,
+          list_idx: int | None,
+      ) -> None:
+          if not isinstance(raw_row, dict):
+              raise ValueError(f"Expected dict row for table {table_name!r}, got {type(raw_row).__name__}")
+
+          rows_list = tables.setdefault(table_name, [])
+          row_seq = len(rows_list)
+          dlt_id = _make_dlt_id(load_id, table_name, row_seq)
+
+          flat_row, child_lists = _flatten_scalars(raw_row)
+          flat_row["_dlt_id"] = dlt_id
+          if parent_id is None:
+              flat_row["_dlt_load_id"] = load_id
+          else:
+              flat_row["_dlt_parent_id"] = parent_id
+              flat_row["_dlt_list_idx"] = list_idx
+
+          rows_list.append(flat_row)
+
+          for rel_key, items in child_lists:
+              child_table = f"{table_name}__{rel_key}"
+              tables.setdefault(child_table, [])
+              for idx, child_item in enumerate(items):
+                  if not isinstance(child_item, dict):
+                      raise ValueError(
+                          f"Child list {rel_key!r} elements must be dicts, got {type(child_item).__name__}"
+                      )
+                  _process_row(child_table, child_item, parent_id=dlt_id, list_idx=idx)
+
+      for order in orders:
+          _process_row("orders", order, parent_id=None, list_idx=None)
+
+      return tables
+tests: |
+  def test_normalizes_nested_orders_and_preserves_dlt_fk_links():
+      orders = [
+          {
+              "order_id": "ord-1",
+              "customer": {"id": "c-10", "geo": {"country": "US"}},
+              "items": [
+                  {"sku": "A1", "qty": 2, "meta": {"gift": False}},
+                  {"sku": "B2", "qty": 1, "meta": {"gift": True}},
+              ],
+          },
+          {
+              "order_id": "ord-2",
+              "customer": {"id": "c-20", "geo": {"country": "CA"}},
+              "items": [],
+          },
+      ]
+      tables = normalize_orders_dlt(orders, load_id="load_20261128")
+      assert set(tables.keys()) == {"orders", "orders__items"}
+      assert len(tables["orders"]) == 2
+      assert len(tables["orders__items"]) == 2
+
+      o1, o2 = tables["orders"]
+      assert o1["customer__id"] == "c-10"
+      assert o1["customer__geo__country"] == "US"
+      assert o1["_dlt_load_id"] == "load_20261128"
+      assert "items" not in o1
+      assert o2["order_id"] == "ord-2"
+
+      i1, i2 = tables["orders__items"]
+      assert i1["sku"] == "A1"
+      assert i1["meta__gift"] is False
+      assert i1["_dlt_parent_id"] == o1["_dlt_id"]
+      assert i1["_dlt_list_idx"] == 0
+      assert i2["_dlt_parent_id"] == o1["_dlt_id"]
+      assert i2["_dlt_list_idx"] == 1
+      assert len({o1["_dlt_id"], o2["_dlt_id"], i1["_dlt_id"], i2["_dlt_id"]}) == 4
+
+      # Deterministic across repeated runs
+      assert normalize_orders_dlt(orders, load_id="load_20261128") == tables
+
+
+  def test_multi_level_nested_lists_and_validation_errors():
+      orders = [
+          {
+              "order_id": "ord-9",
+              "items": [
+                  {
+                      "sku": "X9",
+                      "taxes": [{"code": "VAT", "amount": 3.5}],
+                  }
+              ],
+          }
+      ]
+      tables = normalize_orders_dlt(orders, load_id="l1")
+      assert len(tables["orders__items__taxes"]) == 1
+      tax_row = tables["orders__items__taxes"][0]
+      assert tax_row["code"] == "VAT"
+      assert tax_row["_dlt_parent_id"] == tables["orders__items"][0]["_dlt_id"]
+      assert tax_row["_dlt_list_idx"] == 0
+
+      for bad_orders, bad_load in [
+          ([], "   "),
+          ([{"order_id": "o1", "items": ["bad_scalar"]}], "l1"),
+      ]:
+          raised = False
+          try:
+              normalize_orders_dlt(bad_orders, bad_load)
+          except ValueError:
+              raised = True
+          assert raised
+explanation: Recursive schema normalization flattens nested objects into column paths and splits variable-length JSON arrays into relational child tables linked by synthetic _dlt_id and _dlt_parent_id keys.
+---
+
+Implement `normalize_orders_dlt(orders: list[dict[str, object]], load_id: str) -> dict[str, list[dict[str, object]]]`.
+
+Requirements:
+
+- Raise `ValueError` if `load_id` is blank, an order element is not a `dict`, or a nested list contains a non-`dict` element.
+- Always initialize `"orders"` and `"orders__items"` keys in the returned dictionary (even when `orders` or `"items"` is empty).
+- Flatten nested `dict` fields at any depth using `"__"` separators (for example `customer.geo.country` becomes `"customer__geo__country"`).
+- Extract every nested `list` of `dict`s into a child table named `f"{parent_table}__{field_path}"`, omitting the raw list key from the parent row.
+- Assign each normalized row a deterministic, unique string `"_dlt_id"`.
+  - Top-level `"orders"` rows must also include `"_dlt_load_id": load_id`.
+  - Child rows must include `"_dlt_parent_id"` matching their parent row's `"_dlt_id"` and zero-based integer `"_dlt_list_idx"`.

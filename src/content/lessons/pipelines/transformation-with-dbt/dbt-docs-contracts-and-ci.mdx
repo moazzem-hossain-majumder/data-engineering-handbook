@@ -1,0 +1,332 @@
+---
+title: dbt Docs, Model Contracts, and Slim CI
+description: Enforce breaking-change protection with dbt model contracts and versions, generate searchable lineage docs, and cut PR build costs with state:modified+ slim CI deferral.
+track: pipelines
+module: transformation-with-dbt
+moduleNumber: 10
+order: 7
+difficulty: advanced
+estimatedMinutes: 20
+prerequisites:
+  - schema-and-singular-tests
+  - jinja-macros-and-packages
+tags:
+  - dbt
+  - contracts
+  - model-versions
+  - slim-ci
+  - docs
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+An engineer alters `fct_retail_orders` in a pull request, casting `total` from `DOUBLE` to `VARCHAR` (by formatting `'$'` in SQL) and renaming `customer_id` to `account_id`. The PR merges cleanly because no dbt test noticed the silent column type shift, and three downstream finance pipelines crash in production overnight. Worse, the company's CI job rebuilds all 400 models from scratch on every pull request, burning 45 minutes of warehouse compute per commit! Combining **enforced model contracts**, **model versions**, **dbt Docs**, and **`state:modified+` slim CI** turns PRs into fast, contract-verified releases.
+
+## Core idea
+
+Four production governance primitives harden a growing dbt project:
+
+1. **Enforced Model Contracts (`contract: {enforced: true}`):** Unlike regular dbt `data_tests` that run _after_ building a table, a model contract compiles explicit column names and `data_type` assertions directly into the warehouse `CREATE TABLE` DDL _before_ inserting a single row. If a SQL edit accidentally renames a column, drops a field, or shifts an integer into a string, the build fails immediately before corrupting downstream consumers.
+2. **Model Versions (`v1`, `v2`):** When a breaking schema change is intentional, declare `versions: [{v: 1}, {v: 2}]` with `latest_version: 2` and a `deprecation_date` on `v1`. Downstream `ref('fct_retail_orders', v=1)` consumers keep running smoothly during migration windows while new models adopt `v2`.
+
+```yaml
+models:
+  - name: fct_retail_orders
+    latest_version: 2
+    config:
+      contract:
+        enforced: true
+    columns:
+      - name: invoice_id
+        data_type: bigint
+        constraints:
+          - type: not_null
+      - name: customer_id
+        data_type: bigint
+      - name: total
+        data_type: double
+    versions:
+      - v: 1
+        deprecation_date: 2027-03-01
+      - v: 2
+```
+
+3. **dbt Docs (`dbt docs generate`):** Compiles `manifest.json` and `catalog.json` (actual warehouse column types and row stats) into a searchable lineage explorer displaying model descriptions, column notes, tests, and BI exposures.
+4. **Slim CI (`state:modified+ --defer --state prod_artifacts/`):** Storing the latest production `manifest.json` lets PR CI compare SHA-256 compiled SQL hashes, configs, and dependencies against production:
+   - `state:modified+` builds **only** modified or newly added models plus their downstream descendants (`dim_zones` stays untouched if `stg_orders` changed!).
+   - `--defer` resolves unmodified upstream `ref()` calls directly against existing **production tables** instead of rebuilding the entire upstream warehouse in an ephemeral PR schema.
+
+```mermaid
+flowchart LR
+  Prod["Production manifest.json"] -->|"Compare compiled SHA-256 & deps"| Diff["Slim CI (state:modified+ --defer)"]
+  PR["PR Code Changes"] --> Diff
+  Diff -->|"Build only changed + downstream"| Run["PR Schema (Contract Enforced DDL)"]
+  Unmod["Unmodified Upstream Tables"] -->|"--defer reads prod directly"| Run
+```
+
+## Worked example
+
+First, run a contract verification audit in DuckDB over `retail_orders`, simulating what dbt's DDL `contract: {enforced: true}` guarantees for `fct_retail_orders_v2` (strict non-null keys and numeric non-negative totals):
+
+```sql
+WITH contract_audit AS (
+  SELECT
+    COUNT(*) AS total_rows,
+    COUNT(*) FILTER (WHERE customer_id IS NULL) AS null_customer_id,
+    COUNT(*) FILTER (WHERE invoice_at IS NULL) AS null_invoice_at,
+    COUNT(*) FILTER (WHERE total IS NULL OR total < 0) AS invalid_total
+  FROM retail_orders
+)
+SELECT
+  'fct_retail_orders_v2' AS model_version,
+  total_rows,
+  null_customer_id + null_invoice_at + invalid_total AS contract_violations,
+  CASE
+    WHEN null_customer_id + null_invoice_at + invalid_total = 0
+    THEN 'CONTRACT_ENFORCED'
+    ELSE 'CONTRACT_BROKEN'
+  END AS status
+FROM contract_audit;
+```
+
+DuckDB output:
+
+```text
+model_version        | total_rows | contract_violations | status
+---------------------+------------+---------------------+------------------
+fct_retail_orders_v2 |        412 |                   0 | CONTRACT_ENFORCED
+```
+
+All `412` rows satisfy the v2 contract (`0` violations).
+
+Second, implement dbt's **Slim CI manifest diff (`state:modified+`)** in pure Python. Compare SHA-256 signatures of `compiled_sql` plus `depends_on` between `prod` and `pr` manifests, propagate downstream impact across DAG edges, and emit the exact topological execution plan while skipping untouched branches (`dim_zones`):
+
+```python
+import hashlib
+import heapq
+
+
+def sig(sql: str, deps: list[str]) -> tuple[str, tuple[str, ...]]:
+    return (hashlib.sha256(sql.strip().encode()).hexdigest()[:10], tuple(sorted(deps)))
+
+
+prod = {
+    "stg_orders": sig("SELECT id, total FROM raw.orders", []),
+    "int_orders": sig("SELECT id, total * 1.0 AS total FROM stg_orders", ["stg_orders"]),
+    "mart_rev": sig("SELECT SUM(total) FROM int_orders", ["int_orders"]),
+    "dim_zones": sig("SELECT id, zone FROM raw.zones", []),
+}
+pr = {
+    "stg_orders": sig("SELECT id, COALESCE(total, 0) AS total FROM raw.orders", []),
+    "int_orders": sig("SELECT id, total * 1.0 AS total FROM stg_orders", ["stg_orders"]),
+    "mart_rev": sig("SELECT SUM(total) FROM int_orders", ["int_orders"]),
+    "dim_zones": sig("SELECT id, zone FROM raw.zones", []),
+}
+
+children = {m: [] for m in pr}
+in_deg = {m: len(deps) for m, (_, deps) in pr.items()}
+for m, (_, deps) in pr.items():
+    for d in deps:
+        children[d].append(m)
+
+heap = [m for m, d in in_deg.items() if d == 0]
+heapq.heapify(heap)
+topo = []
+while heap:
+    cur = heapq.heappop(heap)
+    topo.append(cur)
+    for c in children[cur]:
+        in_deg[c] -= 1
+        if in_deg[c] == 0:
+            heapq.heappush(heap, c)
+
+modified = {m for m in pr if m not in prod or pr[m] != prod[m]}
+impacted = set(modified)
+stack = list(modified)
+while stack:
+    for c in children[stack.pop()]:
+        if c not in impacted:
+            impacted.add(c)
+            stack.append(c)
+
+plan = [m for m in topo if m in impacted]
+print("modified:", sorted(modified))
+print("state:modified+:", plan)
+```
+
+Python output:
+
+```text
+modified: ['stg_orders']
+state:modified+: ['stg_orders', 'int_orders', 'mart_rev']
+```
+
+Only `stg_orders` changed, so Slim CI runs `stg_orders -> int_orders -> mart_rev` in topological order while completely skipping `dim_zones`.
+
+## Common mistakes
+
+- **Running Slim CI without storing `prod/manifest.json` cleanly after every main-branch deploy:** Symptom: `--state` compares PR commits against a 3-week-old production manifest, triggering unnecessary rebuilds of already-deployed models or missing recent upstream changes. Fix: upload `target/manifest.json` as an artifact at the end of every production `main` run before any PR CI job pulls it.
+- **Omitting `--defer` (or `--favor-state`) when running `dbt build -s state:modified+` in an empty PR schema:** Symptom: `int_orders` succeeds if `stg_orders` ran, yet if `mart_rev` joins an unmodified `dim_zones` model that wasn't built into the new empty PR schema, SQL fails with `relation "pr_schema.dim_zones" does not exist`! Fix: pair `state:modified+` with `--defer --state prod_artifacts/` so unmodified upstream `ref()` targets resolve directly to production tables.
+- **Breaking downstream consumers in place instead of creating a new model version (`v2`):** Symptom: renaming or re-typing a column on an established mart breaks external BI workbooks or cross-team dbt projects on deploy day. Fix: enforce `contract: {enforced: true}` on public marts and add `v2` alongside a clear `deprecation_date` on `v1`.
+- **Enabling `contract: {enforced: true}` on `ephemeral` models:** Symptom: dbt raises an error because ephemeral CTEs create no physical warehouse table or view to enforce schema constraints against. Fix: enforce contracts on `table`, `incremental`, or `view` public models (especially versioned marts).
+
+## Practice
+
+Implement Slim CI manifest diffing, topological graph selection, and full contract-verified dbt workflows locally:
+
+- <a href={withBase('/problems/py-43-dbt-jinja-manifest-stale-models/')}>Compute dbt Slim CI state:modified+ Stale Model Impact</a>: diff production and PR manifest hashes, dependencies, and
+  materializations cleanly.
+- <a href={withBase('/problems/py-42-dbt-dag-topological-selector/')}>Resolve dbt Graph Selectors in Topological Order</a>: compute deterministic execution order across selected subgraphs.
+- <a href={withBase('/labs/03-dbt-duckdb-warehouse/')}>Lab 03: End-to-End dbt Core and DuckDB Warehouse</a>: generate `dbt docs`, inspect `target/manifest.json`, and run contracted mart models
+  locally.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="dbt-docs-contracts-ci"
+  questions={[
+    {
+      id: 'q1-contract-timing',
+      prompt: 'How does an enforced dbt model contract (contract: {enforced: true}) differ from standard YAML data_tests like not_null?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Model contracts only run manually during dbt docs generate.',
+          explanation: 'Contracts enforce column names, data types, and constraints during dbt run/build.',
+        },
+        {
+          label: 'B',
+          text: 'Model contracts validate column names and warehouse data_type DDL before building or populating the target table, preventing silent type shifts.',
+          explanation: 'Standard data_tests run after build; contracts fail at DDL creation time if SQL output drifts from declared types.',
+        },
+        {
+          label: 'C',
+          text: 'Model contracts automatically cast strings to integers silently.',
+          explanation: 'Contracts reject unexpected type mismatches rather than guessing silent casts.',
+        },
+        {
+          label: 'D',
+          text: 'Model contracts disable ref() lineage.',
+          explanation: 'Lineage works identically with contracted models.',
+        },
+      ],
+    },
+    {
+      id: 'q2-defer-role',
+      prompt: 'Why must dbt build --select state:modified+ in an isolated PR schema usually include --defer --state prod_artifacts/?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Without --defer, dbt deletes production tables.',
+          explanation: 'PR builds never delete production schemas; they fail on missing unmodified upstream tables.',
+        },
+        {
+          label: 'B',
+          text: '--defer skips running tests on modified models.',
+          explanation: 'Modified models and their downstream dependents still build and test normally.',
+        },
+        {
+          label: 'C',
+          text: 'Without --defer, modified models referencing unmodified parents fail because those unmodified tables do not exist in the empty PR schema.',
+          explanation: 'Deferral resolves unmodified ref() edges to production relations so CI builds only the changed subgraph.',
+        },
+        {
+          label: 'D',
+          text: '--defer converts all models into views.',
+          explanation: 'Materializations stay as configured in the project.',
+        },
+      ],
+    },
+    {
+      id: 'q3-model-versions',
+      prompt: 'When should a team introduce v2 of a contracted mart model using dbt model versions?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'When making an intentional breaking change (removing a column, changing grain, or altering data types) while giving consumers migration time via v1 deprecation_date.',
+          explanation: 'Versioning lets v1 and v2 coexist safely until all downstream dashboards migrate.',
+        },
+        {
+          label: 'B',
+          text: 'Whenever fixing a typo in a SQL comment.',
+          explanation: 'Non-breaking logic or comment edits do not warrant a new public model version.',
+        },
+        {
+          label: 'C',
+          text: 'For internal ephemeral helper CTEs.',
+          explanation: 'Versioning is designed for public contracted marts, not internal ephemeral helpers.',
+        },
+        {
+          label: 'D',
+          text: 'Instead of using Git branches.',
+          explanation: 'Model versions manage schema evolution for consumers, complementing Git version control.',
+        },
+      ],
+    },
+    {
+      id: 'q4-docs-catalog',
+      prompt: 'What additional metadata does catalog.json supply alongside manifest.json when running dbt docs generate?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Git commit author emails.',
+          explanation: 'Git metadata is outside catalog.json.',
+        },
+        {
+          label: 'B',
+          text: 'Database user passwords.',
+          explanation: 'Credentials are never written into dbt Docs artifacts.',
+        },
+        {
+          label: 'C',
+          text: 'Raw Jinja macro source files only.',
+          explanation: 'Macro and model definitions live in manifest.json.',
+        },
+        {
+          label: 'D',
+          text: 'Observed warehouse table schemas, physical column types, and table statistics queried from INFORMATION_SCHEMA.',
+          explanation: 'Combining manifest.json (code/DAG) and catalog.json (actual warehouse metadata) powers full dbt Docs exploration.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (contracts enforce column names and data types at build DDL time), 2-C (--defer resolves unmodified refs to
+    production tables in empty PR schemas), 3-A (model versions support safe breaking migrations), 4-D (catalog.json adds live warehouse column types and stats to docs).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'dbt Labs: Model Contracts',
+      url: 'https://docs.getdbt.com/docs/mesh/govern/model-contracts',
+      note: 'Enforcing column names, data types, and warehouse constraints across public marts.',
+    },
+    {
+      title: 'dbt Labs: Model Versions',
+      url: 'https://docs.getdbt.com/docs/mesh/govern/model-versions',
+      note: 'Managing v1/v2 migrations, latest_version pointers, and deprecation windows.',
+    },
+    {
+      title: 'dbt Labs: Continuous Integration & Slim CI (state:modified+)',
+      url: 'https://docs.getdbt.com/docs/deploy/continuous-integration',
+      note: 'Setting up artifact deferral and state:modified+ PR checks for fast, low-cost CI.',
+    },
+  ]}
+/>

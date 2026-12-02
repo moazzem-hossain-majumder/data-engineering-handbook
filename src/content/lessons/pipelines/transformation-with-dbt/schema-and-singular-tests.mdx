@@ -1,0 +1,320 @@
+---
+title: Schema and Singular Tests
+description: Guard dbt models against duplicates, nulls, broken foreign keys, and business reconciliation errors using generic YAML tests, singular SQL tests, warn vs error thresholds, and --store-failures.
+track: pipelines
+module: transformation-with-dbt
+moduleNumber: 10
+order: 5
+difficulty: intermediate
+estimatedMinutes: 20
+prerequisites:
+  - sources-refs-and-exposures
+tags:
+  - dbt
+  - testing
+  - data-tests
+  - singular-tests
+  - store-failures
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+A clean SQL build finishes green at 06:00 AM, yet a silent 1-to-many join duplication in `int_customer_orders` inflated daily revenue by 2x, and 11 new `telco_customer_churn` subscribers arrived with `NULL total_charges`. Without automated assertions wired directly into the DAG, analysts discover broken joins only after executives screenshot bad charts in Slack. Using `dbt test` (or `dbt build`, which tests each model immediately before building downstream dependents) halts corrupted data before it reaches BI marts while routing non-blocking anomalies to warnings.
+
+## Core idea
+
+Every dbt data test is a SQL `SELECT` query following one simple inverted contract: **returning 0 rows means PASS; returning 1 or more rows means FAIL** (each returned row represents a failing record). dbt provides two complementary test layers:
+
+1. **Generic (Schema) Tests in YAML:** Reusable parameterized macros configured directly inside `models/*/_models.yml`:
+   - `unique`: guarantees zero duplicate primary keys (`GROUP BY col HAVING COUNT(*) > 1`).
+   - `not_null`: catches missing mandatory identifiers or metrics.
+   - `accepted_values`: verifies categorical domains (`['Month-to-month', 'One year', 'Two year']`).
+   - `relationships`: validates foreign-key referential integrity against a parent model (`ref('dim_customers')`).
+2. **Singular SQL Tests (`tests/*.sql`):** Custom business-rule queries written as standalone SQL files (for instance, asserting that every invoice's header `total` equals the sum of its `retail_order_items` line items within `$0.01`, or that `dropoff_at >= pickup_at`).
+
+```yaml
+models:
+  - name: fct_retail_orders
+    columns:
+      - name: invoice_id
+        data_tests:
+          - unique
+          - not_null
+      - name: customer_id
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('dim_customers')
+                field: customer_id
+      - name: total_charges
+        data_tests:
+          - not_null:
+              config:
+                severity: warn
+                warn_if: '>0'
+                error_if: '>50'
+                store_failures: true
+```
+
+**Severity routing and `--store-failures`:** Not every anomaly should page on-call and block executive dashboards. Setting `severity: warn` (or `warn_if: '>0'`, `error_if: '>50'`) lets minor known edge cases log alerts while hard integrity checks (`unique`, invoice balance reconciliation) fail loudly with `severity: error`. Passing `dbt test --store-failures` materializes failing rows into an audit table (`dbt_test__audit.*`) so engineers can inspect exact broken IDs immediately without re-writing debugging queries.
+
+```mermaid
+flowchart LR
+  Build["dbt build"] -->|"Run model SQL"| Model["Build stg_ / fct_ Table"]
+  Model -->|"Execute YAML & Singular Tests"| Count{"Failing Row Count?"}
+  Count -->|"0 rows"| Pass["PASS (Proceed downstream)"]
+  Count -->|"Between warn_if & error_if"| Warn["WARN (Alert + Continue)"]
+  Count -->|"> error_if"| Err["ERROR (Halt downstream DAG + --store-failures)"]
+```
+
+## Worked example
+
+First, run a combined dbt test audit across `nyc_yellow_taxi`, `telco_customer_churn`, and `retail_orders` + `retail_order_items` in DuckDB. In dbt, each underlying singular test selects failing rows; wrapping those checks into an audit summary reveals real anomalies present in our datasets:
+
+```sql
+SELECT
+  'test_taxi_negative_duration' AS test_name,
+  COUNT(*) AS failing_rows,
+  CASE WHEN COUNT(*) > 0 THEN 'FAIL' ELSE 'PASS' END AS status
+FROM nyc_yellow_taxi
+WHERE dropoff_at < pickup_at
+UNION ALL
+SELECT
+  'test_taxi_non_positive_total' AS test_name,
+  COUNT(*) AS failing_rows,
+  CASE WHEN COUNT(*) > 0 THEN 'FAIL' ELSE 'PASS' END AS status
+FROM nyc_yellow_taxi
+WHERE total_amount <= 0
+UNION ALL
+SELECT
+  'test_telco_null_total_charges' AS test_name,
+  COUNT(*) AS failing_rows,
+  CASE WHEN COUNT(*) > 15 THEN 'FAIL' WHEN COUNT(*) > 0 THEN 'WARN' ELSE 'PASS' END AS status
+FROM telco_customer_churn
+WHERE total_charges IS NULL
+UNION ALL
+SELECT
+  'test_retail_invoice_reconciliation' AS test_name,
+  COUNT(*) AS failing_rows,
+  CASE WHEN COUNT(*) > 0 THEN 'FAIL' ELSE 'PASS' END AS status
+FROM (
+  SELECT o.invoice_id
+  FROM retail_orders o
+  LEFT JOIN (
+    SELECT invoice_id, ROUND(SUM(unit_price * quantity), 2) AS items_sum
+    FROM retail_order_items
+    GROUP BY invoice_id
+  ) i ON o.invoice_id = i.invoice_id
+  WHERE ABS(ROUND(o.total, 2) - COALESCE(i.items_sum, 0)) > 0.01
+);
+```
+
+DuckDB output:
+
+```text
+test_name                          | failing_rows | status
+-----------------------------------+--------------+-------
+test_taxi_negative_duration        |            1 | FAIL
+test_taxi_non_positive_total       |            5 | FAIL
+test_telco_null_total_charges      |           11 | WARN
+test_retail_invoice_reconciliation |            0 | PASS
+```
+
+Notice four concrete production findings:
+
+- `test_taxi_negative_duration` catches `1` inverted-clock taxi trip (`dropoff_at < pickup_at`), and `test_taxi_non_positive_total` catches `5` zero/negative fare rows.
+- `test_telco_null_total_charges` finds the `11` zero-tenure subscribers and classifies them as `WARN` under `warn_if: '>0'`, `error_if: '>15'`.
+- `test_retail_invoice_reconciliation` confirms `0` discrepancies (`PASS`) across all `412` retail invoices.
+
+Second, implement dbt's severity evaluator (`PASS`, `WARN`, `ERROR`) in pure Python:
+
+```python
+def evaluate_test(name: str, failing_rows: int, warn_if: str = ">0", error_if: str = ">15") -> str:
+    err_thresh = int(error_if[1:])
+    warn_thresh = int(warn_if[1:])
+    if failing_rows > err_thresh:
+        status = "ERROR"
+    elif failing_rows > warn_thresh:
+        status = "WARN"
+    else:
+        status = "PASS"
+    return f"{name}: failing={failing_rows} status={status}"
+
+
+for name, cnt in [("not_null_order_id", 0), ("telco_total_charges", 11), ("taxi_bad_fares", 25)]:
+    print(evaluate_test(name, cnt, warn_if=">0", error_if=">15"))
+```
+
+Python output:
+
+```text
+not_null_order_id: failing=0 status=PASS
+telco_total_charges: failing=11 status=WARN
+taxi_bad_fares: failing=25 status=ERROR
+```
+
+## Common mistakes
+
+- **Running `dbt run` followed by `dbt test` instead of `dbt build`:** Symptom: when `stg_orders` fails a `unique` test, `dbt run` has already materialized broken downstream marts (`fct_revenue`) into production schemas before `dbt test` runs at the end! Fix: run `dbt build` in production so upstream test failures halt downstream mart execution immediately.
+- **Writing a singular SQL test that returns `COUNT(*)` instead of failing rows:** Symptom: a singular test containing `SELECT COUNT(*) FROM orders WHERE total < 0` returns 1 row containing `0`, which dbt interprets as **1 failing row (`FAIL`)** even when zero bad orders exist! Fix: return the actual failing rows (`SELECT invoice_id FROM ... WHERE total < 0`), or ensure `COUNT(*)` sits in `HAVING COUNT(*) > 0`.
+- **Testing `unique` and `not_null` on raw staging views instead of deduplicated Silver/mart tables (or skipping `relationships`):** Symptom: testing `unique` on raw append-only ingestion fails constantly on valid retry duplicates, while omitting tests on final marts lets join fan-outs ship undetected. Fix: assert freshness on raw sources, cleanliness on staging, and strict `unique`/`not_null`/reconciliation invariants on marts.
+- **Enabling `store_failures: true` globally on PII columns without schema restrictions:** Symptom: failing rows containing customer emails or SSNs get written into a broad `dbt_test__audit` schema readable by every analyst. Fix: apply `--store-failures` selectively to non-PII tables or restrict audit schema access via warehouse RBAC.
+
+## Practice
+
+Author a singular invoice reconciliation test in DuckDB and practice running `dbt build` and `--store-failures` locally:
+
+- <a href={withBase('/problems/sql-112-dbt-singular-test-invoice-reconciliation/')}>Write a dbt Singular Test for Invoice Line Reconciliation</a>: detect header-to-line-item dollar mismatches in
+  `retail_orders`.
+- <a href={withBase('/labs/03-dbt-duckdb-warehouse/')}>Lab 03: End-to-End dbt Core and DuckDB Warehouse</a>: run `dbt build`, test `warn` vs `error` configs, and inspect `--store-failures` tables.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="dbt-schema-singular-tests"
+  questions={[
+    {
+      id: 'q1-count-star-trap',
+      prompt: 'Why does a dbt singular test file containing SELECT COUNT(*) AS bad_rows FROM orders WHERE total < 0 fail even when zero negative orders exist?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'dbt forbids COUNT(*) inside tests/.',
+          explanation: 'COUNT(*) is valid SQL, yet dbt grades tests strictly by the number of returned rows.',
+        },
+        {
+          label: 'B',
+          text: 'A query returning 1 row containing the number 0 has 1 output row, and dbt treats any non-zero returned row count as a test failure.',
+          explanation: 'Singular tests must return the actual failing rows (0 rows = PASS) rather than an aggregate count row.',
+        },
+        {
+          label: 'C',
+          text: 'DuckDB converts 0 into NULL.',
+          explanation: 'COUNT(*) returns integer 0, which still occupies one result row.',
+        },
+        {
+          label: 'D',
+          text: 'Singular tests require a YAML primary key.',
+          explanation: 'Singular tests are plain .sql files under tests/ needing no YAML header.',
+        },
+      ],
+    },
+    {
+      id: 'q2-dbt-build-vs-run',
+      prompt: 'Why is dbt build safer in production than running dbt run followed by dbt test?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'dbt build skips all tests to run faster.',
+          explanation: 'dbt build executes both models and tests interleaved in DAG order.',
+        },
+        {
+          label: 'B',
+          text: 'dbt run ignores ref() edges.',
+          explanation: 'dbt run respects ref() edges, though it does not run tests in between models.',
+        },
+        {
+          label: 'C',
+          text: 'dbt build executes tests on each node right after building it and blocks downstream dependents from running if an upstream test errors.',
+          explanation: 'Interleaving runs and tests stops bad staging or intermediate outputs from corrupting final BI marts.',
+        },
+        {
+          label: 'D',
+          text: 'dbt build deletes failed rows automatically.',
+          explanation: 'Tests detect and halt failures without mutating model data.',
+        },
+      ],
+    },
+    {
+      id: 'q3-warn-vs-error',
+      prompt: 'When should you configure severity: warn (or error_if threshold) instead of immediate severity: error on a dbt test?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'For known low-impact upstream quirks (such as a handful of zero-tenure missing values) where you want alerts without blocking downstream SLAs until counts exceed error_if.',
+          explanation: 'Thresholded severity avoids alert fatigue while still halting catastrophic spikes.',
+        },
+        {
+          label: 'B',
+          text: 'When a mart primary key unique test fails with duplicate rows.',
+          explanation: 'Primary key uniqueness violations indicate broken grain or joins and should always fail loudly.',
+        },
+        {
+          label: 'C',
+          text: 'Whenever you want --store-failures to drop the table.',
+          explanation: '--store-failures records failing rows independently of warn/error.',
+        },
+        {
+          label: 'D',
+          text: 'To bypass SQL syntax validation.',
+          explanation: 'SQL syntax must always be valid.',
+        },
+      ],
+    },
+    {
+      id: 'q4-store-failures',
+      prompt: 'What does passing --store-failures to dbt test do when a test fails?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Deletes failing rows from the production model.',
+          explanation: 'dbt tests never mutate source or target model rows.',
+        },
+        {
+          label: 'B',
+          text: 'Uploads failing rows to GitHub Issues.',
+          explanation: 'Failing records remain inside your warehouse audit schema.',
+        },
+        {
+          label: 'C',
+          text: 'Converts singular tests into generic YAML tests.',
+          explanation: 'Test definitions remain unchanged.',
+        },
+        {
+          label: 'D',
+          text: 'Persists the exact failing rows returned by the test query into an audit table in the warehouse so engineers can inspect failing IDs immediately.',
+          explanation: 'Storing failures speeds up root-cause debugging without manually reconstructing test queries.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (dbt tests expect 0 rows for PASS; COUNT(*) returns 1 row), 2-C (dbt build stops downstream models on upstream test
+    errors), 3-A (warn + error_if protects SLAs from minor quirks while catching spikes), 4-D (--store-failures writes failing rows into warehouse audit tables).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'dbt Labs: Data Tests (Generic & Singular)',
+      url: 'https://docs.getdbt.com/docs/build/data-tests',
+      note: 'Complete guide to YAML generic tests, custom singular SQL tests, severity thresholds, and store_failures.',
+    },
+    {
+      title: 'dbt Labs: About dbt build',
+      url: 'https://docs.getdbt.com/reference/commands/build',
+      note: 'How dbt build interleaves models, seeds, snapshots, and tests cleanly along the DAG.',
+    },
+    {
+      title: 'dbt-labs/dbt-expectations',
+      url: 'https://github.com/metaplane/dbt-expectations',
+      note: 'Community test package extending generic schema tests with range, regex, and row-count assertions.',
+    },
+  ]}
+/>
