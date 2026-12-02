@@ -1,0 +1,87 @@
+---
+id: sql-147-reverse-etl-crm-churn-delta-batch
+title: Reverse ETL High-Risk Retention Sync Batch
+type: sql
+difficulty: intermediate
+module: serving-and-analytics-engineering
+tags:
+  - reverse-etl
+  - crm-sync
+  - activation
+  - telco
+datasets:
+  - telco_customer_churn
+prompt: "Select a targeted Reverse ETL outbound sync batch from telco_customer_churn for active high-risk subscribers (WHERE NOT churned AND contract_type = 'Month-to-month' AND internet_service = 'Fiber optic' AND monthly_charges >= 95.0 AND tenure_months <= 12). Compute churn_risk_score = ROUND(monthly_charges / 10.0 + (12 - tenure_months) * 0.5, 2), crm_segment ('IMMEDIATE_SAVE' when tenure_months <= 3 else 'PROACTIVE_OUTREACH'), and sync_action ('UPSERT'). Return customer_id, tenure_months, monthly_charges, paperless_billing, payment_method, churn_risk_score, crm_segment, and sync_action, ordered by churn_risk_score DESC, customer_id ASC."
+starterCode: |
+  SELECT
+    customer_id,
+    tenure_months,
+    monthly_charges,
+    paperless_billing,
+    payment_method
+  FROM telco_customer_churn
+  WHERE NOT churned
+    AND contract_type = 'Month-to-month'
+    AND internet_service = 'Fiber optic'
+    AND monthly_charges >= 95.0
+    AND tenure_months <= 12
+  -- Add churn_risk_score, crm_segment, and sync_action
+  ORDER BY customer_id ASC;
+hints:
+  - 'Keep all five filter predicates exact: NOT churned, Month-to-month, Fiber optic, monthly_charges >= 95.0, and tenure_months <= 12.'
+  - 'Compute ROUND(monthly_charges / 10.0 + (12 - tenure_months) * 0.5, 2) AS churn_risk_score.'
+  - "Map crm_segment ('IMMEDIATE_SAVE' when tenure_months <= 3 else 'PROACTIVE_OUTREACH'), constant 'UPSERT' AS sync_action, and order by churn_risk_score DESC, customer_id ASC."
+expectedQuery: |
+  SELECT
+    customer_id,
+    tenure_months,
+    monthly_charges,
+    paperless_billing,
+    payment_method,
+    ROUND(monthly_charges / 10.0 + (12 - tenure_months) * 0.5, 2) AS churn_risk_score,
+    CASE
+      WHEN tenure_months <= 3 THEN 'IMMEDIATE_SAVE'
+      ELSE 'PROACTIVE_OUTREACH'
+    END AS crm_segment,
+    'UPSERT' AS sync_action
+  FROM telco_customer_churn
+  WHERE NOT churned
+    AND contract_type = 'Month-to-month'
+    AND internet_service = 'Fiber optic'
+    AND monthly_charges >= 95.0
+    AND tenure_months <= 12
+  ORDER BY churn_risk_score DESC, customer_id ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    customer_id,
+    tenure_months,
+    monthly_charges,
+    paperless_billing,
+    payment_method,
+    ROUND(monthly_charges / 10.0 + (12 - tenure_months) * 0.5, 2) AS churn_risk_score,
+    CASE
+      WHEN tenure_months <= 3 THEN 'IMMEDIATE_SAVE'
+      ELSE 'PROACTIVE_OUTREACH'
+    END AS crm_segment,
+    'UPSERT' AS sync_action
+  FROM telco_customer_churn
+  WHERE NOT churned
+    AND contract_type = 'Month-to-month'
+    AND internet_service = 'Fiber optic'
+    AND monthly_charges >= 95.0
+    AND tenure_months <= 12
+  ORDER BY churn_risk_score DESC, customer_id ASC;
+explanation: Reverse ETL models materialize compact, scored CRM upsert batches targeting active high-value subscribers with elevated early-tenure churn risk rather than syncing whole warehouse tables.
+---
+
+**Reverse ETL** tools (Census, Hightouch) query curated warehouse segments and push scored payloads into CRM tools like Salesforce or HubSpot via idempotent upserts.
+
+Filter `telco_customer_churn` to active (`NOT churned`) subscribers on `'Month-to-month'` contracts with `'Fiber optic'` internet, `monthly_charges >= 95.0`, and `tenure_months <= 12`. Return:
+
+- `customer_id`, `tenure_months`, `monthly_charges`, `paperless_billing`, `payment_method`
+- `churn_risk_score`: `ROUND(monthly_charges / 10.0 + (12 - tenure_months) * 0.5, 2)`
+- `crm_segment`: `'IMMEDIATE_SAVE'` (`tenure_months <= 3`) or `'PROACTIVE_OUTREACH'`
+- `sync_action`: `'UPSERT'`
+
+Order by `churn_risk_score DESC, customer_id ASC`.

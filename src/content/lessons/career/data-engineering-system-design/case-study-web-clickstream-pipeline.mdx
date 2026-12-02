@@ -1,0 +1,300 @@
+---
+title: Case Study Web Clickstream Pipeline
+description: Design an end-to-end web clickstream architecture handling 50k+ events/sec with bot filtering, stateful sessionization, OLAP funnel serving, and Iceberg retention.
+track: career
+module: data-engineering-system-design
+moduleNumber: 19
+order: 3
+difficulty: advanced
+estimatedMinutes: 30
+prerequisites:
+  - requirements-slas-and-back-of-envelope-sizing
+  - batch-streaming-lambda-and-kappa-tradeoffs
+  - sessionization-patterns
+tags:
+  - case-study
+  - clickstream
+  - sessionization
+  - kafka
+  - olap
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Web and mobile clickstream telemetry (`page_view`, `add_to_cart`, `checkout_submit`) is the canonical high-volume append-only data engineering system design problem. Traffic bursts 5x during product launches, 20% to 40% of raw hits come from scrapers and health-check bots, and product teams demand both real-time funnel dashboards (`< 1 minute` lag) and 24-month user retention cohorts. Designing this pipeline tests edge ingestion reliability, stream-state sessionization, real-time OLAP vs lakehouse splits, and PII compliance.
+
+## Core idea
+
+A production clickstream pipeline spans six decoupled tiers:
+
+1. **Edge Collector & Schema Validation:**
+   Browser and mobile SDKs batch events locally (every 5 seconds or 20 events) and POST JSON or Protobuf payloads to an auto-scaled stateless collector behind a CDN or load balancer (`202 Accepted` immediately). The collector stamps server `received_at`, parses `User-Agent` and IP geolocation, enforces lightweight schema contracts, and publishes to Kafka partitioned by `anonymous_id` (or `user_id` once logged in) so one user's ordered clicks land on the same partition.
+2. **Bot Filtering, Consent Enforcement & Deduplication:**
+   A stateless Flink stream job drops known scraper user-agents, flags synthetic burst IPs, strips restricted PII fields or respects cookie-consent flags before downstream storage, and deduplicates retried client events using an `event_id` cache window (for example, a 15-minute RocksDB TTL).
+3. **Stateful Sessionization (30-Minute Inactivity Gap):**
+   Because events for a single user share a Kafka partition, Flink maintains a **session window** with a 30-minute inactivity gap (`SESSION_WINDOW(30 minutes)`). Once 30 minutes pass without a click, the window closes and emits a clean session summary (`session_id`, `entry_page`, `exit_page`, `page_count`, `converted`). Late-arriving mobile events inside a 5-minute watermark trigger clean session updates without stalling downstream funnels.
+4. **Dual Serving Sinks (Real-Time OLAP + Iceberg Lakehouse):**
+   - **ClickHouse / Apache Druid / Pinot:** ingests clean click events and closed sessions for sub-second funnel, conversion, and A/B test slicing (`< 1 minute` freshness). Usually retains 30 to 90 days on fast NVMe disks with automatic TTL drops.
+   - **Iceberg on S3:** writes Zstd-compressed Parquet partitioned by `DATE(event_ts)` for multi-year retention, ad-hoc Spark/DuckDB cohort analysis, and ML training.
+5. **Identity Stitching (Anonymous to Authenticated):**
+   When a user logs in mid-session, emit an `identity_alias(anonymous_id, user_id, stitched_at)` mapping table so downstream Silver and Gold models attribute pre-login landing pages accurately to the eventual paying customer without rewriting immutable Bronze files.
+6. **Backpressure & Replay Resilience:**
+   Decoupling collectors from Kafka ensures sudden 5x launch spikes queue safely in Kafka rather than dropping browser events, while Iceberg raw archives allow full sessionization replays whenever marketing updates attribution window rules.
+
+```mermaid
+flowchart LR
+  SDK["Web / Mobile SDKs (Batched HTTPS)"] --> Edge["Stateless Collectors (Schema + IP Parse)"]
+  Edge -->|"Keyed by anonymous_id"| Kafka["Kafka Raw Clicks Topic"]
+  Kafka --> Flink["Flink Stream Job (Bot Filter + Dedup + 30m Session Window)"]
+  Flink -->|"Real-Time Funnels (< 1m)"| OLAP["Real-Time OLAP (ClickHouse / Druid)"]
+  Flink -->|"Long-Term History (Parquet)"| Lake["Iceberg Lakehouse (S3 Partitioned by Day)"]
+```
+
+## Worked example
+
+First, inspect traffic distribution, average response payload size, and top-page concentration across `wikimedia_pageviews` in DuckDB to mirror real clickstream skew and hot-key behavior:
+
+```sql
+WITH project_stats AS (
+  SELECT
+    project,
+    COUNT(*) AS distinct_pages,
+    SUM(views) AS total_views,
+    ROUND(SUM(response_bytes) / (1024.0 * 1024.0), 2) AS total_mib,
+    MAX(views) AS hottest_page_views
+  FROM wikimedia_pageviews
+  GROUP BY project
+)
+SELECT
+  project,
+  distinct_pages,
+  total_views,
+  total_mib,
+  hottest_page_views,
+  ROUND(100.0 * hottest_page_views / total_views, 2) AS top_page_share_pct
+FROM project_stats
+ORDER BY total_views DESC
+LIMIT 6;
+```
+
+DuckDB output:
+
+```text
+project | distinct_pages | total_views | total_mib | hottest_page_views | top_page_share_pct
+--------+----------------+-------------+-----------+--------------------+-------------------
+en.m    |          17762 |     2844429 |      0.00 |             119606 |               4.20
+en      |           7238 |     1165373 |      0.00 |             111949 |               9.61
+```
+
+Notice the heavy skew: mobile English traffic (`en.m`) drives `70.9%` of total views (`2.84M` out of `4.01M`), with single hot pages exceeding `119k` views per hour. Partitioning Kafka purely by `project` would starve one broker partition, whereas partitioning by `user_id` / `anonymous_id` distributes clickstream load evenly across all partitions.
+
+Second, size a `50,000 events/sec` peak clickstream pipeline in Python, calculating edge collector bandwidth, Flink RocksDB session-state RAM/disk footprint across a 30-minute window, and daily compressed Iceberg storage:
+
+```python
+def size_clickstream(
+    peak_eps: int = 50_000,
+    avg_eps: int = 15_000,
+    event_bytes: int = 700,
+    bot_drop_ratio: float = 0.25,
+    active_sessions_30m: int = 1_200_000,
+    bytes_per_session_state: int = 512,
+    parquet_ratio: float = 0.18,
+) -> dict:
+    peak_ingress_mbps = (peak_eps * event_bytes) / (1024 * 1024)
+    clean_avg_eps = avg_eps * (1 - bot_drop_ratio)
+    daily_clean_events = int(clean_avg_eps * 86_400)
+
+    daily_raw_gb = (daily_clean_events * event_bytes) / (1024**3)
+    daily_iceberg_gb = daily_raw_gb * parquet_ratio
+
+    session_state_gb = (active_sessions_30m * bytes_per_session_state) / (1024**3)
+    kafka_partitions = max(1, int(peak_ingress_mbps // 8) + 1)
+
+    return {
+        "peak_ingress_mb_per_sec": round(peak_ingress_mbps, 2),
+        "recommended_kafka_partitions": kafka_partitions,
+        "daily_clean_events": daily_clean_events,
+        "daily_iceberg_parquet_gb": round(daily_iceberg_gb, 2),
+        "flink_session_state_gb": round(session_state_gb, 3),
+    }
+
+
+print("50k peak EPS clickstream plan:", size_clickstream())
+```
+
+Python output:
+
+```text
+50k peak EPS clickstream plan: {'peak_ingress_mb_per_sec': 33.38, 'recommended_kafka_partitions': 5, 'daily_clean_events': 972000000, 'daily_iceberg_parquet_gb': 114.06, 'flink_session_state_gb': 0.572}
+```
+
+Filtering out `25%` bot traffic upstream saves ~`38 GB/day` of lakehouse writes and `25%` of OLAP CPU, while `1.2M` concurrent 30-minute sessions consume under `1 GB` of Flink state (`0.572 GB` net, ~`2 GB` with RocksDB checkpoint overhead). Keep raw edge-drop metrics in Prometheus so sudden increases in blocked bot percentage trigger alerts rather than silently hiding broken client SDK headers.
+
+## Common mistakes
+
+- **Partitioning the clickstream Kafka topic by `site_domain` or `country` instead of `anonymous_id`:** Symptom: 70% of traffic routes to a single partition (`en.wikipedia` or `US`), bottlenecking one Flink task while 15 other tasks sit idle. Fix: partition by high-cardinality `anonymous_id` (or salted `session_key`) to preserve per-user ordering while balancing cluster load.
+- **Querying 24-month user funnel paths directly against raw S3 JSON logs on every dashboard load:** Symptom: product managers wait 4 minutes per funnel filter and rack up massive S3 GET/scan costs. Fix: feed pre-cleaned click/session streams into a columnar real-time OLAP engine (ClickHouse/Druid) for recent slices and partitioned Parquet/Iceberg for deep cohort queries.
+- **Ignoring client SDK retry duplicates from spotty mobile connections:** Symptom: users riding elevators re-POST the same `checkout_clicked` batch 4 times, inflating conversion metrics by 12%. Fix: attach a client-generated UUID `event_id` and deduplicate in a short-TTL stream window (plus Iceberg merge checks for batch loads).
+- **Dropping unauthenticated pre-login clicks instead of keeping an identity-stitching bridge table:** Symptom: attribution models credit zero organic search referrals because users browsed anonymously before logging in at checkout. Fix: retain `anonymous_id` on every event and resolve `anonymous_id -> user_id` in Silver models via an `identity_aliases` table.
+- **Holding 24-hour session windows open in Flink RAM without idle-state TTL:** Symptom: long-lived scraper connections or forgotten background tabs keep millions of open session objects pinned in Flink RocksDB state until checkpoints time out. Fix: pair the 30-minute session inactivity gap with strict state TTL cleanup and periodic checkpoint alignment.
+- **Logging unredacted URL query strings containing email tokens or PII into public analytics tables:** Symptom: password-reset tokens or `?email=alice@example.com` parameters leak into shared BI dashboards and violate GDPR retention rules. Fix: strip sensitive query parameters inside the Flink ingestion sanitizer before writing to either ClickHouse or Iceberg.
+
+## Practice
+
+Design a full-scale clickstream analytics system and build stateful Kafka stream windows:
+
+- <a href={withBase('/problems/sys-01-web-clickstream-analytics-pipeline/')}>Web Clickstream Analytics Pipeline Design</a>: architect edge collection, bot filtering, 30-minute sessionization, identity
+  stitching, and OLAP + Iceberg serving.
+- <a href={withBase('/labs/05-kafka-windowed-aggregation/')}>Lab 05: Kafka Windowed Aggregation and Watermarks</a>: practice keyed window state and late-event watermarks on streaming topics.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="sysdesign-clickstream"
+  questions={[
+    {
+      id: 'q1-partition-key',
+      prompt: 'Which Kafka partition key preserves per-user event ordering for 30-minute sessionization while avoiding hot-partition skew?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'country_code',
+          explanation: 'Top countries carry 50%+ of traffic, creating massive partition skew and mixing unrelated users.',
+        },
+        {
+          label: 'B',
+          text: 'anonymous_id (high-cardinality visitor identifier)',
+          explanation: 'Routes all clicks from a given visitor to the same partition without creating hot keys.',
+        },
+        {
+          label: 'C',
+          text: 'event_type (such as page_view)',
+          explanation: '90% of events are page_view, saturating one partition and scattering a single user across partitions.',
+        },
+        {
+          label: 'D',
+          text: 'HTTP status code 200',
+          explanation: 'Constant keys collapse all traffic onto a single partition.',
+        },
+      ],
+    },
+    {
+      id: 'q2-identity-stitch',
+      prompt:
+        'A visitor clicks three product ads under anonymous_id="anon_9", then signs into user_id="u_42" at checkout. How should the pipeline connect those earlier clicks without rewriting immutable Bronze files?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Discard all events where user_id IS NULL.',
+          explanation: 'Loses top-of-funnel marketing attribution completely.',
+        },
+        {
+          label: 'B',
+          text: 'Run SQL UPDATE across all historical raw JSON files in S3 on every login.',
+          explanation: 'Rewriting immutable S3 objects on every login does not scale.',
+        },
+        {
+          label: 'C',
+          text: 'Emit login identity-alias events (anonymous_id -> user_id) and resolve canonical_user_id via a join in Silver/Gold models.',
+          explanation: 'An identity map table preserves immutable Bronze logs while enabling accurate retroactive attribution.',
+        },
+        {
+          label: 'D',
+          text: 'Wait 30 days before ingesting anonymous clicks.',
+          explanation: 'Breaks real-time funnel dashboards.',
+        },
+      ],
+    },
+    {
+      id: 'q3-bot-filtering',
+      prompt: 'Why should known scraper and synthetic bot filtering run early in the stream processing tier rather than only in downstream BI dashboards?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Dropping 25% to 40% bot traffic upstream avoids wasting session-state RAM, real-time OLAP disk, and downstream storage on junk clicks.',
+          explanation: 'Early filtering cuts compute and storage costs across every downstream tier (while optionally archiving raw logs cheaply if needed for security audits).',
+        },
+        {
+          label: 'B',
+          text: 'BI tools cannot filter strings in SQL WHERE clauses.',
+          explanation: 'BI tools filter easily, just after downstream systems already paid to process and store the noise.',
+        },
+        {
+          label: 'C',
+          text: 'Bot filtering converts Protobuf into XML.',
+          explanation: 'Filtering drops rows rather than altering serialization formats.',
+        },
+        {
+          label: 'D',
+          text: 'Kafka brokers refuse to store messages from bots.',
+          explanation: 'Brokers store bytes blindly without inspecting User-Agent semantics.',
+        },
+      ],
+    },
+    {
+      id: 'q4-dual-sink',
+      prompt: 'Why do high-scale clickstream architectures commonly write processed events to both a real-time OLAP store (ClickHouse/Druid) and an Iceberg lakehouse?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Because Parquet cannot store integers.',
+          explanation: 'Parquet stores typed integers efficiently.',
+        },
+        {
+          label: 'B',
+          text: 'Because Iceberg deletes data every 60 seconds.',
+          explanation: 'Iceberg holds multi-year history.',
+        },
+        {
+          label: 'C',
+          text: 'To double cloud storage bills intentionally.',
+          explanation: 'Each engine serves a distinct latency/cost tradeoff.',
+        },
+        {
+          label: 'D',
+          text: 'ClickHouse/Druid serves sub-second concurrent funnel slicing on recent hot windows, while Iceberg holds cheap multi-year history for heavy Spark/ML cohorts.',
+          explanation: 'Pairing hot OLAP serving with cold/warm lakehouse history optimizes both interactive latency and petabyte TCO.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (partition by anonymous_id for per-user ordering without skew), 2-C (use an identity_alias mapping in Silver/Gold),
+    3-A (filter bots upstream to save state, OLAP, and storage), 4-D (hot OLAP for sub-second funnels + Iceberg for cheap deep history).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Apache Flink Session Windows Documentation',
+      url: 'https://nightlies.apache.org/flink/flink-docs-stable/docs/dev/datastream/operators/windows/#session-windows',
+      note: 'Technical specification of gap-based event-time sessionization and state merging.',
+    },
+    {
+      title: 'ClickHouse for Web & Product Analytics',
+      url: 'https://clickhouse.com/docs/en/use-cases/observability-and-analytics',
+      note: 'Columnar indexing, funnel functions (windowFunnel), and TTL tiering for clickstream OLAP.',
+    },
+    {
+      title: 'Snowplow Behavioral Data Platform Architecture',
+      url: 'https://docs.snowplow.io/docs/understanding-snowplow-iglu/architecture/',
+      note: 'Production reference architecture for schema-validated clickstream collection and enrichment.',
+    },
+  ]}
+/>

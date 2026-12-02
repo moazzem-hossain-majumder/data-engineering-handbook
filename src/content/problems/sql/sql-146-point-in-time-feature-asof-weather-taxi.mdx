@@ -1,0 +1,170 @@
+---
+id: sql-146-point-in-time-feature-asof-weather-taxi
+title: Point-in-Time ASOF Feature Join for Weather and Taxi Trips
+type: sql
+difficulty: advanced
+module: serving-and-analytics-engineering
+tags:
+  - feature-store
+  - asof-join
+  - point-in-time
+  - nyc-taxi
+  - weather
+datasets:
+  - nyc_yellow_taxi
+  - open_meteo_weather
+prompt: "Build a leakage-free point-in-time feature join between nyc_yellow_taxi and open_meteo_weather using ASOF JOIN. Filter nyc_yellow_taxi to fare_amount > 0 AND payment_type IN (1, 2) AND pickup_at >= TIMESTAMP '2024-01-01 06:00:00' and attach constant join key 'New York' AS city. Prepare New York weather features from open_meteo_weather (WHERE city = 'New York') with availability timestamp available_at = CAST(obs_date AS TIMESTAMP) + INTERVAL '6 hours'. Use ASOF JOIN on tx.city = wx.city AND tx.pickup_at >= wx.available_at to attach the latest weather observation published at or before pickup_at. Bucket temp_max_c into temp_band ('01_freezing' when < 0, '02_cold' when < 10, else '03_mild') and precip_mm into precip_regime ('wet' when > 0 else 'dry'). Group by temp_band, precip_regime, and payment_type returning temp_band, precip_regime, payment_type, trip_count (COUNT(*)), avg_fare (ROUND(AVG(fare_amount), 2)), avg_tip (ROUND(AVG(tip_amount), 2)), and avg_total (ROUND(AVG(total_amount), 2)), ordered by temp_band ASC, precip_regime ASC, payment_type ASC."
+starterCode: |
+  WITH tx AS (
+    SELECT
+      'New York' AS city,
+      pickup_at,
+      payment_type,
+      fare_amount,
+      tip_amount,
+      total_amount
+    FROM nyc_yellow_taxi
+    WHERE fare_amount > 0
+      AND payment_type IN (1, 2)
+      AND pickup_at >= TIMESTAMP '2024-01-01 06:00:00'
+  ),
+  wx AS (
+    SELECT
+      city,
+      CAST(obs_date AS TIMESTAMP) + INTERVAL '6 hours' AS available_at,
+      temp_max_c,
+      precip_mm
+    FROM open_meteo_weather
+    WHERE city = 'New York'
+  )
+  SELECT
+    tx.payment_type,
+    COUNT(*) AS trip_count
+  FROM tx
+  -- Replace with ASOF JOIN wx ON tx.city = wx.city AND tx.pickup_at >= wx.available_at, then bucket temp_band and precip_regime
+  GROUP BY tx.payment_type
+  ORDER BY tx.payment_type ASC;
+hints:
+  - 'Include the equality condition tx.city = wx.city before tx.pickup_at >= wx.available_at inside ASOF JOIN.'
+  - 'Trips between 00:00 and 05:59 on any day match the previous day 06:00 weather observation rather than leaking future daytime weather.'
+  - "Bucket temp_band ('01_freezing', '02_cold', '03_mild') and precip_regime ('wet', 'dry'), then order by temp_band ASC, precip_regime ASC, payment_type ASC."
+expectedQuery: |
+  WITH tx AS (
+    SELECT
+      'New York' AS city,
+      pickup_at,
+      payment_type,
+      fare_amount,
+      tip_amount,
+      total_amount
+    FROM nyc_yellow_taxi
+    WHERE fare_amount > 0
+      AND payment_type IN (1, 2)
+      AND pickup_at >= TIMESTAMP '2024-01-01 06:00:00'
+  ),
+  wx AS (
+    SELECT
+      city,
+      CAST(obs_date AS TIMESTAMP) + INTERVAL '6 hours' AS available_at,
+      temp_max_c,
+      precip_mm
+    FROM open_meteo_weather
+    WHERE city = 'New York'
+  ),
+  pit AS (
+    SELECT
+      tx.payment_type,
+      tx.fare_amount,
+      tx.tip_amount,
+      tx.total_amount,
+      wx.temp_max_c,
+      wx.precip_mm
+    FROM tx
+    ASOF JOIN wx
+      ON tx.city = wx.city
+      AND tx.pickup_at >= wx.available_at
+  )
+  SELECT
+    CASE
+      WHEN temp_max_c < 0 THEN '01_freezing'
+      WHEN temp_max_c < 10 THEN '02_cold'
+      ELSE '03_mild'
+    END AS temp_band,
+    CASE
+      WHEN precip_mm > 0 THEN 'wet'
+      ELSE 'dry'
+    END AS precip_regime,
+    payment_type,
+    COUNT(*) AS trip_count,
+    ROUND(AVG(fare_amount), 2) AS avg_fare,
+    ROUND(AVG(tip_amount), 2) AS avg_tip,
+    ROUND(AVG(total_amount), 2) AS avg_total
+  FROM pit
+  GROUP BY temp_band, precip_regime, payment_type
+  ORDER BY temp_band ASC, precip_regime ASC, payment_type ASC;
+orderByMatters: true
+solution: |
+  WITH tx AS (
+    SELECT
+      'New York' AS city,
+      pickup_at,
+      payment_type,
+      fare_amount,
+      tip_amount,
+      total_amount
+    FROM nyc_yellow_taxi
+    WHERE fare_amount > 0
+      AND payment_type IN (1, 2)
+      AND pickup_at >= TIMESTAMP '2024-01-01 06:00:00'
+  ),
+  wx AS (
+    SELECT
+      city,
+      CAST(obs_date AS TIMESTAMP) + INTERVAL '6 hours' AS available_at,
+      temp_max_c,
+      precip_mm
+    FROM open_meteo_weather
+    WHERE city = 'New York'
+  ),
+  pit AS (
+    SELECT
+      tx.payment_type,
+      tx.fare_amount,
+      tx.tip_amount,
+      tx.total_amount,
+      wx.temp_max_c,
+      wx.precip_mm
+    FROM tx
+    ASOF JOIN wx
+      ON tx.city = wx.city
+      AND tx.pickup_at >= wx.available_at
+  )
+  SELECT
+    CASE
+      WHEN temp_max_c < 0 THEN '01_freezing'
+      WHEN temp_max_c < 10 THEN '02_cold'
+      ELSE '03_mild'
+    END AS temp_band,
+    CASE
+      WHEN precip_mm > 0 THEN 'wet'
+      ELSE 'dry'
+    END AS precip_regime,
+    payment_type,
+    COUNT(*) AS trip_count,
+    ROUND(AVG(fare_amount), 2) AS avg_fare,
+    ROUND(AVG(tip_amount), 2) AS avg_tip,
+    ROUND(AVG(total_amount), 2) AS avg_total
+  FROM pit
+  GROUP BY temp_band, precip_regime, payment_type
+  ORDER BY temp_band ASC, precip_regime ASC, payment_type ASC;
+explanation: Using ASOF JOIN against feature publication timestamps (available_at = obs_date + 6 hours) prevents training-serving skew and future data leakage when enriching taxi trips with weather features.
+---
+
+Joining entity events directly on calendar date (`CAST(pickup_at AS DATE) = obs_date`) leaks future daily highs into early-morning trips before a weather feed actually publishes at `06:00` UTC. **Point-in-time `ASOF JOIN`** solves this cleanly.
+
+1. Prepare `tx` from `nyc_yellow_taxi` (`fare_amount > 0 AND payment_type IN (1, 2) AND pickup_at >= TIMESTAMP '2024-01-01 06:00:00'`) with constant `'New York' AS city`.
+2. Prepare `wx` from `open_meteo_weather` (`city = 'New York'`) with `available_at = CAST(obs_date AS TIMESTAMP) + INTERVAL '6 hours'`.
+3. `ASOF JOIN` `tx` and `wx` on `tx.city = wx.city AND tx.pickup_at >= wx.available_at`.
+4. Group by `temp_band` (`'01_freezing'`, `'02_cold'`, `'03_mild'`), `precip_regime` (`'wet'`, `'dry'`), and `payment_type`, returning `trip_count`, `avg_fare`, `avg_tip`, and `avg_total`.
+
+Order by `temp_band ASC, precip_regime ASC, payment_type ASC`.

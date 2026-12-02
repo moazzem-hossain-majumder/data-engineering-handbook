@@ -1,0 +1,62 @@
+---
+id: sys-13-gdpr-compliant-user-deletion-lakehouse
+title: GDPR-Compliant User Deletion and Crypto-Shredding Lakehouse
+type: system-design
+difficulty: advanced
+module: data-engineering-system-design
+tags:
+  - gdpr
+  - privacy
+  - iceberg
+  - crypto-shredding
+  - lakehouse
+datasets:
+  - retail_customers
+  - retail_orders
+prompt: 'Design a GDPR/CCPA Right-to-Erasure architecture across a 2 PB Iceberg lakehouse (plus 14-day Kafka logs and historical snapshots) guaranteeing verifiable user PII deletion within a 30-day legal SLA without breaking immutable financial aggregates or triggering catastrophic full-table rewrites.'
+starterCode: |
+  1. Back-of-envelope sizing (lakehouse PB, deletion requests/day, rewrite I/O cost):
+     - ...
+  2. PII isolation, tokenization & per-user crypto-shredding keys:
+     - ...
+  3. Batched Iceberg copy-on-write / positional-delete erasure & snapshot expiration:
+     - ...
+  4. Kafka compaction, backup handling & verifiable compliance audit trail:
+     - ...
+hints:
+  - 'Rewriting 2 PB of Iceberg Parquet daily for 5,000 deletion requests/day would cost millions in S3/Spark I/O! Batch deletions weekly/biweekly per partition AND combine with PII vault tokenization or per-user KMS crypto-shredding for append-only logs.'
+  - 'In Iceberg, deleting rows leaves old data still readable in historical snapshots until expire_snapshots AND remove_orphan_files actually purge the underlying Parquet files!'
+  - 'Separate non-PII financial facts (order_amount, item_id, surrogate_customer_hash) from the PII lookup vault (dim_customer_pii) so erasing a user deletes/nulls PII without corrupting historical revenue totals.'
+solution: |
+  1. Back-of-Envelope Sizing:
+     - Lakehouse Footprint: 2 PB across 150 Iceberg tables (10 billion historical rows in `retail_orders`, clickstream, and support logs).
+     - Erasure Volume: 5,000 GDPR/CCPA deletion requests/day (~150,000 requests/month).
+     - Naive Rewrite Cost vs Batched Cost: Rewriting a 2 PB table daily = catastrophic; batching deletions every 14 days (well inside the 30-day legal SLA) and pruning only touched partitions via Z-ordered/bucketed `customer_id` layouts touches <15% of files (~300 TB/month -> ~80 TB/month with crypto-shredding on cold logs).
+
+  2. PII Tokenization & Crypto-Shredding Architecture:
+     - Strict Data Boundary: Analytical fact tables (`retail_orders`, clickstream) store an irreversible HMAC/surrogate `customer_token` and non-PII metrics (`total_amount`, `country_code`), never raw `email`, `name`, `phone`, or `ip_address`.
+     - Central PII Vault (`dim_customer_pii` in encrypted OLTP + Iceberg): stores `(customer_token, email, full_name, address)` encrypted or isolated with a per-user DEK (Data Encryption Key) in a KMS/HashiCorp Vault key-wrapping service for append-only cold event archives.
+     - Destroying a user's DEK (crypto-shredding) renders PII blobs across immutable S3 Glacier archives and 14-day Kafka logs cryptographically unreadable instantaneously (<1s) without rewriting petabytes.
+
+  3. Iceberg Physical Erasure & Snapshot Expiration Workflow:
+     - Deletion requests enter an auditable orchestration state machine (`gdpr.erasure_requests.v1`, tracked in PostgreSQL).
+     - Phase A (Immediate, <1 hour): Revoke/destroy the user's DEK in KMS and hard-delete the user from online caches (Redis), search indexes, and the central `dim_customer_pii` vault.
+     - Phase B (Batched Biweekly Lakehouse Purge, Day 14): A Spark orchestration DAG collects the batch of 70,000 pending `customer_token` values, executes `DELETE FROM` / `MERGE` (nullifying residual quasi-identifiers like `shipping_zip` or `user_agent`) across only Iceberg partitions containing matching tokens via bloom/min-max file skipping, then runs `rewrite_data_files` (compacting away equality/positional delete files), `expire_snapshots(older_than => NOW() - INTERVAL '7 days')`, and `remove_orphan_files` so old Parquet blocks are physically purged from S3 before Day 30.
+
+  4. Kafka, Backups & Compliance Verification:
+     - Kafka topics holding raw PII are capped at 7-day retention (or encrypted with per-user keys) so messages expire naturally well before Day 30.
+     - Automated verification scans Iceberg current tables and verifies zero rows remain for expired request tokens, writing an immutable cryptographically signed erasure certificate (`request_id`, `tables_purged`, `snapshot_cutoff_ts`, `verified_at`) containing zero PII for regulatory audits.
+tradeoffs:
+  - 'Isolating PII into a central tokenized vault plus per-user crypto-shredding DEKs eliminates 90% of petabyte-scale Parquet rewrites, requiring disciplined schema governance so engineers never leak raw email or IP strings into arbitrary JSON columns.'
+  - 'Batching physical Iceberg DELETE + compaction runs every 14 days amortizes Spark rewrite compute across 70,000 users at once while leaving a 16-day safety buffer before the 30-day statutory deadline.'
+  - 'Running aggressive Iceberg expire_snapshots (7-day time-travel cap) guarantees deleted PII cannot be resurrected from old snapshots, trading away multi-month lakehouse time-travel debugging.'
+explanation: 'GDPR compliance in a multi-petabyte lakehouse fails if teams either rewrite whole tables per request or forget that Iceberg time-travel snapshots retain deleted Parquet files. Combining PII vault separation, per-user crypto-shredding for cold logs, batched partition-pruned Iceberg deletes, and enforced snapshot expiration satisfies the 30-day SLA cleanly without destroying financial history.'
+---
+
+A retail data platform manages 2 PB of Apache Iceberg tables (including `retail_customers` and `retail_orders`), 7-day Kafka logs, and cold S3 archives. Under GDPR and CCPA, 5,000 users per day submit verified Right-to-Erasure requests that must complete within 30 days without corrupting historical revenue reporting.
+
+Design a compliant deletion architecture that:
+
+- Prevents daily full-table Parquet rewrites across 2 PB of historical data.
+- Ensures deleted user PII cannot be recovered via Iceberg time-travel snapshots or Kafka replay.
+- Preserves accurate historical financial totals and generates an auditable proof of erasure.

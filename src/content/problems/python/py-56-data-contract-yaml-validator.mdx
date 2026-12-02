@@ -1,0 +1,169 @@
+---
+id: py-56-data-contract-yaml-validator
+title: Validate Data Contract YAML Schemas and Constraints
+type: python
+difficulty: intermediate
+module: data-quality-and-testing
+tags:
+  - data-contracts
+  - schema-validation
+  - sla
+  - data-quality
+prompt: Implement validate_data_contract(contract, observed_schema, batch_metrics) to validate required columns, types, nullability, uniqueness, allowed enums, numeric bounds, and SLA freshness/volume thresholds.
+starterCode: |
+  def validate_data_contract(
+      contract: dict[str, object],
+      observed_schema: dict[str, dict[str, object]],
+      batch_metrics: dict[str, object],
+  ) -> dict[str, object]:
+      # Check schema constraints (SCHEMA_BREACH) and SLA metrics (SLA_WARN)
+      raise NotImplementedError
+hints:
+  - 'Validate that contract contains "version", a list "columns", and a dict "sla", raising ValueError if malformed.'
+  - 'Classify missing columns, type mismatches, null_count > 0 on required fields, duplicate_count > 0 on unique fields, out-of-range min/max, and unexpected distinct_values as SCHEMA_BREACH.'
+  - 'Classify freshness_minutes > max_freshness_minutes or row_count < min_row_count as SLA_WARN; status is SCHEMA_BREACH if any breach occurred, else SLA_WARN if any warning occurred, else PASS.'
+solution: |
+  def validate_data_contract(
+      contract: dict[str, object],
+      observed_schema: dict[str, dict[str, object]],
+      batch_metrics: dict[str, object],
+  ) -> dict[str, object]:
+      if (
+          not isinstance(contract, dict)
+          or "version" not in contract
+          or not isinstance(contract.get("columns"), list)
+          or not isinstance(contract.get("sla"), dict)
+      ):
+          raise ValueError("Contract must define version, columns list, and sla mapping")
+
+      schema_breaches: list[str] = []
+      sla_warnings: list[str] = []
+
+      for col in contract["columns"]:
+          name = str(col["name"])
+          if name not in observed_schema:
+              schema_breaches.append(f"Missing required column: {name}")
+              continue
+
+          obs = observed_schema[name]
+          if obs.get("type") != col["type"]:
+              schema_breaches.append(
+                  f"Type mismatch on {name}: expected {col['type']}, got {obs.get('type')}"
+              )
+          if col.get("required") and int(obs.get("null_count", 0)) > 0:
+              schema_breaches.append(
+                  f"Null constraint violated on {name}: {obs['null_count']} nulls"
+              )
+          if col.get("unique") and int(obs.get("duplicate_count", 0)) > 0:
+              schema_breaches.append(
+                  f"Uniqueness violated on {name}: {obs['duplicate_count']} duplicates"
+              )
+          if "min_value" in col and obs.get("min") is not None:
+              if float(obs["min"]) < float(col["min_value"]):
+                  schema_breaches.append(
+                      f"Range min violated on {name}: {obs['min']} < {col['min_value']}"
+                  )
+          if "max_value" in col and obs.get("max") is not None:
+              if float(obs["max"]) > float(col["max_value"]):
+                  schema_breaches.append(
+                      f"Range max violated on {name}: {obs['max']} > {col['max_value']}"
+                  )
+          if "allowed_values" in col and "distinct_values" in obs:
+              allowed = set(col["allowed_values"])
+              unexpected = sorted(str(v) for v in obs["distinct_values"] if v not in allowed)
+              if unexpected:
+                  schema_breaches.append(
+                      f"Unexpected values on {name}: {unexpected}"
+                  )
+
+      sla = contract["sla"]
+      if "max_freshness_minutes" in sla and "freshness_minutes" in batch_metrics:
+          lag = float(batch_metrics["freshness_minutes"])
+          limit = float(sla["max_freshness_minutes"])
+          if lag > limit:
+              sla_warnings.append(f"Freshness SLA breach: {lag}m > {limit}m")
+
+      if "min_row_count" in sla and "row_count" in batch_metrics:
+          rows = int(batch_metrics["row_count"])
+          min_rows = int(sla["min_row_count"])
+          if rows < min_rows:
+              sla_warnings.append(f"Completeness SLA breach: {rows} rows < {min_rows}")
+
+      violations = schema_breaches + sla_warnings
+      if schema_breaches:
+          status = "SCHEMA_BREACH"
+      elif sla_warnings:
+          status = "SLA_WARN"
+      else:
+          status = "PASS"
+
+      return {
+          "valid": len(violations) == 0,
+          "status": status,
+          "violations": violations,
+      }
+tests: |
+  def test_passing_contract_returns_pass():
+      contract = {
+          "version": "1.0.0",
+          "columns": [
+              {"name": "id", "type": "string", "required": True, "unique": True},
+              {"name": "magnitude", "type": "double", "required": True, "min_value": 2.5, "max_value": 10.0},
+              {"name": "status", "type": "string", "allowed_values": ["reviewed", "automatic"]},
+          ],
+          "sla": {"max_freshness_minutes": 60, "min_row_count": 100},
+      }
+      observed = {
+          "id": {"type": "string", "null_count": 0, "duplicate_count": 0},
+          "magnitude": {"type": "double", "null_count": 0, "min": 2.6, "max": 7.1},
+          "status": {"type": "string", "distinct_values": ["reviewed", "automatic"]},
+      }
+      metrics = {"freshness_minutes": 18.0, "row_count": 250}
+      assert validate_data_contract(contract, observed, metrics) == {
+          "valid": True,
+          "status": "PASS",
+          "violations": [],
+      }
+
+
+  def test_distinguishes_sla_warn_from_schema_breach():
+      contract = {
+          "version": "1.0.0",
+          "columns": [
+              {"name": "id", "type": "string", "required": True, "unique": True},
+              {"name": "status", "type": "string", "allowed_values": ["reviewed", "automatic"]},
+          ],
+          "sla": {"max_freshness_minutes": 30, "min_row_count": 500},
+      }
+      good_schema = {
+          "id": {"type": "string", "null_count": 0, "duplicate_count": 0},
+          "status": {"type": "string", "distinct_values": ["reviewed"]},
+      }
+      warn_res = validate_data_contract(
+          contract, good_schema, {"freshness_minutes": 45.0, "row_count": 400}
+      )
+      assert warn_res["valid"] is False
+      assert warn_res["status"] == "SLA_WARN"
+      assert len(warn_res["violations"]) == 2
+
+      bad_schema = {
+          "id": {"type": "string", "null_count": 2, "duplicate_count": 1},
+          "status": {"type": "string", "distinct_values": ["reviewed", "draft"]},
+      }
+      breach_res = validate_data_contract(
+          contract, bad_schema, {"freshness_minutes": 45.0, "row_count": 600}
+      )
+      assert breach_res["valid"] is False
+      assert breach_res["status"] == "SCHEMA_BREACH"
+      assert len(breach_res["violations"]) == 4
+explanation: Separating structural schema breaches from freshness and volume SLA warnings lets ingestion pipelines block corrupted payloads immediately while paging owners on transient delivery delays.
+---
+
+Implement `validate_data_contract(contract: dict[str, object], observed_schema: dict[str, dict[str, object]], batch_metrics: dict[str, object]) -> dict[str, object]`.
+
+Requirements:
+
+- Validate `contract` contains `"version"`, a list `"columns"`, and a dict `"sla"`, raising `ValueError` otherwise.
+- Check each declared column against `observed_schema` for presence, exact `"type"`, `"required"` (`null_count == 0`), `"unique"` (`duplicate_count == 0`), `"min_value"`/`"max_value"` bounds, and `"allowed_values"` against `distinct_values`. Any failure here counts as a `SCHEMA_BREACH`.
+- Check `"max_freshness_minutes"` against `batch_metrics["freshness_minutes"]` and `"min_row_count"` against `batch_metrics["row_count"]` as `SLA_WARN` failures.
+- Return `{"valid": bool, "status": "PASS" | "SLA_WARN" | "SCHEMA_BREACH", "violations": list[str]}` with `SCHEMA_BREACH` taking precedence over `SLA_WARN`.

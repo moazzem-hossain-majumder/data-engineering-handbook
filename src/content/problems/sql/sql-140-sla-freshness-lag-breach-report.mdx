@@ -1,0 +1,101 @@
+---
+id: sql-140-sla-freshness-lag-breach-report
+title: Freshness SLA Lag Incident Report by Network
+type: sql
+difficulty: beginner
+module: dataops
+tags:
+  - dataops
+  - sla
+  - observability
+  - earthquakes
+datasets:
+  - usgs_earthquakes
+prompt: "Generate an observability freshness SLA breach report for usgs_earthquakes evaluated at checkpoint TIMESTAMP '2024-04-01 06:00:00'. Group events by network_code = REGEXP_EXTRACT(id, '^[a-z]+') and compute event_count (COUNT(*)), latest_occurred_at (MAX(occurred_at)), sla_lag_hours (DATE_DIFF('hour', MAX(occurred_at), TIMESTAMP '2024-04-01 06:00:00')), sla_status ('OK' when sla_lag_hours <= 24, 'WARN' when sla_lag_hours <= 72, else 'BREACH'), and max_magnitude (MAX(magnitude)), ordered by sla_lag_hours DESC, network_code ASC."
+starterCode: |
+  WITH network_freshness AS (
+    SELECT
+      REGEXP_EXTRACT(id, '^[a-z]+') AS network_code,
+      COUNT(*) AS event_count,
+      MAX(occurred_at) AS latest_occurred_at,
+      DATE_DIFF('hour', MAX(occurred_at), TIMESTAMP '2024-04-01 06:00:00') AS sla_lag_hours,
+      MAX(magnitude) AS max_magnitude
+    FROM usgs_earthquakes
+    GROUP BY network_code
+  )
+  SELECT
+    network_code,
+    event_count,
+    latest_occurred_at,
+    sla_lag_hours
+  FROM network_freshness
+  -- Add sla_status ('OK', 'WARN', 'BREACH') and max_magnitude
+  ORDER BY sla_lag_hours DESC, network_code ASC;
+hints:
+  - "Use REGEXP_EXTRACT(id, '^[a-z]+') AS network_code and DATE_DIFF('hour', MAX(occurred_at), TIMESTAMP '2024-04-01 06:00:00') AS sla_lag_hours."
+  - "Classify sla_status with CASE WHEN sla_lag_hours <= 24 THEN 'OK' WHEN sla_lag_hours <= 72 THEN 'WARN' ELSE 'BREACH' END."
+  - 'Order by sla_lag_hours DESC, network_code ASC so the worst SLA breaches appear at the top.'
+expectedQuery: |
+  WITH network_freshness AS (
+    SELECT
+      REGEXP_EXTRACT(id, '^[a-z]+') AS network_code,
+      COUNT(*) AS event_count,
+      MAX(occurred_at) AS latest_occurred_at,
+      DATE_DIFF('hour', MAX(occurred_at), TIMESTAMP '2024-04-01 06:00:00') AS sla_lag_hours,
+      MAX(magnitude) AS max_magnitude
+    FROM usgs_earthquakes
+    GROUP BY network_code
+  )
+  SELECT
+    network_code,
+    event_count,
+    latest_occurred_at,
+    sla_lag_hours,
+    CASE
+      WHEN sla_lag_hours <= 24 THEN 'OK'
+      WHEN sla_lag_hours <= 72 THEN 'WARN'
+      ELSE 'BREACH'
+    END AS sla_status,
+    max_magnitude
+  FROM network_freshness
+  ORDER BY sla_lag_hours DESC, network_code ASC;
+orderByMatters: true
+solution: |
+  WITH network_freshness AS (
+    SELECT
+      REGEXP_EXTRACT(id, '^[a-z]+') AS network_code,
+      COUNT(*) AS event_count,
+      MAX(occurred_at) AS latest_occurred_at,
+      DATE_DIFF('hour', MAX(occurred_at), TIMESTAMP '2024-04-01 06:00:00') AS sla_lag_hours,
+      MAX(magnitude) AS max_magnitude
+    FROM usgs_earthquakes
+    GROUP BY network_code
+  )
+  SELECT
+    network_code,
+    event_count,
+    latest_occurred_at,
+    sla_lag_hours,
+    CASE
+      WHEN sla_lag_hours <= 24 THEN 'OK'
+      WHEN sla_lag_hours <= 72 THEN 'WARN'
+      ELSE 'BREACH'
+    END AS sla_status,
+    max_magnitude
+  FROM network_freshness
+  ORDER BY sla_lag_hours DESC, network_code ASC;
+explanation: Evaluating freshness lag per upstream feed against an explicit SLA checkpoint pinpoints silent source stalls (uu, se, nn, uw) for on-call incident triage.
+---
+
+On-call runbooks track **freshness SLAs** at the individual source-partition level against a scheduled pipeline checkpoint (`TIMESTAMP '2024-04-01 06:00:00'`).
+
+Aggregate `usgs_earthquakes` by `network_code = REGEXP_EXTRACT(id, '^[a-z]+')` and return:
+
+- `network_code`
+- `event_count`: `COUNT(*)`
+- `latest_occurred_at`: `MAX(occurred_at)`
+- `sla_lag_hours`: `DATE_DIFF('hour', MAX(occurred_at), TIMESTAMP '2024-04-01 06:00:00')`
+- `sla_status`: `'OK'` (`<= 24`), `'WARN'` (`25..72`), or `'BREACH'` (`> 72`)
+- `max_magnitude`: `MAX(magnitude)`
+
+Order by `sla_lag_hours DESC, network_code ASC`.

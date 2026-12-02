@@ -1,0 +1,107 @@
+---
+id: sql-130-reconciliation-orders-vs-line-items
+title: Quarterly Order Header vs Line Item Reconciliation
+type: sql
+difficulty: intermediate
+module: data-quality-and-testing
+tags:
+  - reconciliation
+  - data-quality
+  - testing
+  - retail
+datasets:
+  - retail_orders
+  - retail_order_items
+prompt: 'Reconcile retail_orders headers against aggregated retail_order_items (unit_price * quantity) at the invoice_id grain and roll up by calendar quarter. Pre-aggregate retail_order_items by invoice_id (line_count, units_sold, lines_total), LEFT JOIN from retail_orders o, and group by order_year (CAST(EXTRACT(YEAR FROM o.invoice_at) AS INTEGER)) and order_quarter (CAST(EXTRACT(QUARTER FROM o.invoice_at) AS INTEGER)). Return order_year, order_quarter, orders_count (COUNT(*)), line_items_count (SUM(COALESCE(li.line_count, 0))), units_sold (SUM(COALESCE(li.units_sold, 0))), header_revenue (ROUND(SUM(o.total), 2)), lines_revenue (ROUND(SUM(COALESCE(li.lines_total, 0.0)), 2)), variance_amount (ROUND(SUM(o.total) - SUM(COALESCE(li.lines_total, 0.0)), 2)), and mismatched_orders (COUNT(*) FILTER (WHERE li.invoice_id IS NULL OR ABS(o.total - li.lines_total) > 0.01)), ordered by order_year ASC, order_quarter ASC.'
+starterCode: |
+  WITH line_items AS (
+    SELECT
+      invoice_id,
+      COUNT(*) AS line_count,
+      SUM(quantity) AS units_sold,
+      SUM(unit_price * quantity) AS lines_total
+    FROM retail_order_items
+    GROUP BY invoice_id
+  )
+  SELECT
+    CAST(EXTRACT(YEAR FROM o.invoice_at) AS INTEGER) AS order_year,
+    CAST(EXTRACT(QUARTER FROM o.invoice_at) AS INTEGER) AS order_quarter,
+    COUNT(*) AS orders_count,
+    ROUND(SUM(o.total), 2) AS header_revenue
+  FROM retail_orders o
+  LEFT JOIN line_items li
+    ON o.invoice_id = li.invoice_id
+  -- Add line_items_count, units_sold, lines_revenue, variance_amount, and mismatched_orders
+  GROUP BY order_year, order_quarter
+  ORDER BY order_year ASC, order_quarter ASC;
+hints:
+  - 'Pre-aggregate retail_order_items by invoice_id first so joining onto retail_orders never duplicates order header totals.'
+  - 'Use COALESCE(li.lines_total, 0.0) when computing lines_revenue and variance_amount so orphaned order headers would appear clearly.'
+  - 'Count mismatched_orders via COUNT(*) FILTER (WHERE li.invoice_id IS NULL OR ABS(o.total - li.lines_total) > 0.01) and order by order_year ASC, order_quarter ASC.'
+expectedQuery: |
+  WITH line_items AS (
+    SELECT
+      invoice_id,
+      COUNT(*) AS line_count,
+      SUM(quantity) AS units_sold,
+      SUM(unit_price * quantity) AS lines_total
+    FROM retail_order_items
+    GROUP BY invoice_id
+  )
+  SELECT
+    CAST(EXTRACT(YEAR FROM o.invoice_at) AS INTEGER) AS order_year,
+    CAST(EXTRACT(QUARTER FROM o.invoice_at) AS INTEGER) AS order_quarter,
+    COUNT(*) AS orders_count,
+    SUM(COALESCE(li.line_count, 0)) AS line_items_count,
+    SUM(COALESCE(li.units_sold, 0)) AS units_sold,
+    ROUND(SUM(o.total), 2) AS header_revenue,
+    ROUND(SUM(COALESCE(li.lines_total, 0.0)), 2) AS lines_revenue,
+    ROUND(SUM(o.total) - SUM(COALESCE(li.lines_total, 0.0)), 2) AS variance_amount,
+    COUNT(*) FILTER (
+      WHERE li.invoice_id IS NULL
+        OR ABS(o.total - li.lines_total) > 0.01
+    ) AS mismatched_orders
+  FROM retail_orders o
+  LEFT JOIN line_items li
+    ON o.invoice_id = li.invoice_id
+  GROUP BY order_year, order_quarter
+  ORDER BY order_year ASC, order_quarter ASC;
+orderByMatters: true
+solution: |
+  WITH line_items AS (
+    SELECT
+      invoice_id,
+      COUNT(*) AS line_count,
+      SUM(quantity) AS units_sold,
+      SUM(unit_price * quantity) AS lines_total
+    FROM retail_order_items
+    GROUP BY invoice_id
+  )
+  SELECT
+    CAST(EXTRACT(YEAR FROM o.invoice_at) AS INTEGER) AS order_year,
+    CAST(EXTRACT(QUARTER FROM o.invoice_at) AS INTEGER) AS order_quarter,
+    COUNT(*) AS orders_count,
+    SUM(COALESCE(li.line_count, 0)) AS line_items_count,
+    SUM(COALESCE(li.units_sold, 0)) AS units_sold,
+    ROUND(SUM(o.total), 2) AS header_revenue,
+    ROUND(SUM(COALESCE(li.lines_total, 0.0)), 2) AS lines_revenue,
+    ROUND(SUM(o.total) - SUM(COALESCE(li.lines_total, 0.0)), 2) AS variance_amount,
+    COUNT(*) FILTER (
+      WHERE li.invoice_id IS NULL
+        OR ABS(o.total - li.lines_total) > 0.01
+    ) AS mismatched_orders
+  FROM retail_orders o
+  LEFT JOIN line_items li
+    ON o.invoice_id = li.invoice_id
+  GROUP BY order_year, order_quarter
+  ORDER BY order_year ASC, order_quarter ASC;
+explanation: Pre-aggregating line items before left-joining to order headers avoids fan-out inflation and lets financial close checks verify zero penny variance across every fiscal quarter.
+---
+
+Financial reconciliation checks confirm that fact tables at two different grains (`retail_orders` vs `retail_order_items`) agree before quarterly reporting closes.
+
+1. Pre-aggregate `retail_order_items` by `invoice_id` to get `line_count`, `units_sold` (`SUM(quantity)`), and `lines_total` (`SUM(unit_price * quantity)`).
+2. `LEFT JOIN` onto `retail_orders o` and group by `order_year` (`CAST(EXTRACT(YEAR FROM o.invoice_at) AS INTEGER)`) and `order_quarter` (`CAST(EXTRACT(QUARTER FROM o.invoice_at) AS INTEGER)`).
+3. Return `order_year`, `order_quarter`, `orders_count`, `line_items_count`, `units_sold`, `header_revenue`, `lines_revenue`, `variance_amount`, and `mismatched_orders` (`li.invoice_id IS NULL OR ABS(o.total - li.lines_total) > 0.01`).
+
+Order by `order_year ASC, order_quarter ASC`.

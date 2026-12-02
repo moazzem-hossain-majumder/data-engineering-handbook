@@ -1,0 +1,129 @@
+---
+id: sql-152-interview-top-2-tracks-per-genre-ties
+title: Top-2 Tracks per Genre with Tie-Aware RANK
+type: sql
+difficulty: intermediate
+module: interview-prep
+tags:
+  - interview-prep
+  - window-functions
+  - top-n
+  - ties
+  - retail
+datasets:
+  - retail_order_items
+  - retail_tracks
+prompt: "Find the top-2 revenue-generating tracks per genre with competition ranking (RANK) across seven selected genres: 'Comedy', 'Drama', 'Hip Hop/Rap', 'Pop', 'Reggae', 'Science Fiction', and 'TV Shows'. First join retail_order_items oi and retail_tracks t ON t.track_id = oi.track_id for those genres and aggregate by t.genre_name, t.track_id, t.track_name to compute units_sold (SUM(oi.quantity)) and track_revenue (ROUND(SUM(oi.unit_price * oi.quantity), 2)). Then compute revenue_rank = RANK() OVER (PARTITION BY genre_name ORDER BY track_revenue DESC) and filter to revenue_rank <= 2. Return genre_name, track_id, track_name, units_sold, track_revenue, and revenue_rank, ordered by genre_name ASC, revenue_rank ASC, track_revenue DESC, track_id ASC."
+starterCode: |
+  WITH track_sales AS (
+    SELECT
+      t.genre_name,
+      t.track_id,
+      t.track_name,
+      SUM(oi.quantity) AS units_sold,
+      ROUND(SUM(oi.unit_price * oi.quantity), 2) AS track_revenue
+    FROM retail_order_items oi
+    JOIN retail_tracks t
+      ON t.track_id = oi.track_id
+    WHERE t.genre_name IN (
+      'Comedy', 'Drama', 'Hip Hop/Rap', 'Pop', 'Reggae', 'Science Fiction', 'TV Shows'
+    )
+    GROUP BY t.genre_name, t.track_id, t.track_name
+  )
+  SELECT
+    genre_name,
+    track_id,
+    track_name,
+    units_sold,
+    track_revenue
+  FROM track_sales
+  -- Rank tracks per genre using RANK() OVER (PARTITION BY genre_name ORDER BY track_revenue DESC) and filter revenue_rank <= 2
+  ORDER BY genre_name ASC, track_revenue DESC, track_id ASC
+  LIMIT 15;
+hints:
+  - 'Round track_revenue to 2 decimals inside the track_sales CTE so identical dollar amounts tie accurately in RANK().'
+  - 'Use RANK() (not ROW_NUMBER() or DENSE_RANK()) over PARTITION BY genre_name ORDER BY track_revenue DESC so rank-1 ties skip rank 2 while rank-2 ties are all preserved.'
+  - 'Filter WHERE revenue_rank <= 2 in an outer SELECT and order by genre_name ASC, revenue_rank ASC, track_revenue DESC, track_id ASC.'
+expectedQuery: |
+  WITH track_sales AS (
+    SELECT
+      t.genre_name,
+      t.track_id,
+      t.track_name,
+      SUM(oi.quantity) AS units_sold,
+      ROUND(SUM(oi.unit_price * oi.quantity), 2) AS track_revenue
+    FROM retail_order_items oi
+    JOIN retail_tracks t
+      ON t.track_id = oi.track_id
+    WHERE t.genre_name IN (
+      'Comedy', 'Drama', 'Hip Hop/Rap', 'Pop', 'Reggae', 'Science Fiction', 'TV Shows'
+    )
+    GROUP BY t.genre_name, t.track_id, t.track_name
+  ),
+  ranked_tracks AS (
+    SELECT
+      genre_name,
+      track_id,
+      track_name,
+      units_sold,
+      track_revenue,
+      RANK() OVER (PARTITION BY genre_name ORDER BY track_revenue DESC) AS revenue_rank
+    FROM track_sales
+  )
+  SELECT
+    genre_name,
+    track_id,
+    track_name,
+    units_sold,
+    track_revenue,
+    revenue_rank
+  FROM ranked_tracks
+  WHERE revenue_rank <= 2
+  ORDER BY genre_name ASC, revenue_rank ASC, track_revenue DESC, track_id ASC;
+orderByMatters: true
+solution: |
+  WITH track_sales AS (
+    SELECT
+      t.genre_name,
+      t.track_id,
+      t.track_name,
+      SUM(oi.quantity) AS units_sold,
+      ROUND(SUM(oi.unit_price * oi.quantity), 2) AS track_revenue
+    FROM retail_order_items oi
+    JOIN retail_tracks t
+      ON t.track_id = oi.track_id
+    WHERE t.genre_name IN (
+      'Comedy', 'Drama', 'Hip Hop/Rap', 'Pop', 'Reggae', 'Science Fiction', 'TV Shows'
+    )
+    GROUP BY t.genre_name, t.track_id, t.track_name
+  ),
+  ranked_tracks AS (
+    SELECT
+      genre_name,
+      track_id,
+      track_name,
+      units_sold,
+      track_revenue,
+      RANK() OVER (PARTITION BY genre_name ORDER BY track_revenue DESC) AS revenue_rank
+    FROM track_sales
+  )
+  SELECT
+    genre_name,
+    track_id,
+    track_name,
+    units_sold,
+    track_revenue,
+    revenue_rank
+  FROM ranked_tracks
+  WHERE revenue_rank <= 2
+  ORDER BY genre_name ASC, revenue_rank ASC, track_revenue DESC, track_id ASC;
+explanation: Using RANK() after pre-aggregating rounded track revenue handles revenue ties deterministically, retaining all tied rank-2 tracks while skipping rank 2 when 2+ tracks share rank 1.
+---
+
+Top-N per group questions with ties test whether you understand the exact difference between `ROW_NUMBER()`, `RANK()`, and `DENSE_RANK()`, plus deterministic tie-breakers in final `ORDER BY`.
+
+Across `'Comedy'`, `'Drama'`, `'Hip Hop/Rap'`, `'Pop'`, `'Reggae'`, `'Science Fiction'`, and `'TV Shows'`:
+
+1. Aggregate `retail_order_items` joined with `retail_tracks` by `(genre_name, track_id, track_name)` for `units_sold` and `track_revenue` (`ROUND(SUM(oi.unit_price * oi.quantity), 2)`).
+2. Compute `revenue_rank = RANK() OVER (PARTITION BY genre_name ORDER BY track_revenue DESC)`.
+3. Keep `revenue_rank <= 2` and order by `genre_name ASC, revenue_rank ASC, track_revenue DESC, track_id ASC`.

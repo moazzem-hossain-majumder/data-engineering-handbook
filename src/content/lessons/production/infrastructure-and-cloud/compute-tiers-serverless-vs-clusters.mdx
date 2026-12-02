@@ -1,0 +1,295 @@
+---
+title: Compute Tiers Serverless vs Clusters
+description: Match data workloads across serverless containers, auto-suspending SQL warehouses, ephemeral Spark clusters with Spot workers, and dedicated reservations while catching slot-skew waste.
+track: production
+module: infrastructure-and-cloud
+moduleNumber: 15
+order: 4
+difficulty: intermediate
+estimatedMinutes: 20
+prerequisites:
+  - docker-and-compose-for-data-stacks
+tags:
+  - serverless
+  - clusters
+  - spot-instances
+  - auto-suspend
+  - slot-skew
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+A team spins up an always-on 16-node Databricks/EMR Spark cluster for a daily ETL pipeline that takes 35 minutes at 02:00 AM, leaving 15 nodes idle for the remaining 23.4 hours every day. Another team runs unpartitioned `SELECT *` queries on a pay-per-TB-scanned serverless SQL engine 500 times a day. Both choices waste thousands of dollars every month. Worse, even on pay-per-second clusters, **skewed parallel slots** force 15 idle workers to sit billing at full hourly rates while one overloaded partition finishes. Picking the right compute tier and eliminating slot skew cuts cloud compute spend by `50%` to `85%`.
+
+## Core idea
+
+Four primary cloud compute tiers cover modern data workloads, each optimized for a distinct data size and duty cycle:
+
+1. **Serverless Containers & Single-Node Engines (AWS Fargate, Cloud Run, Lambda + DuckDB/Polars):** Zero cluster bootstrap delay (seconds vs 4-8 minutes for Spark), zero idle billing, and `4 GB to 64 GB` RAM per task. Ideal when active working sets fit in single-node memory or stream through DuckDB out-of-core execution.
+2. **Serverless Cloud SQL Warehouses (BigQuery On-Demand/Editions, Amazon Athena, Snowflake Auto-Suspend):**
+   - **Per-TB Scanned (Athena, BigQuery On-Demand):** Best for spiky ad-hoc exploration over tightly pruned/columnar Parquet (`~$5-$6.25/TB` scanned). Dangerous if dashboards hammer unpartitioned wide tables constantly!
+   - **Auto-Suspending Virtual Warehouses / Slot Reservations (Snowflake, BigQuery Editions):** Set `AUTO_SUSPEND = 60` seconds and `AUTO_RESUME = TRUE` so idle warehouses stop billing after one minute rather than burning credits overnight.
+3. **Ephemeral Job Clusters with Spot/Preemptible Workers (EMR, Dataproc, Databricks Jobs):** Spin up automatically for multi-terabyte shuffles and terminate upon completion. Place **workers** on **Spot / Preemptible VMs** (`60-80%` discount), while keeping the **Spark driver** on **On-Demand** so a spot reclamation never kills DAG metadata or forces full job restarts!
+4. **Always-On Dedicated Clusters:** Economical only when sustained utilization exceeds ~`65-75%` around the clock (continuous low-latency streaming or heavy multi-tenant BI concurrency).
+
+```mermaid
+flowchart TD
+  Work["Evaluate Daily Job"] --> Size{"Working Set <= 50 GB?"}
+  Size -->|"Yes (Single-Node DuckDB / Polars)"| Fargate["Serverless Container (Fargate / Cloud Run)"]
+  Size -->|"No (Multi-TB / Heavy SQL)"| Pattern{"Usage Pattern?"}
+  Pattern -->|"Spiky / Scheduled Batch"| Ephem["Ephemeral Cluster (On-Demand Driver + Spot Workers) or Auto-Suspend WH"]
+  Pattern -->|"Sustained > 70% Utilization"| Ded["Dedicated / Reserved Capacity"]
+```
+
+**The Slot-Skew Billing Multiplier:** Distributed engines bill total provisioned worker-hours (or slot-seconds) until the **slowest** task finishes (`wall_time = max(slot_time)`). If Slot 7 takes `4x` longer than average due to a skewed join or `GROUP BY` key, all sibling workers sit idle burning cloud dollars while waiting for Slot 7.
+
+## Worked example
+
+First, quantify **compute slot skew** across `8` hash-partitioned parallel worker slots processing `github_events` (`20,000` events) keyed by `actor_id` in DuckDB:
+
+```sql
+WITH actor_work AS (
+  SELECT
+    actor_id,
+    COUNT(*) AS events_processed
+  FROM github_events
+  GROUP BY actor_id
+),
+slot_load AS (
+  SELECT
+    ABS(HASH(actor_id)) % 8 AS compute_slot,
+    COUNT(*) AS distinct_actors,
+    SUM(events_processed) AS slot_events
+  FROM actor_work
+  GROUP BY 1
+)
+SELECT
+  compute_slot,
+  distinct_actors,
+  slot_events,
+  ROUND(1.0 * slot_events / AVG(slot_events) OVER (), 2) AS load_vs_avg,
+  MAX(slot_events) OVER () - slot_events AS wasted_idle_capacity_events
+FROM slot_load
+ORDER BY slot_events DESC;
+```
+
+DuckDB output:
+
+```text
+compute_slot | distinct_actors | slot_events | load_vs_avg | wasted_idle_capacity_events
+-------------+-----------------+-------------+-------------+----------------------------
+           7 |            1235 |        4571 |        1.83 |                           0
+           0 |            1221 |        3651 |        1.46 |                         920
+           5 |            1232 |        2383 |        0.95 |                        2188
+           4 |            1218 |        2285 |        0.91 |                        2286
+           3 |            1179 |        2078 |        0.83 |                        2493
+           2 |            1220 |        2009 |        0.80 |                        2562
+           1 |            1197 |        1514 |        0.61 |                        3057
+           6 |            1186 |        1509 |        0.60 |                        3062
+```
+
+Notice the hidden cluster inefficiency: all 8 slots hold nearly identical actor counts (`1,179` to `1,235`), yet bot activity (`github-actions[bot]` with `1,788` events) lands in Slot 7, pushing Slot 7 to `4,571` events (`1.83x` average). Slot 6 finishes after `1,509` events and sits idle for `3,062` event-equivalents waiting for Slot 7, wasting `45.3%` of total 8-slot compute time (`1 - 20000 / (8 * 4571)`).
+
+Second, build a Python **Compute Tier Monthly Cost Comparator** across three daily duty cycles (`0.5 hr/day`, `4 hr/day`, `18 hr/day`), modeling serverless containers vs ephemeral Spark (5 min spin-up overhead + On-Demand driver + 70%-discounted Spot workers) vs always-on clusters:
+
+```python
+def monthly_compute_costs(active_hours_per_day: float, days: int = 30) -> dict[str, float]:
+    # Serverless container: $0.18/hr (4 vCPU, 16 GB RAM), zero idle, ~10s boot
+    serverless_usd = active_hours_per_day * days * 0.18
+
+    # Ephemeral cluster: 1 On-Demand driver ($0.40/hr) + 8 Spot workers (8 * $0.12/hr = $0.96/hr)
+    # Includes 5 min (0.083 hr) bootstrap tax per run
+    ephem_bill_hours = (active_hours_per_day + 0.083) * days
+    ephemeral_cluster_usd = ephem_bill_hours * (0.40 + 0.96)
+
+    # Always-on cluster: 1 On-Demand driver ($0.40/hr) + 8 On-Demand workers (8 * $0.40/hr = $3.20/hr) * 24h
+    always_on_usd = 24.0 * days * (0.40 + 3.20)
+
+    return {
+        "serverless_container": round(serverless_usd, 2),
+        "ephemeral_spot_cluster": round(ephemeral_cluster_usd, 2),
+        "always_on_cluster": round(always_on_usd, 2),
+    }
+
+
+for hrs in (0.5, 4.0, 18.0):
+    print(f"active_hours_per_day={hrs:4.1f} -> {monthly_compute_costs(hrs)}")
+```
+
+Python output:
+
+```text
+active_hours_per_day= 0.5 -> {'serverless_container': 2.7, 'ephemeral_spot_cluster': 23.79, 'always_on_cluster': 2592.0}
+active_hours_per_day= 4.0 -> {'serverless_container': 21.6, 'ephemeral_spot_cluster': 166.59, 'always_on_cluster': 2592.0}
+active_hours_per_day=18.0 -> {'serverless_container': 97.2, 'ephemeral_spot_cluster': 737.79, 'always_on_cluster': 2592.0}
+```
+
+For single-node-sized jobs running 30 minutes daily, a serverless container costs **`$2.70/month`** compared to **`$2,592/month`** for an idle always-on cluster (`960x` cheaper!). Even when multi-TB shuffles mandate distributed Spark, switching from always-on On-Demand to ephemeral On-Demand-driver + Spot-worker clusters cuts monthly compute bills by `71%` to `99%`.
+
+## Common mistakes
+
+- **Putting the Spark/Ray driver node on Spot/Preemptible VMs:** Symptom: cloud providers reclaim the driver mid-shuffle after 90 minutes, destroying all stage metadata and forcing the entire batch job to restart from scratch! Fix: pin the single driver node to **On-Demand** and place only stateless **executor/worker nodes** on Spot instances.
+- **Spinning up a 10-node Spark cluster for 2 GB Parquet pipelines:** Symptom: spending 5 minutes booting JVM/YARN workers to execute a 12-second aggregation that DuckDB or Polars inside a serverless container finishes in 3 seconds for pennies. Fix: benchmark single-node DuckDB/Polars first before adopting distributed clusters.
+- **Leaving Snowflake/warehouse `AUTO_SUSPEND` at 10+ minutes (or disabled) on bursty ETL:** Symptom: running one 15-second query every 12 minutes keeps the virtual warehouse awake 24/7. Fix: set `AUTO_SUSPEND = 60` seconds for batch and ad-hoc warehouses (except high-frequency sub-minute dashboards where cache warmth justifies slightly longer windows).
+- **Ignoring partition skew in slot-billed clusters:** Symptom: scaling a cluster from 8 to 32 nodes leaves wall-clock runtime unchanged because 1 skewed bot/customer key saturates a single core. Fix: diagnose max-vs-avg slot skew and apply key salting or two-stage pre-aggregation.
+
+## Practice
+
+Analyze parallel compute slot skew in DuckDB and benchmark partition pruning savings on analytical scans:
+
+- <a href={withBase('/problems/sql-138-github-compute-slot-skew-cost/')}>Quantify Compute Slot Skew Cost Across GitHub Actors</a>: measure slot imbalance, straggler ratios, and idle slot waste on
+  `github_events`.
+- <a href={withBase('/problems/sql-136-parquet-partition-pruning-byte-savings/')}>Quantify Parquet Partition Pruning Byte Savings</a>: reduce pay-per-TB serverless warehouse bills via sargable
+  partition pruning.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="infra-compute-tiers"
+  questions={[
+    {
+      id: 'q1-spot-driver-trap',
+      prompt: 'When running an ephemeral Spark cluster with Spot/Preemptible capacity to cut costs, which node should stay On-Demand?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'All worker executors must be On-Demand while the driver runs on Spot.',
+          explanation: 'Reversing them wastes money on workers while exposing the fragile driver to sudden termination.',
+        },
+        {
+          label: 'B',
+          text: 'The Spark driver should run On-Demand while stateless worker executors run on Spot (with fallback to On-Demand if reclaimed).',
+          explanation: 'Losing a worker triggers quick task retries, whereas losing the driver kills the entire application.',
+        },
+        {
+          label: 'C',
+          text: 'Both driver and workers must use dedicated 3-year reservations for a 20-minute nightly job.',
+          explanation: 'Long-term dedicated reservations waste budget on low duty-cycle batch jobs.',
+        },
+        {
+          label: 'D',
+          text: 'Spot instances disable Parquet compression.',
+          explanation: 'Spot pricing alters VM preemption guarantees, not Parquet codecs.',
+        },
+      ],
+    },
+    {
+      id: 'q2-slot-skew-waste',
+      prompt:
+        'An 8-slot cluster bills per second until all slots finish. Seven slots finish in 2 minutes, while Slot 7 runs for 12 minutes due to one skewed actor key. How much slot capacity goes idle?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: '0% because serverless stops billing finished slots immediately.',
+          explanation: 'Cluster-bound and fixed-slot stages remain occupied until the straggler finishes.',
+        },
+        {
+          label: 'B',
+          text: '10% idle waste.',
+          explanation: 'Seven slots sitting idle for 10 of 12 minutes wastes far more than 10%.',
+        },
+        {
+          label: 'C',
+          text: 'Over 70% of provisioned slot-minutes sit idle (70 wasted out of 96 total slot-minutes) waiting for the single straggler task.',
+          explanation: 'Total stage slot-minutes = 8 * 12 = 96 while useful work consumed 7*2 + 12 = 26, wasting 70/96 (~72.9%).',
+        },
+        {
+          label: 'D',
+          text: 'Adding 8 more slots solves single-key skew automatically.',
+          explanation: 'All rows sharing one key still hash to a single task regardless of cluster width unless salted or pre-aggregated.',
+        },
+      ],
+    },
+    {
+      id: 'q3-single-node-vs-spark',
+      prompt: 'When does a single-node DuckDB or Polars serverless container consistently beat a managed Spark cluster?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'When daily input slices fit comfortably under ~50 GB and complete in seconds without paying a 5-minute cluster boot tax.',
+          explanation: 'Eliminating JVM startup and network shuffle overhead makes single-node vectorized engines faster and orders of magnitude cheaper on small-to-medium data.',
+        },
+        {
+          label: 'B',
+          text: 'Only when datasets exceed 100 TB.',
+          explanation: 'Multi-terabyte joins and shuffles exceeding single-node RAM/disk benefit from distributed clusters.',
+        },
+        {
+          label: 'C',
+          text: 'Whenever queries require zero SQL.',
+          explanation: 'Both DuckDB and Spark support SQL.',
+        },
+        {
+          label: 'D',
+          text: 'When datasets cannot fit in S3.',
+          explanation: 'Object storage holds both small and petabyte datasets.',
+        },
+      ],
+    },
+    {
+      id: 'q4-auto-suspend',
+      prompt: 'What operational risk occurs when configuring AUTO_SUSPEND = 3600 (1 hour) instead of 60 seconds on a Snowflake warehouse used for hourly 2-minute ETL jobs?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Queries fail after 60 seconds.',
+          explanation: 'AUTO_SUSPEND counts idle time after the last query finishes, not active query timeout.',
+        },
+        {
+          label: 'B',
+          text: 'Snowflake drops table schemas during suspension.',
+          explanation: 'Tables and storage persist completely independently of suspended compute.',
+        },
+        {
+          label: 'C',
+          text: 'Warehouse data deletes after 1 hour.',
+          explanation: 'Suspension pauses only virtual compute billing.',
+        },
+        {
+          label: 'D',
+          text: 'The warehouse never suspends between hourly 2-minute runs, billing 24 full hours of compute for 48 minutes of actual SQL work.',
+          explanation: 'Setting AUTO_SUSPEND = 60 saves ~95% of idle warehouse credits on hourly ETL.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (keep Spark drivers On-Demand and workers on Spot), 2-C (straggler skew idles sibling slots across the entire wall
+    time), 3-A (single-node DuckDB/Polars serverless containers beat Spark under ~50 GB with zero boot tax), 4-D (AUTO_SUSPEND = 60 prevents hourly jobs from keeping compute awake 24/7).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'MotherDuck: Big Data is Dead (Why Most Workloads Fit Single Nodes)',
+      url: 'https://motherduck.com/blog/big-data-is-dead/',
+      note: 'Empirical analysis of real-world analytical query sizes showing why single-node compute beats oversized clusters.',
+    },
+    {
+      title: 'AWS EMR Best Practices: Spot Instances & Instance Fleets',
+      url: 'https://docs.aws.amazon.com/emr/latest/ManagementGuide/emr-instance-fleet.html',
+      note: 'Mixing On-Demand core/master nodes with diversified Spot task pools safely.',
+    },
+    {
+      title: 'Snowflake Documentation: Auto-Suspend and Warehouse Credit Management',
+      url: 'https://docs.snowflake.com/en/user-guide/warehouses-considerations',
+      note: 'Balancing warehouse cache warmth against 60-second auto-suspend credit savings.',
+    },
+  ]}
+/>

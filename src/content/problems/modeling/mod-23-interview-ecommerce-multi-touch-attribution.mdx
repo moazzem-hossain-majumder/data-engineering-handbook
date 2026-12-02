@@ -1,0 +1,140 @@
+---
+id: mod-23-interview-ecommerce-multi-touch-attribution
+title: E-Commerce Multi-Touch Attribution Bridge Model
+type: modeling
+difficulty: intermediate
+module: interview-prep
+tags:
+  - interview-prep
+  - attribution
+  - bridge-table
+  - marketing-analytics
+  - ecommerce
+datasets:
+  - retail_orders
+  - retail_customers
+prompt: 'Design a multi-touch marketing attribution model linking customer orders to pre-purchase marketing touchpoints within a 30-day lookback window, supporting First-Touch, Linear, and Position-Based (40/20/40) models without inflating total order revenue.'
+starterCode: |
+  -- 1. Marketing touchpoints (ad clicks, email opens, organic visits):
+  CREATE TABLE fact_marketing_touchpoints (
+    ...
+  );
+
+  -- 2. Conversion orders fact:
+  CREATE TABLE fact_attributed_orders (
+    ...
+  );
+
+  -- 3. Multi-model attribution bridge table (1 row per order_id, touchpoint_id, model_name):
+  CREATE TABLE bridge_order_attribution (
+    ...
+  );
+
+  -- 4. SQL computing weights (Linear & 40/20/40) and reconciling channel totals to exact order revenue:
+hints:
+  - "Bind touchpoints to an order only when touchpoint_at <= ordered_at and touchpoint_at >= ordered_at - INTERVAL '30 days', excluding direct/unattributed visits if a paid touch exists."
+  - 'Ensure attribution weights sum to exactly 1.000000 per (order_id, attribution_model); assign any rounding residual on the last or first touchpoint so revenue totals match to the cent.'
+  - 'For Position-Based (40/20/40), handle edge cases cleanly: 1 touch gets 1.0, 2 touches get 0.5 each, and 3+ touches split 0.40 first, 0.40 last, and 0.20 / (N - 2) across middle touches.'
+solution: |
+  CREATE TABLE dim_marketing_channel (
+    channel_id VARCHAR(32) PRIMARY KEY,
+    channel_name VARCHAR(64) NOT NULL,
+    channel_group VARCHAR(32) NOT NULL CHECK (channel_group IN ('PAID', 'OWNED', 'ORGANIC'))
+  );
+
+  -- Grain: 1 row per marketing touchpoint interaction
+  CREATE TABLE fact_marketing_touchpoints (
+    touchpoint_id VARCHAR(64) PRIMARY KEY,
+    customer_id VARCHAR(64) NOT NULL,
+    channel_id VARCHAR(32) NOT NULL REFERENCES dim_marketing_channel(channel_id),
+    campaign_id VARCHAR(64) NOT NULL,
+    touchpoint_at TIMESTAMP NOT NULL
+  );
+
+  -- Grain: 1 row per completed conversion order
+  CREATE TABLE fact_attributed_orders (
+    order_id VARCHAR(64) PRIMARY KEY,
+    customer_id VARCHAR(64) NOT NULL,
+    ordered_at TIMESTAMP NOT NULL,
+    net_order_revenue NUMERIC(12, 2) NOT NULL CHECK (net_order_revenue >= 0)
+  );
+
+  -- Attribution Bridge Table (Grain: 1 row per order_id + touchpoint_id + attribution_model)
+  CREATE TABLE bridge_order_attribution (
+    order_id VARCHAR(64) NOT NULL REFERENCES fact_attributed_orders(order_id),
+    touchpoint_id VARCHAR(64) NOT NULL REFERENCES fact_marketing_touchpoints(touchpoint_id),
+    attribution_model VARCHAR(32) NOT NULL CHECK (
+      attribution_model IN ('FIRST_TOUCH', 'LAST_TOUCH', 'LINEAR', 'POSITION_40_20_40')
+    ),
+    touch_rank_asc INTEGER NOT NULL,
+    total_touches INTEGER NOT NULL,
+    allocation_weight NUMERIC(10, 6) NOT NULL CHECK (allocation_weight >= 0 AND allocation_weight <= 1),
+    PRIMARY KEY (order_id, touchpoint_id, attribution_model)
+  );
+
+  -- Query 1: Populate / Compute Multi-Model Weights over a 30-day lookback window
+  WITH eligible_touches AS (
+    SELECT
+      o.order_id,
+      o.net_order_revenue,
+      t.touchpoint_id,
+      t.channel_id,
+      t.touchpoint_at,
+      ROW_NUMBER() OVER (PARTITION BY o.order_id ORDER BY t.touchpoint_at ASC, t.touchpoint_id ASC) AS touch_pos,
+      COUNT(*) OVER (PARTITION BY o.order_id) AS touch_cnt
+    FROM fact_attributed_orders o
+    JOIN fact_marketing_touchpoints t
+      ON o.customer_id = t.customer_id
+     AND t.touchpoint_at <= o.ordered_at
+     AND t.touchpoint_at >= o.ordered_at - INTERVAL '30 days'
+  ),
+  weighted_touches AS (
+    SELECT
+      order_id,
+      touchpoint_id,
+      channel_id,
+      net_order_revenue,
+      touch_pos,
+      touch_cnt,
+      CASE WHEN touch_pos = 1 THEN 1.000000 ELSE 0.000000 END AS w_first_touch,
+      ROUND(1.0 / touch_cnt, 6) AS w_linear,
+      CASE
+        WHEN touch_cnt = 1 THEN 1.000000
+        WHEN touch_cnt = 2 THEN 0.500000
+        WHEN touch_pos = 1 THEN 0.400000
+        WHEN touch_pos = touch_cnt THEN 0.400000
+        ELSE ROUND(0.200000 / (touch_cnt - 2), 6)
+      END AS w_position_40_20_40
+    FROM eligible_touches
+  )
+  -- Channel Attribution Comparison Report
+  SELECT
+    c.channel_name,
+    ROUND(SUM(w.net_order_revenue * w.w_first_touch), 2) AS first_touch_revenue,
+    ROUND(SUM(w.net_order_revenue * w.w_linear), 2) AS linear_revenue,
+    ROUND(SUM(w.net_order_revenue * w.w_position_40_20_40), 2) AS position_based_revenue
+  FROM weighted_touches w
+  JOIN dim_marketing_channel c
+    ON w.channel_id = c.channel_id
+  GROUP BY c.channel_name
+  ORDER BY position_based_revenue DESC;
+
+  -- Query 2: Weight Sum Conservation Invariant (must return 0 rows)
+  SELECT
+    order_id,
+    attribution_model,
+    SUM(allocation_weight) AS total_weight
+  FROM bridge_order_attribution
+  GROUP BY order_id, attribution_model
+  HAVING ABS(SUM(allocation_weight) - 1.000000) > 0.00001;
+rubric:
+  - 'Models touchpoints, orders, and an attribution bridge table keyed by (order_id, touchpoint_id, attribution_model).'
+  - 'Enforces bounded lookback window filtering (touchpoint_at <= ordered_at and within 30 days) before assigning ranks.'
+  - 'Correctly implements Position-Based (40/20/40) edge cases for 1, 2, and 3+ touchpoints as well as First-Touch and Linear weights.'
+  - 'Includes a conservation invariant query verifying allocation_weight sums to 1.0 per order and model so channel revenues match total order revenue.'
+explanation: 'Marketing teams often compare attribution models side by side. Storing pre-computed weights per (order_id, touchpoint_id, attribution_model) in a bridge table lets analysts switch between First-Touch, Linear, and Position-Based views while guaranteeing channel-level sums equal exact store revenue.'
+---
+
+A growth analytics team wants to stop relying exclusively on last-click attribution for `retail_orders` and `retail_customers`. A single customer frequently clicks a paid search ad, reads an email newsletter, and converts via an affiliate link within 14 days.
+
+Design the multi-touch attribution schema and bridge table, implement the 30-day lookback window and weight calculations for First-Touch, Linear, and Position-Based (40/20/40) models, and include a conservation check proving channel revenue totals never exceed actual order revenue.

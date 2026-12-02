@@ -1,0 +1,325 @@
+---
+title: Case Study Rideshare Dynamic Pricing
+description: Architect a sub-second geospatial supply-and-demand surge pricing pipeline using H3 hex cells, sliding Flink windows, Redis state, and historical Iceberg replay.
+track: career
+module: data-engineering-system-design
+moduleNumber: 19
+order: 4
+difficulty: advanced
+estimatedMinutes: 30
+prerequisites:
+  - case-study-web-clickstream-pipeline
+  - feature-stores-offline-and-online
+tags:
+  - case-study
+  - geospatial
+  - dynamic-pricing
+  - sliding-windows
+  - redis
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+At 17:05 during a sudden Manhattan rainstorm, thousands of commuters open a rideshare app simultaneously while available drivers drop off nearby. Dynamic surge pricing has less than 5 seconds to detect the local supply-demand imbalance inside a specific neighborhood, smooth out momentary noise so prices do not ping-pong wildly between `1.0x` and `2.5x`, and serve the updated multiplier at `100,000+` quote reads per second to mobile riders. Designing this geospatial streaming system highlights **spatial sharding**, **sliding-window aggregation**, **hysteresis damping**, and **offline ML training parity**.
+
+Unlike passive reporting dashboards where a 10-minute delay barely registers, marketplace pricing is an automated control loop. Over-surging an empty block drives riders to competing apps, while under-surging during a stadium concert exit leaves riders stranded for 25 minutes because drivers have no financial incentive to relocate into heavy gridlock. Data engineers own the real-time telemetry backbone that computes trustworthy supply and demand ratios under heavy burst traffic while preserving exact historical pricing snapshots for elasticity modeling and regulatory audits.
+
+## Core idea
+
+A dynamic pricing telemetry pipeline combines real-time geospatial streams with ultra-fast key-value state across five coordinated stages:
+
+1. **Spatial Indexing via Discrete Hex Grids (Uber H3 / Google S2):**
+   Raw GPS coordinates `(lat, lon)` are continuous floats that cannot be grouped cleanly in a `GROUP BY`. Map every driver ping (every 4 seconds) and rider quote request onto a hierarchical hexagonal index such as **H3 Resolution 8** (~`0.74 km^2` per cell). Hexagons have uniform neighbor distances across all six sides, avoiding the corner-distortion artifacts of square grids and allowing clean k-ring spatial smoothing across adjacent neighborhoods.
+2. **Partitioning by Spatial Cell (`h3_cell_id`):**
+   Publish driver heartbeats and rider search events to Kafka keyed by `h3_cell_id` (or parent Resolution 6 city-region key when neighbor smoothing is needed). Every event for a neighborhood lands on the same Flink task, eliminating cross-node shuffle during window updates.
+3. **Sliding Windows, Deduplication & Hysteresis Damping:**
+   Compute supply (`COUNT(DISTINCT available_driver_id)`) and demand (`COUNT(DISTINCT active_rider_id)`) over a **5-minute sliding window advancing every 30 seconds** (`SLIDE 30s, SIZE 5m`). Apply **smoothing / hysteresis** (exponential moving average plus step-change caps like `max_delta = +-0.2x` per tick) so one driver crossing a hex boundary never spikes fares abruptly. Keep airport pickup staging queues and restricted dispatch zones isolated as explicit virtual polygons so queue waiting times do not distort street-hailing multipliers.
+4. **Online Surge State (Redis) + Offline Audit/Training (Iceberg):**
+   - **Redis Cluster:** stores `(h3_cell_id -> {surge_multiplier, supply, demand, updated_at})` with a short **90-second TTL**. Pricing microservices read Redis in under 2 ms. If a stream job stalls, expired TTL keys safely fall back to `1.0x` baseline pricing rather than locking stale `3.0x` surge indefinitely.
+   - **Iceberg Lakehouse:** logs every raw GPS ping, computed surge quote, and realized trip outcome so data scientists replay historical storms and train elasticity models without training-serving skew.
+5. **Quote-to-Booking Idempotency Lock:**
+   When a rider previews a fare quote, issue a short-lived signed `quote_id` valid for 2 to 3 minutes so the rider's checkout price matches the quoted price even if the background window advances mid-tap. Persisting `quote_id` alongside the computed multiplier ensures billing disputes resolve cleanly against exact quoted snapshots.
+6. **Observability, Driver Incentives & Backpressure Guardrails:**
+   Track end-to-end event-time watermark lag, Redis write latency, and surge-cap saturation metrics in Prometheus. If a regional Kafka partition falls behind by more than 45 seconds, trigger an alert and allow Redis TTL expiration to fall back safely rather than applying outdated congestion multipliers. Pair this real-time dashboard with automated hourly reconciliation comparing Redis quoted multipliers against realized trip receipts logged in Iceberg so pricing anomalies are audited within minutes. Stream those same H3 cell heatmaps to the driver companion app so idle drivers see rising demand zones early and naturally rebalance city supply before surge peaks spiral upward.
+
+```mermaid
+flowchart LR
+  Drivers["Driver GPS Pings (Every 4s)"] --> H3["H3 Hex Indexer (Res 8 Cell ID)"]
+  Riders["Rider Fare Quote Requests"] --> H3
+  H3 -->|"Keyed by h3_cell_id"| Kafka["Kafka Spatial Telemetry Topic"]
+  Kafka --> Flink["Flink Sliding Window (5m Size / 30s Slide + Damping)"]
+  Flink -->|"Upsert Multiplier (90s TTL)"| Redis["Redis Online Surge Store (Sub-2ms Reads)"]
+  Flink -->|"Append Quote & Feature Log"| Lake["Iceberg Historical Audit & ML Store"]
+```
+
+## Worked example
+
+First, simulate 15-minute spatial demand-and-fare windows across Manhattan taxi zones in DuckDB by joining `nyc_yellow_taxi` with `nyc_taxi_zones` (`pu_location_id = location_id`) and identifying high-demand zone-windows:
+
+```sql
+WITH manhattan_windows AS (
+  SELECT
+    z.zone,
+    DATE_TRUNC('hour', t.pickup_at)
+      + INTERVAL '15 minutes' * FLOOR(EXTRACT(MINUTE FROM t.pickup_at) / 15) AS window_start,
+    COUNT(*) AS demand_trips,
+    ROUND(AVG(t.fare_amount), 2) AS avg_fare,
+    ROUND(AVG(t.trip_distance), 2) AS avg_miles
+  FROM nyc_yellow_taxi t
+  JOIN nyc_taxi_zones z
+    ON z.location_id = t.pu_location_id
+  WHERE z.borough = 'Manhattan'
+    AND t.fare_amount > 0
+    AND t.pickup_at BETWEEN TIMESTAMP '2024-01-15 17:00:00' AND TIMESTAMP '2024-01-15 18:59:59'
+  GROUP BY z.zone, window_start
+)
+SELECT
+  zone,
+  window_start,
+  demand_trips,
+  avg_fare,
+  avg_miles,
+  ROUND(GREATEST(1.0, LEAST(2.5, 1.0 + (demand_trips - 5) * 0.08)), 2) AS simulated_surge
+FROM manhattan_windows
+WHERE demand_trips >= 5
+ORDER BY demand_trips DESC, window_start ASC
+LIMIT 8;
+```
+
+DuckDB output:
+
+```text
+zone           | window_start        | demand_trips | avg_fare | avg_miles | simulated_surge
+---------------+---------------------+--------------+----------+-----------+----------------
+Midtown Center | 2024-01-15 17:15:00 |            6 |    12.57 |      1.92 |            1.08
+```
+
+Notice how `Midtown Center` crosses the 5-trip threshold during the `17:15` evening rush window, triggering a modest `1.08x` multiplier while quieter zones remain at baseline `1.00x`.
+
+Second, implement a Python **surge damping & Redis state calculator** over `nyc_yellow_taxi.parquet` (via `DATA_DIR`) that tracks `Midtown Center` (`pu_location_id = 161`) across 15-minute rush-hour ticks, caps per-tick surge swings (`max_step = 0.20`), and verifies Redis memory sizing for 50,000 active global H3 cells:
+
+```python
+import os
+from pathlib import Path
+import duckdb
+
+data_dir = Path(os.environ.get("DATA_DIR", "public/data"))
+con = duckdb.connect()
+taxi_path = (data_dir / "nyc_yellow_taxi.parquet").as_posix()
+
+windows = con.execute(
+    f"""
+    SELECT
+      DATE_TRUNC('hour', pickup_at)
+        + INTERVAL '15 minutes' * FLOOR(EXTRACT(MINUTE FROM pickup_at) / 15) AS win_start,
+      COUNT(*) AS demand_trips
+    FROM read_parquet('{taxi_path}')
+    WHERE pu_location_id = 161
+      AND pickup_at BETWEEN TIMESTAMP '2024-01-15 16:00:00' AND TIMESTAMP '2024-01-15 19:59:59'
+    GROUP BY 1
+    ORDER BY 1 ASC
+    """
+).fetchall()
+
+prev_surge = 1.0
+simulated_supply = 6  # fixed local idle drivers for demonstration
+max_step = 0.20
+
+for win_start, demand in windows[:8]:
+    ratio = demand / max(simulated_supply, 1)
+    raw_surge = max(1.0, min(2.5, round(0.8 + 0.4 * ratio, 2)))
+    damped_surge = round(
+        max(prev_surge - max_step, min(prev_surge + max_step, raw_surge)), 2
+    )
+    prev_surge = damped_surge
+    print(f"{win_start} | demand={demand:2d} | raw={raw_surge:.2f}x | damped={damped_surge:.2f}x")
+
+active_h3_cells = 50_000
+bytes_per_redis_entry = 160
+print(f"Redis footprint for {active_h3_cells} active H3 cells: {active_h3_cells * bytes_per_redis_entry / (1024*1024):.2f} MiB")
+```
+
+Python output:
+
+```text
+2024-01-15 16:30:00 | demand= 1 | raw=1.00x | damped=1.00x
+2024-01-15 17:00:00 | demand= 2 | raw=1.00x | damped=1.00x
+2024-01-15 17:15:00 | demand= 6 | raw=1.20x | damped=1.20x
+2024-01-15 17:30:00 | demand= 1 | raw=1.00x | damped=1.00x
+2024-01-15 18:00:00 | demand= 1 | raw=1.00x | damped=1.00x
+2024-01-15 18:30:00 | demand= 1 | raw=1.00x | damped=1.00x
+2024-01-15 18:45:00 | demand= 1 | raw=1.00x | damped=1.00x
+2024-01-15 19:45:00 | demand= 1 | raw=1.00x | damped=1.00x
+Redis footprint for 50000 active H3 cells: 7.63 MiB
+```
+
+Notice how `17:15` peaks cleanly at `1.20x` (`6` demand trips against `6` local drivers) and decays smoothly back to `1.00x` within the `0.20x` step cap, while `50,000` active H3 cells consume just `7.63 MiB` in Redis! Even with 3x replication and metadata keys, global online surge state fits comfortably in a small Redis cluster. Storing each historical quote snapshot in Iceberg alongside realized booking conversion lets data scientists evaluate price elasticity offline without distorting live production multipliers or introducing training-serving skew across neighborhoods.
+
+## Common mistakes
+
+- **Counting raw driver GPS pings instead of `COUNT(DISTINCT driver_id)` in supply windows:** Symptom: one idle driver sending a GPS ping every 4 seconds contributes `75` "drivers" in a 5-minute window, hiding a real supply shortage and suppressing needed surge. Fix: deduplicate by `driver_id` inside each spatial window using Flink `MapState` or HyperLogLog/exact sets.
+- **Serving surge multipliers from Redis without a short TTL:** Symptom: a Flink job crashes during a snowstorm, leaving a `2.8x` surge multiplier stuck in Redis for hours after traffic clears. Fix: enforce a short TTL (e.g., 90 seconds) on every Redis surge key so stale states degrade safely to `1.0x`.
+- **Logging only the final fare amount without the exact surge multiplier and supply/demand snapshot shown to the rider:** Symptom: customer disputes or elasticity ML models cannot explain why two riders received different prices 40 seconds apart. Fix: persist `(quote_id, h3_cell_id, surge_multiplier, supply_count, demand_count, quoted_at)` to Iceberg for full auditability and offline model training.
+- **Using city-wide partitions instead of fine-grained H3 cells:** Symptom: airport surge spills over into quiet residential suburbs 15 miles away, or one mega-city partition bottlenecks stream throughput. Fix: key Kafka/Flink state by H3 Resolution 8 cells (with neighbor ring smoothing if needed).
+- **Skipping neighbor-ring smoothing on sparse suburban boundary cells:** Symptom: one hex cell shows `2.1x` surge while its immediate neighbor 400 meters away stays `1.0x`, causing drivers to game boundaries and riders to abandon quotes. Fix: blend each cell's raw supply/demand ratio with a weighted 1-ring H3 neighbor average (`kRing(cell, 1)`) before applying hysteresis damping.
+- **Letting late GPS pings from underground garages skew real-time window closures:** Symptom: driver pings delayed 3 minutes inside tunnels arrive after the 30-second window slide and distort subsequent windows. Fix: attach an explicit event-time watermark (`event_ts - 60s`) and drop pings older than the active 5-minute window rather than shifting them into current supply.
+
+## Practice
+
+Design a complete rideshare surge telemetry pipeline and practice sliding event-time windows:
+
+- <a href={withBase('/problems/sys-02-rideshare-dynamic-pricing-telemetry/')}>Rideshare Dynamic Pricing Telemetry Pipeline</a>: architect H3 spatial indexing, Flink sliding windows, Redis TTL serving,
+  and Iceberg ML replay.
+- <a href={withBase('/labs/05-kafka-windowed-aggregation/')}>Lab 05: Kafka Windowed Aggregation and Watermarks</a>: implement stateful window aggregation and late-arrival watermarks on streaming
+  topics.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="sysdesign-rideshare-pricing"
+  questions={[
+    {
+      id: 'q1-distinct-drivers',
+      prompt: 'Driver apps emit GPS pings every 4 seconds. What happens if the Flink supply counter uses COUNT(*) instead of COUNT(DISTINCT driver_id) over a 5-minute window?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Each driver is counted ~75 times per 5-minute window, wildly overstating supply and breaking surge detection.',
+          explanation: 'Window supply must count unique active drivers rather than raw heartbeat volume.',
+        },
+        {
+          label: 'B',
+          text: 'Redis deletes the H3 cell automatically.',
+          explanation: 'Redis simply overwrites whatever scalar value Flink computes.',
+        },
+        {
+          label: 'C',
+          text: 'Kafka rejects duplicate driver IDs.',
+          explanation: 'Kafka appends all heartbeat messages faithfully.',
+        },
+        {
+          label: 'D',
+          text: 'H3 hex resolution switches from 8 to 1.',
+          explanation: 'Spatial resolution is deterministic from coordinates.',
+        },
+      ],
+    },
+    {
+      id: 'q2-redis-ttl',
+      prompt: 'Why should dynamic pricing multipliers written to Redis carry a short expiration TTL (such as 90 seconds)?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'To shrink Parquet files in S3.',
+          explanation: 'Redis TTLs affect only online cache keys, not S3 Parquet files.',
+        },
+        {
+          label: 'B',
+          text: 'Because Redis cannot store floating-point numbers past 90 seconds.',
+          explanation: 'Redis persists keys indefinitely unless a TTL or eviction applies.',
+        },
+        {
+          label: 'C',
+          text: 'If the streaming job stalls or lags, expired keys automatically fail safe back to 1.0x baseline pricing instead of serving stale extreme surge values.',
+          explanation: 'Short TTLs act as a safety circuit breaker against stale surge prices.',
+        },
+        {
+          label: 'D',
+          text: 'To prevent riders from ordering consecutive trips.',
+          explanation: 'TTLs govern feature freshness, not user rate limits.',
+        },
+      ],
+    },
+    {
+      id: 'q3-h3-hex',
+      prompt: 'Why do geospatial mobility systems prefer hexagonal grids (Uber H3) over rectangular latitude/longitude squares?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Hexagons require no floating-point coordinates from GPS.',
+          explanation: 'GPS coordinates are still mapped into H3 cell IDs at ingestion.',
+        },
+        {
+          label: 'B',
+          text: 'All six neighbors of a hexagon sit at uniform center-to-center distances, preventing corner-diagonal distortion when smoothing across adjacent neighborhoods.',
+          explanation: 'Uniform neighbor geometry simplifies spatial smoothing and radius queries.',
+        },
+        {
+          label: 'C',
+          text: 'SQL GROUP BY only works on hexagonal strings.',
+          explanation: 'SQL groups any discrete bucket key.',
+        },
+        {
+          label: 'D',
+          text: 'Hexagons eliminate the need for Kafka partitions.',
+          explanation: 'H3 cell IDs serve as the Kafka partition keys.',
+        },
+      ],
+    },
+    {
+      id: 'q4-hysteresis',
+      prompt: 'What problem does hysteresis damping (or step-change capping) solve in dynamic pricing?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Encrypting driver PII in Kafka.',
+          explanation: 'Damping is a numeric smoothing technique, not encryption.',
+        },
+        {
+          label: 'B',
+          text: 'Converting UTC timestamps to local timezones.',
+          explanation: 'Damping operates on multiplier stability across ticks.',
+        },
+        {
+          label: 'C',
+          text: 'Compacting small Iceberg Parquet files.',
+          explanation: 'Damping applies to streaming price outputs.',
+        },
+        {
+          label: 'D',
+          text: 'Preventing erratic price flip-flopping from noisy 30-second fluctuations, giving riders consistent fare quotes during checkout.',
+          explanation: 'Capping step deltas and smoothing windows stabilizes rider experience.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-A (count distinct driver_id, not raw 4s pings), 2-C (Redis TTL ensures safe fallback to 1.0x if Flink stalls), 3-B
+    (hexagons give uniform neighbor distances for spatial smoothing), 4-D (damping prevents erratic price oscillations).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Uber H3: Hexagonal Hierarchical Spatial Index',
+      url: 'https://h3geo.org/docs/',
+      note: 'Reference documentation on H3 resolutions, neighbor ring traversal (kRing), and geospatial indexing.',
+    },
+    {
+      title: 'Uber Engineering: Real-Time Marketplaces & Surge',
+      url: 'https://www.uber.com/blog/engineering/',
+      note: 'Production architecture articles covering geospatial dispatch, Flink streaming, and marketplace pricing.',
+    },
+    {
+      title: 'Redis Key Expiration (EXPIRE / TTL) Patterns',
+      url: 'https://redis.io/docs/latest/commands/expire/',
+      note: 'Safe cache expiration semantics for time-bounded operational serving state.',
+    },
+  ]}
+/>

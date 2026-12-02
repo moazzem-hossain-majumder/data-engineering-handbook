@@ -1,0 +1,117 @@
+---
+id: py-66-point-in-time-feature-lookup
+title: Point-in-Time ASOF Feature Store Lookup
+type: python
+difficulty: advanced
+module: serving-and-analytics-engineering
+tags:
+  - feature-store
+  - point-in-time
+  - asof-join
+  - ml-data
+prompt: Implement asof_feature_join(entities, features, ttl_seconds=None) to attach the latest feature snapshot with feature_ts <= event_ts per entity without future data leakage, enforcing an optional TTL expiry window.
+starterCode: |
+  from bisect import bisect_right
+
+
+  def asof_feature_join(
+      entities: list[dict[str, object]],
+      features: list[dict[str, object]],
+      ttl_seconds: int | None = None,
+  ) -> list[dict[str, object]]:
+      # Index features per entity_id sorted by feature_ts and use bisect_right for O((E + F) log F) ASOF lookup
+      raise NotImplementedError
+hints:
+  - 'Validate ttl_seconds is None or >= 0 (ValueError otherwise).'
+  - 'Group features by entity_id and sort each entity list by feature_ts ascending, keeping parallel lists of timestamps and payloads.'
+  - 'Use bisect_right(ts_list, event_ts) - 1 to locate the latest snapshot <= event_ts; drop matches where event_ts - feature_ts > ttl_seconds.'
+solution: |
+  from bisect import bisect_right
+
+
+  def asof_feature_join(
+      entities: list[dict[str, object]],
+      features: list[dict[str, object]],
+      ttl_seconds: int | None = None,
+  ) -> list[dict[str, object]]:
+      if ttl_seconds is not None and ttl_seconds < 0:
+          raise ValueError(f"ttl_seconds must be >= 0, got {ttl_seconds}")
+
+      grouped: dict[str, list[tuple[int, dict[str, object]]]] = {}
+      for feat in features:
+          eid = str(feat["entity_id"])
+          fts = int(feat["feature_ts"])  # type: ignore[arg-type]
+          vals = dict(feat["values"])  # type: ignore[arg-type]
+          grouped.setdefault(eid, []).append((fts, vals))
+
+      ts_index: dict[str, list[int]] = {}
+      val_index: dict[str, list[dict[str, object]]] = {}
+      for eid, pairs in grouped.items():
+          pairs.sort(key=lambda item: item[0])
+          ts_index[eid] = [p[0] for p in pairs]
+          val_index[eid] = [p[1] for p in pairs]
+
+      enriched: list[dict[str, object]] = []
+      for ent in entities:
+          eid = str(ent["entity_id"])
+          ets = int(ent["event_ts"])  # type: ignore[arg-type]
+          row = dict(ent)
+
+          timestamps = ts_index.get(eid)
+          if not timestamps:
+              row["feature_ts"] = None
+              row["features"] = None
+              enriched.append(row)
+              continue
+
+          pos = bisect_right(timestamps, ets) - 1
+          if pos < 0:
+              row["feature_ts"] = None
+              row["features"] = None
+          else:
+              matched_ts = timestamps[pos]
+              if ttl_seconds is not None and (ets - matched_ts) > ttl_seconds:
+                  row["feature_ts"] = None
+                  row["features"] = None
+              else:
+                  row["feature_ts"] = matched_ts
+                  row["features"] = dict(val_index[eid][pos])
+          enriched.append(row)
+
+      return enriched
+tests: |
+  def test_asof_join_avoids_future_leakage_and_enforces_ttl():
+      entities = [
+          {"entity_id": "u1", "event_ts": 100, "label": 0},
+          {"entity_id": "u1", "event_ts": 250, "label": 1},
+          {"entity_id": "u1", "event_ts": 500, "label": 0},
+          {"entity_id": "u2", "event_ts": 150, "label": 1},
+      ]
+      features = [
+          {"entity_id": "u1", "feature_ts": 300, "values": {"txn_7d": 9}},
+          {"entity_id": "u1", "feature_ts": 120, "values": {"txn_7d": 3}},
+          {"entity_id": "u1", "feature_ts": 250, "values": {"txn_7d": 5}},
+      ]
+      res = asof_feature_join(entities, features, ttl_seconds=150)
+      assert res[0]["feature_ts"] is None and res[0]["features"] is None  # no snapshot <= 100
+      assert res[1]["feature_ts"] == 250 and res[1]["features"] == {"txn_7d": 5}
+      assert res[2]["feature_ts"] is None and res[2]["features"] is None  # 500 - 300 = 200 > ttl 150
+      assert res[3]["feature_ts"] is None and res[3]["features"] is None  # u2 missing
+
+
+  def test_without_ttl_accepts_arbitrarily_old_snapshot():
+      entities = [{"entity_id": "u1", "event_ts": 1000}]
+      features = [{"entity_id": "u1", "feature_ts": 10, "values": {"score": 0.8}}]
+      res = asof_feature_join(entities, features, ttl_seconds=None)
+      assert res == [{"entity_id": "u1", "event_ts": 1000, "feature_ts": 10, "features": {"score": 0.8}}]
+explanation: Binary-searching sorted per-entity feature timestamps with feature_ts <= event_ts and a strict TTL guarantees training datasets never leak post-event signals or stale features.
+---
+
+Implement `asof_feature_join(entities: list[dict[str, object]], features: list[dict[str, object]], ttl_seconds: int | None = None) -> list[dict[str, object]]`.
+
+Requirements:
+
+- Validate `ttl_seconds is None or ttl_seconds >= 0` (`ValueError` otherwise).
+- For each entity record `{"entity_id", "event_ts", ...}`, attach the latest feature snapshot for that `entity_id` with `feature_ts <= event_ts`.
+- If `ttl_seconds` is provided and `event_ts - feature_ts > ttl_seconds`, or if no eligible snapshot exists, set `"feature_ts": None` and `"features": None`.
+- Preserve input entity order without mutating caller dictionaries.

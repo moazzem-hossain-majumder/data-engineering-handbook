@@ -1,0 +1,93 @@
+---
+id: sql-131-earthquake-freshness-and-completeness-check
+title: Seismic Feed Freshness and Completeness Audit
+type: sql
+difficulty: intermediate
+module: data-quality-and-testing
+tags:
+  - data-quality
+  - freshness
+  - completeness
+  - earthquakes
+datasets:
+  - usgs_earthquakes
+prompt: "Audit source freshness and field completeness per regional seismic network in usgs_earthquakes. Extract network_code = REGEXP_EXTRACT(id, '^[a-z]+') and compare each network's latest occurred_at against the catalog-wide MAX(occurred_at). Group by network_code and return network_code, total_events (COUNT(*)), latest_event_at (MAX(occurred_at)), freshness_lag_hours (DATE_DIFF('hour', MAX(occurred_at), MAX(catalog_max_at))), negative_depth_rows (depth_km < 0), unreviewed_rows (status != 'reviewed'), and completeness_pass_pct (ROUND(100.0 * COUNT(*) FILTER (WHERE depth_km >= 0 AND magnitude IS NOT NULL AND status = 'reviewed') / COUNT(*), 2)), ordered by total_events DESC, network_code ASC."
+starterCode: |
+  WITH catalog_wm AS (
+    SELECT MAX(occurred_at) AS catalog_max_at
+    FROM usgs_earthquakes
+  )
+  SELECT
+    REGEXP_EXTRACT(id, '^[a-z]+') AS network_code,
+    COUNT(*) AS total_events,
+    MAX(occurred_at) AS latest_event_at
+  FROM usgs_earthquakes
+  CROSS JOIN catalog_wm
+  -- Add freshness_lag_hours, negative_depth_rows, unreviewed_rows, and completeness_pass_pct
+  GROUP BY network_code
+  ORDER BY total_events DESC, network_code ASC;
+hints:
+  - "Cross-join a 1-row CTE holding MAX(occurred_at) AS catalog_max_at so you can compute DATE_DIFF('hour', MAX(occurred_at), MAX(catalog_max_at))."
+  - "Check completeness using depth_km >= 0 AND magnitude IS NOT NULL AND status = 'reviewed'."
+  - 'Order by total_events DESC, network_code ASC.'
+expectedQuery: |
+  WITH catalog_wm AS (
+    SELECT MAX(occurred_at) AS catalog_max_at
+    FROM usgs_earthquakes
+  )
+  SELECT
+    REGEXP_EXTRACT(id, '^[a-z]+') AS network_code,
+    COUNT(*) AS total_events,
+    MAX(occurred_at) AS latest_event_at,
+    DATE_DIFF('hour', MAX(occurred_at), MAX(catalog_max_at)) AS freshness_lag_hours,
+    COUNT(*) FILTER (WHERE depth_km < 0) AS negative_depth_rows,
+    COUNT(*) FILTER (WHERE status != 'reviewed') AS unreviewed_rows,
+    ROUND(
+      100.0 * COUNT(*) FILTER (
+        WHERE depth_km >= 0
+          AND magnitude IS NOT NULL
+          AND status = 'reviewed'
+      ) / COUNT(*),
+      2
+    ) AS completeness_pass_pct
+  FROM usgs_earthquakes
+  CROSS JOIN catalog_wm
+  GROUP BY network_code
+  ORDER BY total_events DESC, network_code ASC;
+orderByMatters: true
+solution: |
+  WITH catalog_wm AS (
+    SELECT MAX(occurred_at) AS catalog_max_at
+    FROM usgs_earthquakes
+  )
+  SELECT
+    REGEXP_EXTRACT(id, '^[a-z]+') AS network_code,
+    COUNT(*) AS total_events,
+    MAX(occurred_at) AS latest_event_at,
+    DATE_DIFF('hour', MAX(occurred_at), MAX(catalog_max_at)) AS freshness_lag_hours,
+    COUNT(*) FILTER (WHERE depth_km < 0) AS negative_depth_rows,
+    COUNT(*) FILTER (WHERE status != 'reviewed') AS unreviewed_rows,
+    ROUND(
+      100.0 * COUNT(*) FILTER (
+        WHERE depth_km >= 0
+          AND magnitude IS NOT NULL
+          AND status = 'reviewed'
+      ) / COUNT(*),
+      2
+    ) AS completeness_pass_pct
+  FROM usgs_earthquakes
+  CROSS JOIN catalog_wm
+  GROUP BY network_code
+  ORDER BY total_events DESC, network_code ASC;
+explanation: Measuring both inter-network freshness lag and physical/review completeness exposes regional feeds like hv that emit negative-depth or unreviewed automatic events alongside quiet networks lagging hundreds of hours.
+---
+
+When multiple regional producers feed a unified catalog, a table-wide `MAX(timestamp)` check can look healthy even while specific regional sub-feeds go stale or ship unreviewed records.
+
+Audit `usgs_earthquakes` by `network_code = REGEXP_EXTRACT(id, '^[a-z]+')`:
+
+1. Compare each network's `MAX(occurred_at)` against the catalog-wide maximum `occurred_at` to compute `freshness_lag_hours`.
+2. Count `negative_depth_rows` (`depth_km < 0`) and `unreviewed_rows` (`status != 'reviewed'`).
+3. Compute `completeness_pass_pct` for rows passing `depth_km >= 0 AND magnitude IS NOT NULL AND status = 'reviewed'`.
+
+Order by `total_events DESC, network_code ASC`.

@@ -1,0 +1,60 @@
+---
+id: sys-02-rideshare-dynamic-pricing-telemetry
+title: Rideshare GPS Telemetry and Dynamic Surge Pricing Pipeline
+type: system-design
+difficulty: advanced
+module: data-engineering-system-design
+tags:
+  - streaming
+  - geospatial
+  - h3
+  - flink
+  - low-latency
+prompt: 'Design a real-time geospatial pipeline ingesting GPS pings from 1.5 million active drivers every 4 seconds (~375,000 pings/sec) plus rider search events to compute H3 hexagon surge multipliers within a 5-second p99 SLA.'
+starterCode: |
+  1. Back-of-envelope sizing (pings/sec, bytes/sec, H3 cell cardinality):
+     - ...
+  2. Geospatial ingestion & H3 hex bucketing:
+     - ...
+  3. Stateful sliding-window supply/demand join (<5s p99):
+     - ...
+  4. State recovery, backpressure shedding & offline ML replay:
+     - ...
+hints:
+  - 'Convert (lat, lon) into discrete Uber H3 resolution-8 or resolution-9 hexagon IDs at ingestion so Kafka partitioning and Flink window joins group nearby drivers and riders deterministically.'
+  - 'Compute surge over 2-minute sliding windows updated every 5 seconds using RocksDB state keyed by (city_id, h3_cell_id); keep state compact by storing only active driver_id sets and rider search counts.'
+  - 'For a 5-second SLA, use graceful degradation: if Flink falls behind >10s during a city-wide outage, fall back to cached 5-minute baseline multipliers in Redis rather than serving stale or zero surge.'
+solution: |
+  1. Back-of-Envelope Sizing:
+     - Supply stream: 1,500,000 active drivers / 4s = 375,000 GPS pings/sec (~200 bytes Protobuf = 75 MB/sec, ~6.48 TB/day raw, ~1.1 TB/day Parquet).
+     - Demand stream: ~80,000 rider app-open / quote-request events/sec (~250 bytes = 20 MB/sec).
+     - Combined peak throughput: ~455,000 events/sec (~95 MB/sec, ~190 MB/sec during New Year's Eve 2x spikes).
+     - Kafka Sizing: Provision 128 partitions for `driver.gps.v1` and 64 partitions for `rider.demand.v1` (keyed by `h3_res8_id`, RF=3, 24-hour retention = ~8.2 TB raw broker storage across 12 brokers).
+
+  2. Geospatial Ingestion & H3 Bucketing:
+     - Driver and rider gateways terminate gRPC/WebSockets, validate GPS bounds, map `(lat, lon)` to an H3 resolution-8 cell (~0.74 km^2, ~200k active global cells), and publish to Kafka keyed by `h3_res8_id`.
+     - Partitioning by `h3_res8_id` guarantees that both `driver.gps.v1` and `rider.demand.v1` for the same neighborhood route to co-located Flink task slots without a second shuffle.
+
+  3. Stateful Supply/Demand Surge Engine (<5s p99 SLA):
+     - Apache Flink consumes both topics, applies a 3-second event-time watermark (discarding pings >15s late from tunnels so surge doesn't react to stale positions), and runs a 2-minute sliding window advancing every 5 seconds keyed by `(city_id, h3_res8_id)`.
+     - Inside RocksDB (`MapState<driver_id, last_ping_ts>` + rider search counter), each active H3 cell stores ~500 bytes; 200k active cells = ~100 MB hot state (tiny, fast checkpoints every 10s to S3).
+     - Output multiplier (`demand_count / MAX(available_drivers, 1)` smoothed with neighboring ring-1 H3 cells to avoid boundary cliffs) is written to Redis Cluster (`HSET surge:<city> <h3_id> <multiplier>`, 30s TTL) within 1.8s-3.5s p99.
+
+  4. Failure Recovery, Backpressure & Cost Controls:
+     - Redis TTL=30s plus a fallback lookup table of historical city-hour baseline multipliers ensures the pricing API never returns 0x or errors if Flink pauses for a 15s checkpoint restore.
+     - Under extreme backpressure (>10s consumer lag), Flink samples redundant idle-driver pings (dropping every second ping for stationary drivers) to halve CPU load without losing cell accuracy.
+     - Cold Iceberg Sink writes raw GPS pings at 10-minute cadence using S3 Parquet + ZSTD, applying 30-day TTL on raw pings while retaining 5-minute H3 aggregate snapshots for 2 years to train ML pricing models (~65% storage cost reduction).
+tradeoffs:
+  - 'Bucketing into H3 resolution-8 cells (~0.74 km^2) bounds RocksDB key cardinality to ~200k active cells instead of tracking millions of raw coordinates, at the cost of needing ring-1 neighbor smoothing to prevent sharp price jumps across hex borders.'
+  - 'Dropping pings older than 15 seconds protects real-time surge accuracy when drivers emerge from tunnels, whereas the parallel Iceberg archive keeps late pings for offline trip-route reconstruction.'
+  - 'Partitioning Kafka by h3_res8_id enables co-located stream joins, but dense downtown airport cells (e.g., JFK) can create hot partitions unless ultra-dense cells are sub-salted across 4 virtual shards and merged downstream.'
+explanation: 'Dynamic surge pricing is a classic dual-stream geospatial join under tight latency constraints. Mapping coordinates to H3 cells at the edge aligns Kafka partitioning with Flink window state, keeping RocksDB footprints small enough for sub-5-second updates while Redis TTL fallbacks shield riders from transient pipeline restarts.'
+---
+
+A global rideshare platform receives location pings every 4 seconds from 1.5 million active drivers alongside 80,000 rider price-quote requests per second.
+
+Design a streaming system that:
+
+- Computes per-neighborhood surge pricing multipliers every 5 seconds within a 5-second p99 end-to-end SLA.
+- Joins supply (available drivers) and demand (rider quotes) accurately even when drivers briefly lose cellular signal.
+- Survives city-wide traffic spikes and preserves historical supply/demand snapshots for ML pricing models.

@@ -1,0 +1,133 @@
+---
+id: mod-24-interview-marketplace-escrow-payouts
+title: Two-Sided Marketplace Escrow, Split Fees, and Seller Payout Model
+type: modeling
+difficulty: advanced
+module: interview-prep
+tags:
+  - interview-prep
+  - marketplace
+  - escrow
+  - payouts
+  - accumulating-snapshot
+prompt: 'Design a data model for a two-sided marketplace supporting multi-seller checkout carts, escrow reserve holds, platform commissions, buyer refunds, and batched seller payouts with full GMV-to-payout reconciliation SQL.'
+starterCode: |
+  -- 1. Checkout payment & order item split grain:
+  CREATE TABLE fact_marketplace_order_items (
+    ...
+  );
+
+  -- 2. Seller escrow balance ledger events (credit on capture, hold/release, refund clawback, payout debit):
+  CREATE TABLE fact_seller_escrow_events (
+    ...
+  );
+
+  -- 3. Batch bank payout header + accumulating payout lifecycle:
+  CREATE TABLE fact_seller_payout_batches (
+    ...
+  );
+
+  -- 4. Reconciliation SQL (GMV = Commission + Refunds + Held Escrow + Settled Payouts):
+hints:
+  - 'Split multi-seller checkout carts down to the order_item_id level before calculating seller_gross_amount and platform_fee_amount so each seller has an isolated payable stream.'
+  - 'Track escrow state transitions as immutable events (FUNDS_CAPTURED, RESERVE_HELD, RESERVE_RELEASED, REFUND_DEDUCTED, PAYOUT_INITIATED, PAYOUT_SETTLED) rather than overwriting a single balance column.'
+  - 'Tie every seller payout batch row back to the exact escrow events included in that batch via a payout_batch_id foreign key for bank statement reconciliation.'
+solution: |
+  CREATE TABLE dim_seller (
+    seller_id VARCHAR(64) PRIMARY KEY,
+    legal_entity_name VARCHAR(128) NOT NULL,
+    risk_tier VARCHAR(16) NOT NULL CHECK (risk_tier IN ('LOW', 'MEDIUM', 'HIGH')),
+    reserve_hold_days INTEGER NOT NULL CHECK (reserve_hold_days >= 0),
+    commission_rate_bps INTEGER NOT NULL CHECK (commission_rate_bps BETWEEN 0 AND 10000),
+    payout_currency CHAR(3) NOT NULL DEFAULT 'USD'
+  );
+
+  -- Grain: 1 row per checkout line item (splits multi-seller carts cleanly)
+  CREATE TABLE fact_marketplace_order_items (
+    order_item_id VARCHAR(64) PRIMARY KEY,
+    checkout_id VARCHAR(64) NOT NULL,
+    buyer_id VARCHAR(64) NOT NULL,
+    seller_id VARCHAR(64) NOT NULL REFERENCES dim_seller(seller_id),
+    gross_item_cents BIGINT NOT NULL CHECK (gross_item_cents > 0),
+    platform_fee_cents BIGINT NOT NULL CHECK (platform_fee_cents >= 0),
+    seller_net_cents BIGINT NOT NULL,
+    captured_at TIMESTAMP NOT NULL,
+    CHECK (gross_item_cents = platform_fee_cents + seller_net_cents)
+  );
+
+  -- Grain: 1 row per bank ACH/wire payout transfer to a seller
+  CREATE TABLE fact_seller_payout_batches (
+    payout_batch_id VARCHAR(64) PRIMARY KEY,
+    seller_id VARCHAR(64) NOT NULL REFERENCES dim_seller(seller_id),
+    payout_status VARCHAR(24) NOT NULL CHECK (
+      payout_status IN ('INITIATED', 'IN_TRANSIT', 'SETTLED', 'FAILED_RETURNED')
+    ),
+    total_payout_cents BIGINT NOT NULL CHECK (total_payout_cents > 0),
+    initiated_at TIMESTAMP NOT NULL,
+    settled_at TIMESTAMP
+  );
+
+  -- Immutable Escrow Event Log (Grain: 1 row per seller balance state change)
+  CREATE TABLE fact_seller_escrow_events (
+    escrow_event_id VARCHAR(64) PRIMARY KEY,
+    seller_id VARCHAR(64) NOT NULL REFERENCES dim_seller(seller_id),
+    order_item_id VARCHAR(64) REFERENCES fact_marketplace_order_items(order_item_id),
+    payout_batch_id VARCHAR(64) REFERENCES fact_seller_payout_batches(payout_batch_id),
+    event_type VARCHAR(32) NOT NULL CHECK (
+      event_type IN (
+        'CAPTURE_TO_ESCROW',
+        'RELEASE_TO_AVAILABLE',
+        'BUYER_REFUND_CLAWBACK',
+        'PAYOUT_DEBIT',
+        'PAYOUT_REVERSAL_CREDIT'
+      )
+    ),
+    escrow_bucket VARCHAR(16) NOT NULL CHECK (escrow_bucket IN ('HELD', 'AVAILABLE')),
+    signed_amount_cents BIGINT NOT NULL,
+    eligible_release_at TIMESTAMP,
+    occurred_at TIMESTAMP NOT NULL
+  );
+
+  -- Verification Query 1: Live Seller Escrow Breakdown (Held Reserve vs Available for Payout)
+  SELECT
+    e.seller_id,
+    SUM(CASE WHEN e.escrow_bucket = 'HELD' THEN e.signed_amount_cents ELSE 0 END) / 100.0 AS held_reserve_usd,
+    SUM(CASE WHEN e.escrow_bucket = 'AVAILABLE' THEN e.signed_amount_cents ELSE 0 END) / 100.0 AS available_payout_usd
+  FROM fact_seller_escrow_events e
+  GROUP BY e.seller_id
+  HAVING SUM(e.signed_amount_cents) <> 0
+  ORDER BY available_payout_usd DESC;
+
+  -- Verification Query 2: End-to-End GMV to Payout Conservation Check (must return 0 discrepancy)
+  WITH order_totals AS (
+    SELECT
+      SUM(gross_item_cents) AS total_gmv_cents,
+      SUM(platform_fee_cents) AS total_platform_fee_cents
+    FROM fact_marketplace_order_items
+  ),
+  escrow_totals AS (
+    SELECT
+      SUM(CASE WHEN event_type = 'BUYER_REFUND_CLAWBACK' THEN -signed_amount_cents ELSE 0 END) AS total_refunds_cents,
+      SUM(CASE WHEN event_type = 'PAYOUT_DEBIT' THEN -signed_amount_cents
+               WHEN event_type = 'PAYOUT_REVERSAL_CREDIT' THEN -signed_amount_cents
+               ELSE 0 END) AS net_paid_out_cents,
+      SUM(signed_amount_cents) AS remaining_escrow_liability_cents
+    FROM fact_seller_escrow_events
+  )
+  SELECT
+    o.total_gmv_cents,
+    o.total_platform_fee_cents + e.total_refunds_cents + e.net_paid_out_cents + e.remaining_escrow_liability_cents AS accounted_cents,
+    o.total_gmv_cents - (o.total_platform_fee_cents + e.total_refunds_cents + e.net_paid_out_cents + e.remaining_escrow_liability_cents) AS variance_cents
+  FROM order_totals o
+  CROSS JOIN escrow_totals e;
+rubric:
+  - 'Splits multi-seller checkouts at the order_item_id grain with an explicit check that gross_item_cents = platform_fee_cents + seller_net_cents.'
+  - 'Models escrow reserve holds, releases, refund clawbacks, and payout debits as an immutable event log partitioned by HELD versus AVAILABLE buckets.'
+  - 'Links payout batch headers (fact_seller_payout_batches) back to individual escrow events via payout_batch_id for auditability.'
+  - 'Provides an end-to-end conservation SQL query proving GMV equals platform fees + refunds + net payouts + remaining escrow liability.'
+explanation: 'In a two-sided marketplace, buyers pay once per cart while sellers are paid in delayed batches subject to reserve holds and refund clawbacks. Splitting carts to order-item grain and tracking HELD versus AVAILABLE escrow events ensures every dollar of GMV is accounted for across platform fees, refunds, escrow reserves, and settled bank payouts.'
+---
+
+A multi-vendor marketplace processes single-cart checkouts containing items from multiple sellers. High-risk sellers have 14-day rolling escrow holds, buyers can trigger item-level refunds after funds settle, and sellers receive weekly batched ACH payouts.
+
+Design the order-item split table, immutable escrow event log, and payout batch model, along with SQL queries for live held versus available balances and end-to-end GMV conservation.

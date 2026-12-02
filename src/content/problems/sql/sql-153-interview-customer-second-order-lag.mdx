@@ -1,0 +1,101 @@
+---
+id: sql-153-interview-customer-second-order-lag
+title: Customer First-to-Second Purchase Conversion Lag
+type: sql
+difficulty: intermediate
+module: interview-prep
+tags:
+  - interview-prep
+  - window-functions
+  - retention
+  - retail
+datasets:
+  - retail_orders
+prompt: "Measure how quickly every repeat customer in retail_orders places their second order. Sequence each customer's orders chronologically using ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY invoice_at ASC, invoice_id ASC) AS order_seq. Extract each customer's 1st order (order_seq = 1) and 2nd order (order_seq = 2) and return customer_id, first_order_at, second_order_at, days_to_second_order (DATE_DIFF('day', first_order_at, second_order_at)), first_order_total (ROUND(first_total, 2)), second_order_total (ROUND(second_total, 2)), and spend_delta (ROUND(second_total - first_total, 2)), ordered by days_to_second_order ASC, customer_id ASC."
+starterCode: |
+  WITH sequenced_orders AS (
+    SELECT
+      customer_id,
+      invoice_at,
+      total,
+      ROW_NUMBER() OVER (
+        PARTITION BY customer_id
+        ORDER BY invoice_at ASC, invoice_id ASC
+      ) AS order_seq
+    FROM retail_orders
+  )
+  SELECT
+    customer_id,
+    invoice_at AS first_order_at,
+    total AS first_order_total
+  FROM sequenced_orders
+  WHERE order_seq = 1
+  -- Pair order_seq = 1 with order_seq = 2 (via self-join or conditional aggregation) and compute days_to_second_order and spend_delta
+  ORDER BY customer_id ASC;
+hints:
+  - 'Use ORDER BY invoice_at ASC, invoice_id ASC inside ROW_NUMBER() so same-timestamp invoices break ties deterministically.'
+  - 'Either self-join sequenced_orders o1 (o1.order_seq = 1) with o2 (o2.order_seq = 2) or filter WHERE order_seq <= 2 and pivot with MAX() FILTER (WHERE order_seq = ...).'
+  - "Compute DATE_DIFF('day', first_order_at, second_order_at) AS days_to_second_order and order by days_to_second_order ASC, customer_id ASC."
+expectedQuery: |
+  WITH sequenced_orders AS (
+    SELECT
+      customer_id,
+      invoice_at,
+      total,
+      ROW_NUMBER() OVER (
+        PARTITION BY customer_id
+        ORDER BY invoice_at ASC, invoice_id ASC
+      ) AS order_seq
+    FROM retail_orders
+  )
+  SELECT
+    o1.customer_id,
+    o1.invoice_at AS first_order_at,
+    o2.invoice_at AS second_order_at,
+    DATE_DIFF('day', o1.invoice_at, o2.invoice_at) AS days_to_second_order,
+    ROUND(o1.total, 2) AS first_order_total,
+    ROUND(o2.total, 2) AS second_order_total,
+    ROUND(o2.total - o1.total, 2) AS spend_delta
+  FROM sequenced_orders o1
+  JOIN sequenced_orders o2
+    ON o1.customer_id = o2.customer_id
+    AND o1.order_seq = 1
+    AND o2.order_seq = 2
+  ORDER BY days_to_second_order ASC, o1.customer_id ASC;
+orderByMatters: true
+solution: |
+  WITH sequenced_orders AS (
+    SELECT
+      customer_id,
+      invoice_at,
+      total,
+      ROW_NUMBER() OVER (
+        PARTITION BY customer_id
+        ORDER BY invoice_at ASC, invoice_id ASC
+      ) AS order_seq
+    FROM retail_orders
+  )
+  SELECT
+    o1.customer_id,
+    o1.invoice_at AS first_order_at,
+    o2.invoice_at AS second_order_at,
+    DATE_DIFF('day', o1.invoice_at, o2.invoice_at) AS days_to_second_order,
+    ROUND(o1.total, 2) AS first_order_total,
+    ROUND(o2.total, 2) AS second_order_total,
+    ROUND(o2.total - o1.total, 2) AS spend_delta
+  FROM sequenced_orders o1
+  JOIN sequenced_orders o2
+    ON o1.customer_id = o2.customer_id
+    AND o1.order_seq = 1
+    AND o2.order_seq = 2
+  ORDER BY days_to_second_order ASC, o1.customer_id ASC;
+explanation: Numbering orders per customer with ROW_NUMBER() and joining seq = 1 to seq = 2 extracts exact time-to-repeat-purchase and basket-size expansion across every repeat buyer.
+---
+
+Measuring time between a user's **first and second conversion** is one of the most common product analytics SQL interview prompts.
+
+1. Sequence `retail_orders` per `customer_id` ordered by `invoice_at ASC, invoice_id ASC` with `ROW_NUMBER()`.
+2. Pair each customer's `order_seq = 1` and `order_seq = 2` records.
+3. Return `customer_id`, `first_order_at`, `second_order_at`, `days_to_second_order`, `first_order_total`, `second_order_total`, and `spend_delta` (`ROUND(second_total - first_total, 2)`).
+
+Order by `days_to_second_order ASC, customer_id ASC`.

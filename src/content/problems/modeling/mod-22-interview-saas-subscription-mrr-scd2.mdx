@@ -1,0 +1,160 @@
+---
+id: mod-22-interview-saas-subscription-mrr-scd2
+title: SaaS Subscription SCD Type 2 and MRR Waterfall Bridge
+type: modeling
+difficulty: advanced
+module: interview-prep
+tags:
+  - interview-prep
+  - scd-type-2
+  - saas-metrics
+  - mrr-waterfall
+  - temporal-modeling
+prompt: 'Design an SCD Type 2 subscription history model and monthly MRR waterfall snapshot table for a B2B SaaS platform, writing SQL that reconciles Starting MRR + New + Expansion - Contraction - Churn + Reactivation = Ending MRR.'
+starterCode: |
+  -- 1. Plan catalog dimension:
+  CREATE TABLE dim_subscription_plan (
+    ...
+  );
+
+  -- 2. SCD Type 2 subscription state intervals [valid_from, valid_to):
+  CREATE TABLE dim_subscription_scd2 (
+    ...
+  );
+
+  -- 3. Monthly customer MRR movement waterfall snapshot:
+  CREATE TABLE fact_customer_mrr_monthly (
+    ...
+  );
+
+  -- 4. SQL classifying monthly movements and proving the waterfall bridge reconciles:
+hints:
+  - 'Use half-open UTC timestamps or dates [valid_from, valid_to) with valid_to = 9999-12-31 for the active row so no day is double-counted or skipped.'
+  - 'Derive end-of-month active MRR per customer by evaluating valid_from <= month_end AND valid_to > month_end, then compare each customer against their prior month active MRR using LAG or FULL OUTER JOIN.'
+  - 'Classify each customer-month into exactly one primary movement bucket (New, Reactivation, Expansion, Contraction, Churn, Retained) based on prior_mrr, current_mrr, and whether the customer ever had paid MRR earlier.'
+solution: |
+  CREATE TABLE dim_subscription_plan (
+    plan_id VARCHAR(64) PRIMARY KEY,
+    plan_name VARCHAR(64) NOT NULL,
+    billing_cadence VARCHAR(16) NOT NULL CHECK (billing_cadence IN ('MONTHLY', 'ANNUAL')),
+    list_price_cents BIGINT NOT NULL CHECK (list_price_cents >= 0)
+  );
+
+  -- SCD Type 2 Subscription History (Grain: 1 row per subscription state version)
+  -- Half-open interval [valid_from_date, valid_to_date); active version uses '9999-12-31'
+  CREATE TABLE dim_subscription_scd2 (
+    subscription_sk BIGINT PRIMARY KEY,
+    subscription_id VARCHAR(64) NOT NULL,
+    account_id VARCHAR(64) NOT NULL,
+    plan_id VARCHAR(64) NOT NULL REFERENCES dim_subscription_plan(plan_id),
+    seat_count INTEGER NOT NULL CHECK (seat_count >= 0),
+    subscription_status VARCHAR(24) NOT NULL CHECK (
+      subscription_status IN ('TRIAL', 'ACTIVE', 'PAST_DUE', 'CANCELED')
+    ),
+    mrr_cents BIGINT NOT NULL CHECK (mrr_cents >= 0), -- normalized monthly recurring revenue
+    valid_from_date DATE NOT NULL,
+    valid_to_date DATE NOT NULL,
+    is_current BOOLEAN NOT NULL,
+    CHECK (valid_from_date < valid_to_date)
+  );
+
+  -- Monthly Account MRR Waterfall Fact (Grain: 1 row per account_id per calendar month_start)
+  CREATE TABLE fact_account_mrr_monthly (
+    month_start DATE NOT NULL,
+    account_id VARCHAR(64) NOT NULL,
+    starting_mrr_cents BIGINT NOT NULL,
+    ending_mrr_cents BIGINT NOT NULL,
+    new_mrr_cents BIGINT NOT NULL DEFAULT 0,
+    expansion_mrr_cents BIGINT NOT NULL DEFAULT 0,
+    contraction_mrr_cents BIGINT NOT NULL DEFAULT 0,
+    churn_mrr_cents BIGINT NOT NULL DEFAULT 0,
+    reactivation_mrr_cents BIGINT NOT NULL DEFAULT 0,
+    movement_category VARCHAR(24) NOT NULL CHECK (
+      movement_category IN ('NEW', 'EXPANSION', 'CONTRACTION', 'CHURN', 'REACTIVATION', 'RETAINED')
+    ),
+    PRIMARY KEY (month_start, account_id)
+  );
+
+  -- Query 1: Compute monthly MRR waterfall per account from SCD2 intervals
+  WITH month_calendar AS (
+    SELECT
+      DATE_TRUNC('month', d)::DATE AS month_start,
+      (DATE_TRUNC('month', d) + INTERVAL '1 month - 1 day')::DATE AS month_end
+    FROM GENERATE_SERIES(DATE '2025-01-01', DATE '2025-12-01', INTERVAL '1 month') AS d
+  ),
+  account_month_end_mrr AS (
+    SELECT
+      mc.month_start,
+      s.account_id,
+      SUM(CASE WHEN s.subscription_status IN ('ACTIVE', 'PAST_DUE') THEN s.mrr_cents ELSE 0 END) AS ending_mrr_cents
+    FROM month_calendar mc
+    JOIN dim_subscription_scd2 s
+      ON s.valid_from_date <= mc.month_end
+     AND s.valid_to_date > mc.month_end
+    GROUP BY mc.month_start, s.account_id
+  ),
+  first_paid_month AS (
+    SELECT
+      account_id,
+      MIN(month_start) AS first_active_month
+    FROM account_month_end_mrr
+    WHERE ending_mrr_cents > 0
+    GROUP BY account_id
+  ),
+  account_series AS (
+    SELECT
+      mc.month_start,
+      a.account_id,
+      COALESCE(prev.ending_mrr_cents, 0) AS starting_mrr_cents,
+      COALESCE(curr.ending_mrr_cents, 0) AS ending_mrr_cents,
+      fpm.first_active_month
+    FROM month_calendar mc
+    CROSS JOIN (SELECT DISTINCT account_id FROM dim_subscription_scd2) a
+    LEFT JOIN account_month_end_mrr curr
+      ON curr.month_start = mc.month_start AND curr.account_id = a.account_id
+    LEFT JOIN account_month_end_mrr prev
+      ON prev.month_start = (mc.month_start - INTERVAL '1 month')::DATE AND prev.account_id = a.account_id
+    LEFT JOIN first_paid_month fpm
+      ON fpm.account_id = a.account_id
+    WHERE COALESCE(prev.ending_mrr_cents, 0) > 0
+       OR COALESCE(curr.ending_mrr_cents, 0) > 0
+  )
+  SELECT
+    month_start,
+    SUM(starting_mrr_cents) / 100.0 AS starting_mrr_usd,
+    SUM(CASE WHEN starting_mrr_cents = 0 AND ending_mrr_cents > 0 AND month_start = first_active_month
+             THEN ending_mrr_cents ELSE 0 END) / 100.0 AS new_mrr_usd,
+    SUM(CASE WHEN starting_mrr_cents = 0 AND ending_mrr_cents > 0 AND month_start > first_active_month
+             THEN ending_mrr_cents ELSE 0 END) / 100.0 AS reactivation_mrr_usd,
+    SUM(CASE WHEN starting_mrr_cents > 0 AND ending_mrr_cents > starting_mrr_cents
+             THEN ending_mrr_cents - starting_mrr_cents ELSE 0 END) / 100.0 AS expansion_mrr_usd,
+    SUM(CASE WHEN starting_mrr_cents > 0 AND ending_mrr_cents > 0 AND ending_mrr_cents < starting_mrr_cents
+             THEN starting_mrr_cents - ending_mrr_cents ELSE 0 END) / 100.0 AS contraction_mrr_usd,
+    SUM(CASE WHEN starting_mrr_cents > 0 AND ending_mrr_cents = 0
+             THEN starting_mrr_cents ELSE 0 END) / 100.0 AS churn_mrr_usd,
+    SUM(ending_mrr_cents) / 100.0 AS ending_mrr_usd
+  FROM account_series
+  GROUP BY month_start
+  ORDER BY month_start;
+
+  -- Query 2: Waterfall Reconciliation Invariant (must return 0 rows)
+  SELECT
+    month_start,
+    SUM(starting_mrr_cents + new_mrr_cents + reactivation_mrr_cents + expansion_mrr_cents
+        - contraction_mrr_cents - churn_mrr_cents) AS computed_ending_cents,
+    SUM(ending_mrr_cents) AS actual_ending_cents
+  FROM fact_account_mrr_monthly
+  GROUP BY month_start
+  HAVING SUM(starting_mrr_cents + new_mrr_cents + reactivation_mrr_cents + expansion_mrr_cents
+             - contraction_mrr_cents - churn_mrr_cents) <> SUM(ending_mrr_cents);
+rubric:
+  - 'Models dim_subscription_scd2 using half-open intervals [valid_from_date, valid_to_date) and normalized mrr_cents.'
+  - 'Evaluates end-of-month active MRR at account grain so multi-seat upgrades and mid-month downgrades net cleanly without double counting.'
+  - 'Distinguishes New MRR from Reactivation MRR by checking whether the account previously generated paid MRR.'
+  - 'Includes a monthly waterfall reconciliation query proving Starting + New + Reactivation + Expansion - Contraction - Churn equals Ending MRR.'
+explanation: 'SaaS finance teams audit MRR bridges down to the cent. Evaluating SCD Type 2 subscription intervals at month-end boundaries per account and classifying net deltas into mutually exclusive movement buckets guarantees the waterfall reconciles exactly across every reporting month.'
+---
+
+During a B2B SaaS data engineering interview, the interviewer describes a billing system where customers upgrade seats, downgrade plans mid-month, cancel, and reactivate months later. Annual contracts must be normalized to Monthly Recurring Revenue (MRR).
+
+Design an SCD Type 2 subscription history table and a monthly MRR waterfall model, and write the SQL to classify New, Expansion, Contraction, Churn, and Reactivation MRR while proving the monthly bridge reconciles exactly.

@@ -1,0 +1,305 @@
+---
+title: Networking VPCs and Private Endpoints
+description: Isolate data workloads inside private VPC subnets, prevent Spark/Kubernetes CIDR exhaustion, enforce stateful security groups, and eliminate NAT Gateway S3 taxes using Gateway VPC Endpoints.
+track: production
+module: infrastructure-and-cloud
+moduleNumber: 15
+order: 5
+difficulty: advanced
+estimatedMinutes: 25
+prerequisites:
+  - terraform-iac-for-buckets-and-iam
+  - cloud-object-storage-internals
+tags:
+  - vpc
+  - private-endpoints
+  - privatelink
+  - nat-gateway
+  - cidr
+  - security-groups
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+A data engineering team deploys Spark and Airflow inside private VPC subnets so databases and workers stay unreachable from the public internet. At month end, the AWS bill includes `$2,400` in **NAT Gateway Data Processing charges (`$0.045/GB`)** even though every byte only traveled between Spark workers in `us-east-1` and an S3 bucket in `us-east-1`! Worse, scaling Kubernetes ETL jobs past 200 pods triggers `InsufficientFreeAddressesInSubnet` errors because someone carved the private subnet as `/26` (`59` usable AWS IPs). Mastering **VPC CIDR sizing, private routing, Gateway Endpoints, and PrivateLink** eliminates unnecessary network tolls while keeping traffic completely off the public internet.
+
+## Core idea
+
+Four networking primitives govern secure, cost-efficient cloud data platforms:
+
+1. **VPC CIDR Sizing & Subnet Tiers:** Allocate at least a `/16` VPC (`10.20.0.0/16`, `65,536` IPs) split across multiple Availability Zones (`us-east-1a`, `us-east-1b`) into `/20` private subnets (`4,096` IPs each, minus 5 reserved cloud IPs) for Spark executors, ECS tasks, and RDS/warehouse instances, plus small `/24` public subnets strictly for NAT Gateways and load balancers.
+2. **Stateful Security Groups vs Stateless NACLs:**
+   - **Security Groups (SG):** Virtual stateful firewalls attached to ENIs. Allowing outbound TCP `443` or `5432` automatically permits return packets, and rules can reference **other Security Group IDs** (`sg-airflow` -> `sg-postgres:5432`) cleanly across dynamic autoscaling IPs.
+   - **Network ACLs (NACLs):** Stateless subnet-level rules requiring explicit inbound _and_ outbound rules covering ephemeral return ports (`1024-65535`). Leave default allow-all unless enforcing strict DMZ blocks.
+3. **Gateway VPC Endpoints (`$0.00/GB`, Private Backbone):** On AWS, adding a **Gateway Endpoint** for S3 or DynamoDB injects a managed prefix route directly into your private subnet route table (`pl-63a5400a -> vpce-s3`). Traffic flows straight over AWS's private backbone for **`$0.00/GB`**, completely bypassing NAT Gateways (`$0.045/GB`)! On GCP, enabling **Private Google Access** on the subnet achieves the same zero-NAT routing to GCS and BigQuery.
+4. **Interface Endpoints (AWS PrivateLink / GCP Private Service Connect):** Drop private elastic network interfaces inside your subnets for services like Snowflake, Databricks, KMS, Secrets Manager, and ECR. Interface endpoints carry a modest hourly (`~$0.01/hr/AZ`) plus `$0.01/GB` processing fee while guaranteeing traffic never traverses the public internet.
+
+```mermaid
+flowchart LR
+  Worker["Spark / Python Worker (Private Subnet 10.20.16.0/20)"] --> RT{"Subnet Route Table"}
+  RT -->|"S3 Prefix List -> Gateway Endpoint ($0/GB)"| S3["Amazon S3 (Private Backbone)"]
+  RT -->|"PrivateLink ENI ($0.01/GB)"| SF["Snowflake / KMS / Secrets Manager"]
+  RT -->|"0.0.0.0/0 (External SaaS APIs Only)"| NAT["NAT Gateway ($0.045/GB Data Processing)"]
+```
+
+## Worked example
+
+First, quantify sample payload shares across `wikimedia_pageviews` (`25,000` records) in DuckDB and extrapolate what routing a 50 TB monthly lakehouse scan through a NAT Gateway vs an S3 Gateway Endpoint costs:
+
+```sql
+SELECT
+  project,
+  COUNT(*) AS page_records,
+  SUM(views) AS total_views,
+  ROUND(SUM(LENGTH(page_title) + 32) / 1024.0 / 1024.0, 4) AS sample_payload_mb,
+  ROUND(100.0 * COUNT(*) / SUM(COUNT(*)) OVER (), 2) AS row_share_pct
+FROM wikimedia_pageviews
+GROUP BY project
+ORDER BY page_records DESC;
+```
+
+DuckDB output:
+
+```text
+project | page_records | total_views | sample_payload_mb | row_share_pct
+--------+--------------+-------------+-------------------+--------------
+en.m    |        17762 |     2844429 |            0.8101 |         71.05
+en      |         7238 |     1165373 |            0.3313 |         28.95
+```
+
+Second, implement a pure-Python **VPC Subnet CIDR Validator & Endpoint Cost Router** using Python's built-in `ipaddress` library to check whether private subnet allocations overlap, calculate usable cloud IPs (reserving 5 IPs per AWS subnet), and compare monthly NAT Gateway taxes with and without an S3 Gateway Endpoint:
+
+```python
+import ipaddress
+
+
+def validate_vpc_subnets(vpc_cidr: str, subnets: dict[str, str]) -> dict[str, int]:
+    vpc = ipaddress.ip_network(vpc_cidr, strict=True)
+    parsed: list[tuple[str, ipaddress.IPv4Network]] = []
+    usable_ips: dict[str, int] = {}
+
+    for name, cidr in subnets.items():
+        net = ipaddress.ip_network(cidr, strict=True)
+        if not net.subnet_of(vpc):
+            raise ValueError(f"Subnet {name} ({cidr}) falls outside VPC {vpc_cidr}")
+        for prev_name, prev_net in parsed:
+            if net.overlaps(prev_net):
+                raise ValueError(f"Subnet overlap between {name} ({cidr}) and {prev_name} ({prev_net})")
+        parsed.append((name, net))
+        usable_ips[name] = max(0, net.num_addresses - 5)
+
+    return usable_ips
+
+
+def monthly_egress_routing_cost(
+    s3_gb: float,
+    privatelink_gb: float,
+    external_api_gb: float,
+    has_s3_gateway_endpoint: bool,
+) -> dict[str, float]:
+    nat_rate = 0.045
+    pl_rate = 0.01
+
+    s3_cost = 0.0 if has_s3_gateway_endpoint else s3_gb * nat_rate
+    pl_cost = privatelink_gb * pl_rate + (2 * 7.20)  # 2 AZ ENIs @ ~$0.01/hr
+    ext_cost = external_api_gb * nat_rate
+    nat_base = 2 * 32.40  # 2 AZ NAT Gateways @ ~$0.045/hr
+
+    return {
+        "s3_transfer_usd": round(s3_cost, 2),
+        "privatelink_usd": round(pl_cost, 2),
+        "nat_external_and_base_usd": round(ext_cost + nat_base, 2),
+        "total_usd": round(s3_cost + pl_cost + ext_cost + nat_base, 2),
+    }
+
+
+subnets = {
+    "public_az1": "10.20.0.0/24",
+    "public_az2": "10.20.1.0/24",
+    "private_az1": "10.20.16.0/20",
+    "private_az2": "10.20.32.0/20",
+}
+
+print("Usable AWS IPs:", validate_vpc_subnets("10.20.0.0/16", subnets))
+no_vpce = monthly_egress_routing_cost(50_000, 2_000, 500, has_s3_gateway_endpoint=False)
+with_vpce = monthly_egress_routing_cost(50_000, 2_000, 500, has_s3_gateway_endpoint=True)
+print("Without S3 Gateway Endpoint:", no_vpce)
+print("With S3 Gateway Endpoint:   ", with_vpce)
+```
+
+Python output:
+
+```text
+Usable AWS IPs: {'public_az1': 251, 'public_az2': 251, 'private_az1': 4091, 'private_az2': 4091}
+Without S3 Gateway Endpoint: {'s3_transfer_usd': 2250.0, 'privatelink_usd': 34.4, 'nat_external_and_base_usd': 87.3, 'total_usd': 2371.7}
+With S3 Gateway Endpoint:    {'s3_transfer_usd': 0.0, 'privatelink_usd': 34.4, 'nat_external_and_base_usd': 87.3, 'total_usd': 121.7}
+```
+
+Adding one free **S3 Gateway Endpoint** drops monthly VPC transfer spend from **`$2,371.70` to `$121.70`** (a **`$2,250.00/month`** instant saving!) while keeping every S3 packet completely private inside the cloud backbone.
+
+## Common mistakes
+
+- **Forgetting to associate the S3 Gateway Endpoint with EVERY private route table:** Symptom: the endpoint resource exists in Terraform (`aws_vpc_endpoint.s3`), yet `route_table_ids` omits the Spark subnet's route table, so S3 reads keep flowing through the expensive NAT Gateway silently! Fix: pass all private `route_table_ids` explicitly and verify `aws ec2 describe-route-tables` contains the `pl-*` prefix route.
+- **Carving tiny `/26` or `/27` private subnets for Kubernetes/Spark clusters:** Symptom: autoscaling adds 60 executor pods and fails with `InsufficientFreeAddressesInSubnet` because AWS reserves 5 IPs per subnet and each pod consumes a VPC IP. Fix: size data compute private subnets as `/20` (`4,091` usable IPs) or `/19`.
+- **Blocking outbound ephemeral ports (`1024-65535`) on stateless NACLs:** Symptom: Spark workers reach RDS on port `5432`, yet response packets drop silently on the way back because someone applied a strict NACL without ephemeral return rules. Fix: keep Security Groups stateful (referencing peer Security Group IDs) and avoid unnecessary NACL micro-rules.
+- **Using public `0.0.0.0/0` ingress rules on RDS/warehouse Security Groups during debugging:** Symptom: automated scanners probe exposed database ports within minutes of creation. Fix: restrict database Security Group ingress strictly to private application/bastion Security Group IDs (`sg-*`), never `0.0.0.0/0`.
+
+## Practice
+
+Review hardened Terraform infrastructure wiring and verify multipart/transfer cost trade-offs in Python:
+
+- <a href={withBase('/labs/07-terraform-s3-iam-plan/')}>Lab 07: Terraform S3 Data Lake and IAM Plan</a>: practice declarative Terraform resource planning for encrypted S3 buckets and least-privilege
+  IAM roles.
+- <a href={withBase('/problems/py-59-s3-multipart-storage-cost-calculator/')}>Calculate S3 Multipart and Storage Tier Costs</a>: pair private endpoint routing savings with S3 API and storage tier
+  optimizations.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="infra-networking-vpcs-endpoints"
+  questions={[
+    {
+      id: 'q1-s3-gateway-endpoint',
+      prompt: 'Why should every private subnet running Spark, DuckDB, or Python ETL containers attach an S3 Gateway VPC Endpoint (or GCP Private Google Access)?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'It turns S3 buckets public so external tools can query them without credentials.',
+          explanation: 'Gateway Endpoints keep traffic private on the cloud backbone while preserving IAM and bucket policies.',
+        },
+        {
+          label: 'B',
+          text: 'It routes S3 traffic directly over the private cloud backbone for $0/GB, bypassing $0.045/GB NAT Gateway data-processing charges.',
+          explanation: 'Gateway Endpoints eliminate massive NAT Gateway fees and keep object reads/writes off the public internet.',
+        },
+        {
+          label: 'C',
+          text: 'It assigns public IPv4 addresses to every Spark executor.',
+          explanation: 'Workers stay strictly private with zero public IP addresses.',
+        },
+        {
+          label: 'D',
+          text: 'It doubles Parquet compression ratios.',
+          explanation: 'Network routing affects transfer cost and security, not file compression.',
+        },
+      ],
+    },
+    {
+      id: 'q2-sg-vs-nacl',
+      prompt: 'How do AWS Security Groups differ from Network ACLs (NACLs) when permitting return traffic from a PostgreSQL query?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Security Groups block all return packets automatically.',
+          explanation: 'Security Groups are stateful and allow return packets automatically.',
+        },
+        {
+          label: 'B',
+          text: 'NACLs only inspect DNS queries.',
+          explanation: 'NACLs filter all IP packets crossing subnet boundaries.',
+        },
+        {
+          label: 'C',
+          text: 'Security Groups are stateful (allowing return traffic automatically), whereas NACLs are stateless and require explicit ephemeral port (1024-65535) return rules.',
+          explanation: 'Understanding stateful vs stateless evaluation prevents mysterious half-open TCP connection hangs.',
+        },
+        {
+          label: 'D',
+          text: 'Security Groups apply only to S3 buckets.',
+          explanation: 'Security Groups attach to ENIs (EC2, RDS, ECS, PrivateLink), not S3 buckets.',
+        },
+      ],
+    },
+    {
+      id: 'q3-cidr-exhaustion',
+      prompt: 'Why do data platforms avoid sizing EKS/Spark private subnets as /27 (32 total IPs) inside production VPCs?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Cloud providers reserve 5 IPs per subnet leaving only 27 usable addresses, which Spark executors and Kubernetes pods exhaust immediately during autoscaling.',
+          explanation: 'Using /20 subnets inside a /16 VPC gives over 4,000 usable IPs per Availability Zone for bursty workers.',
+        },
+        {
+          label: 'B',
+          text: '/27 subnets disable IAM roles.',
+          explanation: 'IAM operates independently of subnet mask width.',
+        },
+        {
+          label: 'C',
+          text: 'S3 rejects connections from /27 subnets.',
+          explanation: 'S3 places no CIDR mask restriction; the failure is running out of worker IP addresses.',
+        },
+        {
+          label: 'D',
+          text: '/27 subnets cost $1,000/month per IP.',
+          explanation: 'Private RFC1918 VPC IPs carry no per-address fee.',
+        },
+      ],
+    },
+    {
+      id: 'q4-gateway-vs-interface',
+      prompt: 'When do you deploy an Interface VPC Endpoint (AWS PrivateLink) instead of a Gateway VPC Endpoint?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Only for Amazon S3 and DynamoDB inside the same region.',
+          explanation: 'S3 and DynamoDB support free Gateway Endpoints inside the same region (PrivateLink for S3 is mainly for on-prem/cross-region access).',
+        },
+        {
+          label: 'B',
+          text: 'When you want free $0/hr data transfer to external public websites.',
+          explanation: 'PrivateLink exposes supported AWS or SaaS services privately and charges small hourly + per-GB fees.',
+        },
+        {
+          label: 'C',
+          text: 'To replace Terraform state files.',
+          explanation: 'PrivateLink is a private networking ENI, not a state backend.',
+        },
+        {
+          label: 'D',
+          text: 'To reach services like Snowflake, Databricks, AWS KMS, or Secrets Manager via a private ENI inside your VPC without traversing the public internet.',
+          explanation: 'Interface Endpoints map private VPC IPs directly to managed SaaS and AWS API services.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (S3 Gateway Endpoints eliminate USD 0.045/GB NAT processing fees), 2-C (Security Groups are stateful while NACLs are
+    stateless), 3-A (/27 subnets exhaust IPs during Spark/K8s scaling), 4-D (Interface Endpoints / PrivateLink connect privately to Snowflake, KMS, and Secrets Manager).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'AWS VPC Documentation: Gateway Endpoints for Amazon S3',
+      url: 'https://docs.aws.amazon.com/vpc/latest/privatelink/vpc-endpoints-s3.html',
+      note: 'Zero-cost private route-table integration bypassing NAT Gateways for S3 traffic.',
+    },
+    {
+      title: 'AWS PrivateLink & Interface VPC Endpoints Guide',
+      url: 'https://docs.aws.amazon.com/vpc/latest/privatelink/concepts.html',
+      note: 'Private ENI connectivity for AWS KMS, Secrets Manager, Snowflake, and partner services.',
+    },
+    {
+      title: 'Google Cloud VPC: Private Google Access',
+      url: 'https://cloud.google.com/vpc/docs/private-google-access',
+      note: 'Enabling private-IP GKE and Dataproc workers to reach Cloud Storage and BigQuery with zero NAT egress.',
+    },
+  ]}
+/>

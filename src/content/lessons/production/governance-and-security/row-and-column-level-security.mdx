@@ -1,0 +1,309 @@
+---
+title: Row and Column Level Security
+description: Enforce multi-tenant Row-Level Security policies, tag-based Column-Level Security, RBAC vs ABAC governance, and close side-channel SQL inference leaks.
+track: production
+module: governance-and-security
+moduleNumber: 17
+order: 3
+difficulty: intermediate
+estimatedMinutes: 25
+prerequisites:
+  - masking-hashing-and-tokenization
+tags:
+  - rls
+  - column-security
+  - rbac
+  - abac
+  - multi-tenant
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+An analytics team maintains one global `fct_retail_orders` table serving finance, regional operations in Germany, and external B2B partner dashboards. To isolate regional access, someone creates 14 separate downstream copies (`orders_de`, `orders_fr`, `orders_uk`), each with slightly different column projections, and within three months, schema changes leave half the copies stale and broken. Worse, a partner discovers they can read restricted salary columns indirectly through a division-by-zero `WHERE` probe against an unhardened view! Mastering **Row-Level Security (RLS)** and **Column-Level Security (CLS)** lets one single source-of-truth table enforce fine-grained access cleanly.
+
+## Core idea
+
+Fine-grained warehouse security enforces two orthogonal filters at query compilation time before results leave the engine:
+
+1. **Row-Level Security (RLS) via Entitlement Tables:**
+   Instead of hardcoding regional `CASE` statements inside 50 SQL policies, store permissions in an explicit **entitlement mapping table** (`analyst_role -> allowed_country` or `user_email -> tenant_id`). Attach a **Row Access Policy** (Snowflake `CREATE ROW ACCESS POLICY`, BigQuery `CREATE ROW ACCESS POLICY`, or Postgres `CREATE POLICY`) so every query transparently filters rows via an `EXISTS` lookup against the caller's `CURRENT_ROLE()` or `SESSION_USER()`.
+2. **Column-Level Security (CLS) and Tag-Based ABAC:**
+   - **RBAC (Role-Based Access Control):** Grants table/column permissions directly to roles (`role_finance_analyst`). Simple initially, yet turns brittle when you have 500 tables across 30 roles.
+   - **ABAC (Attribute / Tag-Based Access Control):** Attach classification tags (`sensitivity = restricted`, `pii = name`) directly to columns in the catalog, and bind one global masking/column policy to the tag! Any newly created column tagged `restricted` inherits dynamic protection automatically without editing 30 role scripts.
+3. **Hardening Views and Blocking Inference Side Channels:**
+   - **Never grant `SELECT` on the raw base table** if users are supposed to query only an RLS-filtered view.
+   - **Prevent inference/side-channel leaks:** If an RLS or masked view allows arbitrary user `WHERE` filters to evaluate _before_ policy filters or lets users run `WHERE 1 / CASE WHEN secret_salary > 150000 THEN 0 ELSE 1 END = 1`, division-by-zero error messages leak hidden values! Modern engines block unsafe expression pushdown across security barriers (`WITH (security_barrier = true)` in Postgres, or native Row Access / Masking Policies compiled prior to user predicates).
+
+```mermaid
+flowchart TD
+  Query["User Query (Role: emea_analyst)"] --> Parser["SQL Compiler & Policy Engine"]
+  Parser --> CLS["Tag-Based Column Policy (Redact RESTRICTED Fields)"]
+  CLS --> RLS["Row Access Policy (Join Entitlement Table on Country)"]
+  RLS --> Barrier["Security Barrier (Block Unsafe Predicate Pushdown)"]
+  Barrier --> Result["Filtered & Masked Output"]
+```
+
+```sql
+-- Illustrative warehouse Row Access Policy using an entitlement mapping table
+CREATE OR REPLACE ROW ACCESS POLICY country_entitlement_policy
+AS (row_country VARCHAR) RETURNS BOOLEAN ->
+  'PII_ADMIN' = CURRENT_ROLE()
+  OR EXISTS (
+    SELECT 1
+    FROM security.analyst_entitlements e
+    WHERE e.analyst_role = CURRENT_ROLE()
+      AND e.allowed_country = row_country
+  );
+
+ALTER TABLE prod.fct_retail_orders
+  ADD ROW ACCESS POLICY country_entitlement_policy ON (billing_country);
+```
+
+## Worked example
+
+First, simulate an entitlement-driven Row-Level Security and Column-Level Redaction policy in DuckDB over `retail_customers` and `retail_orders`. Restrict an `emea_analyst` role strictly to `Germany`, `France`, and `United Kingdom` while redacting `first_name` and `last_name`:
+
+```sql
+WITH analyst_entitlements(analyst_role, allowed_country) AS (
+  VALUES
+    ('emea_analyst', 'Germany'),
+    ('emea_analyst', 'France'),
+    ('emea_analyst', 'United Kingdom')
+)
+SELECT
+  e.analyst_role,
+  c.country,
+  'REDACTED' AS customer_name,
+  COUNT(DISTINCT c.customer_id) AS visible_customers,
+  COUNT(o.invoice_id) AS visible_orders,
+  ROUND(SUM(o.total), 2) AS visible_revenue
+FROM retail_customers c
+JOIN retail_orders o USING (customer_id)
+JOIN analyst_entitlements e ON c.country = e.allowed_country
+WHERE e.analyst_role = 'emea_analyst'
+GROUP BY e.analyst_role, c.country
+ORDER BY visible_revenue DESC;
+```
+
+DuckDB output:
+
+```text
+analyst_role | country        | customer_name | visible_customers | visible_orders | visible_revenue
+-------------+----------------+---------------+-------------------+----------------+----------------
+emea_analyst | France         | REDACTED      |                 5 |             35 |          195.10
+emea_analyst | Germany        | REDACTED      |                 4 |             28 |          156.48
+emea_analyst | United Kingdom | REDACTED      |                 3 |             21 |          112.86
+```
+
+Only the `3` authorized European countries (`12` customers, `84` orders total) appear, while customer names stay redacted and North/South American tenants remain completely invisible.
+
+Second, implement a query-time Column-Level ACL Guard in Python that rejects wildcard `SELECT *` queries and blocks any role attempting to project columns whose sensitivity tier exceeds that role's grant:
+
+```python
+COLUMN_POLICY = {
+    "customer_id": "PUBLIC",
+    "country": "PUBLIC",
+    "total": "CONFIDENTIAL",
+    "first_name": "RESTRICTED",
+    "last_name": "RESTRICTED",
+}
+
+ROLE_ALLOWS = {
+    "marketing_bi": {"PUBLIC"},
+    "finance_analyst": {"PUBLIC", "CONFIDENTIAL"},
+    "pii_admin": {"PUBLIC", "CONFIDENTIAL", "RESTRICTED"},
+}
+
+
+def check_column_acl(role: str, requested_cols: list[str]) -> tuple[bool, list[str]]:
+    if "*" in requested_cols:
+        return False, ["WILDCARD_SELECT_DISALLOWED"]
+    allowed_tiers = ROLE_ALLOWS.get(role, set())
+    denied = [
+        c for c in requested_cols if COLUMN_POLICY.get(c, "RESTRICTED") not in allowed_tiers
+    ]
+    return len(denied) == 0, denied
+
+
+print("finance -> [customer_id, total]:", check_column_acl("finance_analyst", ["customer_id", "total"]))
+print("finance -> [customer_id, first_name]:", check_column_acl("finance_analyst", ["customer_id", "first_name"]))
+print("marketing -> [*]:", check_column_acl("marketing_bi", ["*"]))
+```
+
+Python output:
+
+```text
+finance -> [customer_id, total]: (True, [])
+finance -> [customer_id, first_name]: (False, ['first_name'])
+marketing -> [*]: (False, ['WILDCARD_SELECT_DISALLOWED'])
+```
+
+Notice two crucial default-deny protections in `check_column_acl`:
+
+- **Fail-closed default (`COLUMN_POLICY.get(c, "RESTRICTED")`):** Any newly added column missing from `COLUMN_POLICY` defaults to `RESTRICTED` rather than leaking silently.
+- **Explicit wildcard rejection (`*`):** Blocking `SELECT *` prevents schema evolution from accidentally pulling newly appended sensitive columns into unauthorized queries.
+
+## Common mistakes
+
+- **Hardcoding country lists or user emails inside SQL policy definitions (`WHERE country IN ('DE', 'FR')`):** Symptom: every regional onboarding or employee transfer requires modifying DDL policies via engineering PRs. Fix: externalize access rules into an audited entitlement mapping table queried by the Row Access Policy.
+- **Forgetting to revoke `SELECT` on underlying base tables when exposing a filtered view:** Symptom: users query `raw.retail_orders` directly instead of `sec.v_retail_orders_rls`, bypassing every row and column filter. Fix: grant `SELECT` strictly on secure views or attach native engine policies directly onto base tables.
+- **Allowing `SELECT *` or defaulting untagged columns to `PUBLIC` in custom query proxies:** Symptom: a schema migration adds `ssn` or `personal_email` to a table, and BI dashboards inherit it automatically before governance tags update. Fix: fail closed by treating untagged columns as `RESTRICTED` and rejecting `SELECT *`.
+- **Joining unmasked foreign-key surrogate values or allowing division-by-zero probes on masked views:** Symptom: a user cannot `SELECT salary`, yet runs `WHERE 1 / (salary - 100000) = 0` and binary-searches exact salaries via error responses! Fix: use native engine security barriers / Row Access Policies rather than ad-hoc SQL views without barrier protection.
+
+## Practice
+
+Implement multi-tenant country RLS policies in DuckDB and build a fail-closed column ACL query guard in Python:
+
+- <a href={withBase('/problems/sql-143-rls-multi-tenant-country-policy/')}>RLS Multi-Tenant Country Policy</a>: enforce entitlement-driven row filtering and column masking in DuckDB.
+- <a href={withBase('/problems/py-64-column-level-acl-query-guard/')}>Column-Level ACL Query Guard</a>: validate requested projections against role tiers and fail closed on wildcards or missing tags.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="governance-rls-cls"
+  questions={[
+    {
+      id: 'q1-entitlement-table',
+      prompt: 'Why is backing a Row Access Policy with an entitlement mapping table superior to hardcoding country lists inside the policy DDL?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Mapping tables disable row filtering for admins automatically.',
+          explanation: 'Admin overrides are explicit policy conditions; mapping tables manage dynamic per-role/per-tenant grants.',
+        },
+        {
+          label: 'B',
+          text: 'Onboarding a new region or tenant requires only an audited data insert into the entitlement table rather than altering production DDL code.',
+          explanation: 'Data-driven entitlements separate policy logic from tenant membership updates cleanly.',
+        },
+        {
+          label: 'C',
+          text: 'Mapping tables convert Parquet into JSON.',
+          explanation: 'Policies evaluate query predicates regardless of file storage formats.',
+        },
+        {
+          label: 'D',
+          text: 'SQL prohibits string literals inside CREATE POLICY.',
+          explanation: 'SQL allows literals; hardcoding them simply creates brittle maintenance overhead.',
+        },
+      ],
+    },
+    {
+      id: 'q2-abac-tags',
+      prompt: 'How does tag-based ABAC (Attribute-Based Access Control) simplify Column-Level Security across hundreds of tables?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'ABAC removes the need for user authentication.',
+          explanation: 'Users still authenticate via IAM/SSO roles.',
+        },
+        {
+          label: 'B',
+          text: 'ABAC duplicates each table into per-role copies.',
+          explanation: 'Tag-based policies protect columns dynamically on one shared table.',
+        },
+        {
+          label: 'C',
+          text: 'Policies bind once to classification tags (such as pii=restricted) so any new table column carrying that tag inherits masking automatically.',
+          explanation: 'Decoupling policy definitions from individual table names scales governance cleanly.',
+        },
+        {
+          label: 'D',
+          text: 'ABAC encrypts network packets in DNS.',
+          explanation: 'ABAC governs data-layer authorization, not DNS transport.',
+        },
+      ],
+    },
+    {
+      id: 'q3-inference-side-channel',
+      prompt: 'How can a user extract a hidden column value through an unhardened SQL view even when that column is omitted from the SELECT list?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'By submitting selective WHERE probes or division-by-zero expressions that evaluate before the view’s security predicate and reveal values via row presence or errors.',
+          explanation: 'Security barriers and native engine policies prevent unsafe user predicates from running ahead of access filters.',
+        },
+        {
+          label: 'B',
+          text: 'By adding ORDER BY 1.',
+          explanation: 'Sorting visible columns cannot read hidden columns.',
+        },
+        {
+          label: 'C',
+          text: 'By running EXPLAIN without reading rows.',
+          explanation: 'EXPLAIN shows query plans rather than secret cell values.',
+        },
+        {
+          label: 'D',
+          text: 'By casting output dates to VARCHAR.',
+          explanation: 'Casting visible columns leaks nothing hidden.',
+        },
+      ],
+    },
+    {
+      id: 'q4-fail-closed',
+      prompt: 'When implementing a column-level ACL check in a data API or query guard, what should happen if a requested column has no entry in the classification policy registry?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Allow everyone to read it as PUBLIC until tagged.',
+          explanation: 'Fail-open behavior exposes newly added PII immediately.',
+        },
+        {
+          label: 'B',
+          text: 'Drop the column from the warehouse table.',
+          explanation: 'A query guard should deny unauthorized reads without mutating schemas.',
+        },
+        {
+          label: 'C',
+          text: 'Substitute the column with SELECT *.',
+          explanation: 'Wildcards expand exposure further.',
+        },
+        {
+          label: 'D',
+          text: 'Fail closed by treating untagged columns as RESTRICTED and rejecting the query for non-privileged roles.',
+          explanation: 'Fail-closed defaults protect sensitive fields during rapid schema evolution.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (entitlement tables avoid DDL rewrites for tenant changes), 2-C (tag-based ABAC binds masking policies globally
+    across tagged columns), 3-A (security barriers block division-by-zero and predicate-pushdown inference attacks), 4-D (fail-closed defaults treat untagged columns as RESTRICTED).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Snowflake: Understanding Row Access Policies & Tag-Based Masking',
+      url: 'https://docs.snowflake.com/en/user-guide/security-row-intro',
+      note: 'Production architecture for entitlement mapping tables and ABAC tag-based masking.',
+    },
+    {
+      title: 'PostgreSQL Documentation: Row Security Policies & Security Barriers',
+      url: 'https://www.postgresql.org/docs/current/ddl-rowsecurity.html',
+      note: 'Details on CREATE POLICY enforcement and preventing leaky-operator side channels.',
+    },
+    {
+      title: 'Databricks Unity Catalog: Row Filters and Column Masks',
+      url: 'https://docs.databricks.com/en/data-governance/unity-catalog/filters-and-masks/index.html',
+      note: 'Applying SQL UDF row filters and column masks cleanly across lakehouse tables.',
+    },
+  ]}
+/>

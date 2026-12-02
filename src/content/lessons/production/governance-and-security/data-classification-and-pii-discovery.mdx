@@ -1,0 +1,300 @@
+---
+title: Data Classification and PII Discovery
+description: Categorize datasets into Public, Internal, Confidential, and Restricted PII tiers, distinguish direct vs quasi-identifiers, and build automated regex plus checksum PII scanners.
+track: production
+module: governance-and-security
+moduleNumber: 17
+order: 1
+difficulty: beginner
+estimatedMinutes: 20
+prerequisites:
+  - databases
+  - infrastructure-and-cloud
+tags:
+  - data-classification
+  - pii
+  - discovery
+  - regex
+  - governance
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+An analytics team ingests JSON support tickets into a shared Bronze lake table assuming the table contains only product categories and timestamps. Six months later, an external security audit reveals that customers routinely pasted credit card numbers, Social Security numbers, and personal emails into the free-text `issue_description` column, and every intern with `SELECT` access on Bronze could read them unmasked. You cannot enforce masking, encryption, or retention rules on sensitive records you have never found. **Data classification** and automated **PII discovery** create the inventory every downstream security control depends on.
+
+## Core idea
+
+Governance begins with a clear sensitivity taxonomy and multi-signal scanning that inspects actual values, not just column names:
+
+1. **Four Standard Data Classification Tiers:**
+   - **Public:** Open marketing specs, published catalog listings, or public macro datasets (`world_bank_indicators`). Zero restriction on internal sharing.
+   - **Internal:** Operational aggregates, service latency metrics, and anonymized feature counts safe for all employees.
+   - **Confidential:** Granular revenue by enterprise account, pricing margins, and strategic forecasts restricted on a need-to-know basis.
+   - **Restricted (PII / PCI / PHI):** Personally Identifiable Information (`first_name`, `last_name`, `email`, `ssn`, IP address), payment cards (PCI), or medical records (PHI) requiring strict ACLs, masking, audit logging, and regulatory retention limits.
+2. **Direct Identifiers vs. Quasi-Identifiers:**
+   - **Direct identifiers** (`email`, `ssn`, `passport_no`, `first_name + last_name`) pinpoint an individual on their own.
+   - **Quasi-identifiers** (`city`, `state`, `postal_code`, `birth_date`, `gender`) look harmless individually, yet combine into unique fingerprints! Removing `first_name` and `last_name` while publishing exact `(city, state, birth_date)` routinely re-identifies real individuals via public voter or demographic cross-referencing.
+3. **Multi-Signal Automated PII Discovery:**
+   Relying solely on column names (`email`, `phone`) misses PII hidden inside `notes`, `webhook_payload`, or poorly named `col_17`. Automated scanners (Amazon Macie, Microsoft Presidio, OpenMetadata Profilers) combine four checks over sampled rows:
+   - **Column Name Heuristics:** Matching tokens like `ssn`, `dob`, `tax_id`, `iban`, or `email`.
+   - **Regular Expressions:** Catching structured emails, IPv4 addresses, phone formats, and national IDs.
+   - **Checksum Validators (Luhn / IBAN Mod-97):** Distinguishing true 16-digit payment card numbers from 16-digit invoice or tracking IDs so alerts do not drown in false positives.
+   - **Entropy and NLP Named-Entity Recognition (NER):** Spotting leaked API bearer tokens (high Shannon entropy) and person names inside free-text fields.
+
+```mermaid
+flowchart LR
+  Ingest["Raw Ingested Tables (Structured + Free Text)"] --> Scan["Automated PII Scanner (Sampled Rows)"]
+  Scan --> Name["Column Name Heuristics"]
+  Scan --> Regex["Regex + Luhn Checksum Guard"]
+  Scan --> NER["Entropy & NER Detectors"]
+  Name --> Tags["Catalog Sensitivity Tags (Public to Restricted)"]
+  Regex --> Tags
+  NER --> Tags
+  Tags --> Policy["Automated Masking & Column ACLs"]
+```
+
+## Worked example
+
+First, audit `retail_customers` in DuckDB to measure both direct identifiers (`first_name || ' ' || last_name`) and geographic quasi-identifiers (`city`, `state`, `country`). Checking uniqueness ratios demonstrates why keeping unmasked fine-grained geo fields alongside customer spend can still single out individuals:
+
+```sql
+SELECT
+  COUNT(*) AS total_customers,
+  COUNT(DISTINCT first_name || ' ' || last_name) AS unique_full_names,
+  COUNT(DISTINCT city || '|' || COALESCE(state, 'NONE') || '|' || country) AS unique_geo_combos,
+  COUNT(*) FILTER (WHERE state IS NULL) AS null_state_rows,
+  ROUND(
+    100.0 * COUNT(DISTINCT city || '|' || COALESCE(state, 'NONE') || '|' || country) / COUNT(*),
+    2
+  ) AS geo_uniqueness_pct
+FROM retail_customers;
+```
+
+DuckDB output:
+
+```text
+total_customers | unique_full_names | unique_geo_combos | null_state_rows | geo_uniqueness_pct
+----------------+-------------------+-------------------+-----------------+-------------------
+             59 |                59 |                53 |              29 |              89.83
+```
+
+Notice that `53` out of `59` geographic `(city, state, country)` tuples (`89.83%`) are completely unique! Simply dropping `first_name` and `last_name` without generalizing `city` or pseudonymizing keys leaves nearly 90% of customers uniquely identifiable by city alone.
+
+Second, implement a regex and Luhn-checksum PII scanner and redactor in Python that catches leaked emails, US Social Security numbers, and real payment card numbers inside free-text support logs while leaving non-Luhn 16-digit ticket IDs untouched:
+
+```python
+import re
+
+EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
+CARD_RE = re.compile(r"\b(?:\d[ -]*?){13,19}\b")
+
+
+def luhn_valid(digits: str) -> bool:
+    nums = [int(ch) for ch in digits if ch.isdigit()]
+    if not (13 <= len(nums) <= 19):
+        return False
+    checksum = 0
+    for idx, n in enumerate(reversed(nums)):
+        if idx % 2 == 1:
+            n = n * 2 - 9 if n * 2 > 9 else n * 2
+        checksum += n
+    return checksum % 10 == 0
+
+
+def scan_and_redact(text: str) -> tuple[str, list[str]]:
+    findings: list[str] = []
+
+    def _card_sub(m: re.Match[str]) -> str:
+        raw = m.group(0)
+        if luhn_valid(raw):
+            findings.append("CARD")
+            return "[CARD_REDACTED]"
+        return raw
+
+    redacted = CARD_RE.sub(_card_sub, text)
+    if EMAIL_RE.search(redacted):
+        findings.append("EMAIL")
+        redacted = EMAIL_RE.sub("[EMAIL_REDACTED]", redacted)
+    if SSN_RE.search(redacted):
+        findings.append("SSN")
+        redacted = SSN_RE.sub("[SSN_REDACTED]", redacted)
+    return redacted, sorted(set(findings))
+
+
+sample = "Ticket #9900123456789012 from alice.wong@example.com about SSN 123-45-6789 and card 4532-0151-1283-0366"
+print(scan_and_redact(sample))
+```
+
+Python output:
+
+```text
+('Ticket #9900123456789012 from [EMAIL_REDACTED] about SSN [SSN_REDACTED] and card [CARD_REDACTED]', ['CARD', 'EMAIL', 'SSN'])
+```
+
+Notice how `luhn_valid` cleanly separates `#9900123456789012` (preserved for support lookup) from `4532-0151-1283-0366` (masked as `[CARD_REDACTED]`), preventing noisy false positives across operational order and ticket IDs.
+
+## Common mistakes
+
+- **Classifying tables solely by column names (`email`, `name`) without scanning values:** Symptom: raw JSON blobs, `comment` fields, and error stack traces quietly accumulate customer emails and tokens while remaining tagged `Internal`. Fix: run scheduled value-level regex, entropy, and NER profilers across free-text and nested JSON columns.
+- **Treating `first_name` removal as full anonymization while leaving exact quasi-identifiers intact:** Symptom: datasets containing `zip_code`, `birth_date`, and `gender` (or rare `city` combinations) get published widely and re-identified cleanly against external records. Fix: classify unique quasi-identifier combinations as sensitive and apply k-anonymity grouping or generalization (`country` instead of `city`).
+- **Flagging any 16-digit sequence as a credit card without Luhn checksum validation:** Symptom: automated scanners fire thousands of false alerts on millisecond timestamps, UUID segments, and order numbers until teams disable the scanner. Fix: verify candidate card spans with the Luhn algorithm before tagging or quarantining.
+- **Allowing unclassified newly ingested tables to default to open `SELECT` access:** Symptom: every new connector drops raw tables into a globally readable staging schema weeks before governance reviews run. Fix: enforce **secure-by-default** onboarding where unclassified tables start locked down until tagged and approved.
+
+## Practice
+
+Build a PII regex and Luhn scanner in Python and verify deterministic pseudonymization in SQL:
+
+- <a href={withBase('/problems/py-63-pii-regex-scanner-and-redactor/')}>PII Regex Scanner and Redactor</a>: detect and mask structured PII patterns cleanly with Luhn checksum validation.
+- <a href={withBase('/problems/sql-142-deterministic-sha256-pii-masking/')}>Deterministic SHA-256 PII Masking</a>: transform classified direct PII columns into join-safe analytical tokens.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="governance-classification-pii"
+  questions={[
+    {
+      id: 'q1-quasi-identifier',
+      prompt: 'Why can a table without names, emails, or SSNs still leak individual identities?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Parquet compression reveals deleted columns.',
+          explanation: 'Dropped columns are not stored in new Parquet schemas.',
+        },
+        {
+          label: 'B',
+          text: 'Combinations of quasi-identifiers such as exact city, postal code, birth date, or gender frequently isolate unique individuals when joined with external data.',
+          explanation: 'Quasi-identifiers require generalization, suppression, or aggregation to prevent linkage attacks.',
+        },
+        {
+          label: 'C',
+          text: 'Numeric primary keys always encode birth dates.',
+          explanation: 'Random or sequential surrogate IDs carry no personal attributes by themselves.',
+        },
+        {
+          label: 'D',
+          text: 'SQL GROUP BY clauses expose raw inputs.',
+          explanation: 'Aggregations hide individual rows unless group sizes drop to k=1.',
+        },
+      ],
+    },
+    {
+      id: 'q2-luhn-validation',
+      prompt: 'Why should an automated credit-card PII scanner pair regex matching with Luhn checksum validation?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Luhn checksums decrypt encrypted card numbers.',
+          explanation: 'Luhn is a public mod-10 check digit test, not decryption.',
+        },
+        {
+          label: 'B',
+          text: 'Regex engines reject digits longer than 10 characters.',
+          explanation: 'Regex matches arbitrary digit counts; checksums validate card authenticity.',
+        },
+        {
+          label: 'C',
+          text: 'It filters out non-card 13-to-19 digit numbers like order IDs and epoch timestamps, preventing alert fatigue from false positives.',
+          explanation: 'Valid payment cards satisfy the Luhn check, eliminating roughly 90% of random numeric matches.',
+        },
+        {
+          label: 'D',
+          text: 'It hashes card numbers into SHA-256 automatically.',
+          explanation: 'Scanning detects patterns; separate redaction or tokenization transforms values.',
+        },
+      ],
+    },
+    {
+      id: 'q3-free-text-leak',
+      prompt: 'Why is checking only INFORMATION_SCHEMA column names insufficient for PII discovery?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Users and upstream APIs regularly embed emails, phone numbers, and tokens inside generic free-text notes or JSON payload columns.',
+          explanation: 'Value-level content scanning catches PII hiding behind generic column names.',
+        },
+        {
+          label: 'B',
+          text: 'INFORMATION_SCHEMA hides column data types.',
+          explanation: 'INFORMATION_SCHEMA exposes column names and types, just not row contents.',
+        },
+        {
+          label: 'C',
+          text: 'Column names cannot exceed 8 characters.',
+          explanation: 'Modern warehouses allow long descriptive column names.',
+        },
+        {
+          label: 'D',
+          text: 'SQL views strip column names from metadata.',
+          explanation: 'Views retain explicit column names in catalog metadata.',
+        },
+      ],
+    },
+    {
+      id: 'q4-secure-default',
+      prompt: 'What access posture should newly ingested, unclassified Bronze tables follow until automated PII scanning completes?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Grant SELECT to all analysts immediately so dashboards move faster.',
+          explanation: 'Open default access leaks unvetted PII before classification tags exist.',
+        },
+        {
+          label: 'B',
+          text: 'Convert all columns to NULL permanently.',
+          explanation: 'Destroying raw columns breaks legitimate downstream silver processing.',
+        },
+        {
+          label: 'C',
+          text: 'Disable audit logging for 30 days.',
+          explanation: 'Audit logs must stay active from initial ingestion.',
+        },
+        {
+          label: 'D',
+          text: 'Default-deny (restricted ingestion role only) until classification tags and masking policies are applied.',
+          explanation: 'Secure-by-default onboarding guarantees unvetted PII never reaches wide internal groups.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (quasi-identifiers uniquely identify individuals in combination), 2-C (Luhn validation cuts false-positive card
+    alerts), 3-A (free-text and JSON columns often hide unlabelled PII), 4-D (unclassified tables must start restricted by default until tagged and masked).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'NIST SP 800-122: Guide to Protecting the Confidentiality of PII',
+      url: 'https://csrc.nist.gov/pubs/sp/800/122/final',
+      note: 'Canonical definitions of direct identifiers, linkable quasi-identifiers, and impact levels.',
+    },
+    {
+      title: 'Microsoft Presidio: Data Protection & PII Anonymization SDK',
+      url: 'https://microsoft.github.io/presidio/',
+      note: 'Open-source recognizer architecture combining regex, checksums, and NLP NER models.',
+    },
+    {
+      title: 'AWS Macie: Sensitive Data Discovery Concepts',
+      url: 'https://docs.aws.amazon.com/macie/latest/user/what-is-macie.html',
+      note: 'Automated object-storage classification workflows and managed PII identifiers.',
+    },
+  ]}
+/>

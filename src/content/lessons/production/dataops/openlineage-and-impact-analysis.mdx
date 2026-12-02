@@ -1,0 +1,346 @@
+---
+title: OpenLineage and Impact Analysis
+description: Capture standardized OpenLineage RunEvents across Spark, Airflow, and dbt to build table and column-level lineage graphs for upstream root-cause and downstream blast-radius analysis.
+track: production
+module: dataops
+moduleNumber: 16
+order: 4
+difficulty: intermediate
+estimatedMinutes: 25
+prerequisites:
+  - observability-logs-metrics-traces
+tags:
+  - openlineage
+  - lineage
+  - column-lineage
+  - impact-analysis
+  - marquez
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+A backend team drops an unused `state` string column from `raw.retail_customers` during an afternoon schema cleanup. Within two hours, four executive revenue dashboards crash, an ML churn pipeline outputs zeros, and the reverse-ETL job syncing customer tiers to Salesforce stalls because nobody knew a three-year-old Spark job and two dbt marts read that column indirectly. Conversely, when a downstream dashboard breaks on bad numbers, engineers spend hours reading SQL files across four Git repositories just to trace where a column originated. **OpenLineage** and automated **impact analysis** turn blind schema edits into predictable graph queries.
+
+## Core idea
+
+**OpenLineage** is an open vendor-neutral specification (maintained under the LF AI & Data Foundation and implemented natively by Apache Airflow, Spark, Flink, dbt, Trino, and Marquez) for recording dataset lineage at runtime.
+
+1. **The OpenLineage Object Model (`Job`, `Run`, `Dataset`, `Facets`):**
+   - **Job:** The recurring pipeline task or SQL transformation (`namespace: "prod-airflow"`, `name: "dbt_mart_country_revenue"`).
+   - **Run:** One concrete execution instance identified by a UUID `runId` emitting lifecycle **`RunEvent`** payloads (`START`, `RUNNING`, `COMPLETE`, `FAIL`, `ABORT`).
+   - **Dataset:** Input and output tables or object-storage prefixes (`namespace: "s3://corp-lake"`, `name: "silver.orders"`).
+   - **Facets:** Extensible JSON metadata blocks attached to Jobs, Runs, or Datasets, capturing SQL text (`sql`), exact schemas (`schema`), row/byte metrics (`outputStatistics`), data-quality test assertions (`dataQualityAssertions`), and **`columnLineage`** mappings.
+2. **Table-Level vs. Column-Level Lineage:**
+   - **Table lineage** answers: "Which downstream tables and BI dashboards depend on `raw.retail_orders`?"
+   - **Column lineage** parses SQL ASTs (via SQLGlot or warehouse query logs) to track expression transformations (`raw.orders.total -> stg.orders.order_total -> mart.country_revenue.gross_revenue`), distinguishing direct `IDENTITY` copies from `TRANSFORM` aggregations (`SUM(total)`). Column lineage proves whether dropping `retail_customers.state` breaks `mart.country_revenue` or leaves it completely untouched!
+3. **Static AST Lineage vs. Runtime OpenLineage:**
+   - **Static lineage** (reading dbt `manifest.json` or parsing repo `.sql` files) sees only code inside one repository and misses dynamic partition paths, Python Spark jobs, and reverse-ETL syncs.
+   - **Runtime lineage** emitted via OpenLineage captures actual inputs read, actual outputs written, failed runs, and cross-tool handoffs (Airflow -> Spark -> Snowflake -> Looker) in one unified directed graph.
+4. **Two Essential Graph Traversals:**
+   - **Downstream Blast Radius (Before a Change):** Traverse outgoing edges (`input -> output`) via BFS/recursive SQL to notify affected asset owners before altering a column or pausing an upstream feed.
+   - **Upstream Root Cause (During an Incident):** Traverse incoming edges (`output -> input`) to find which upstream job failed or emitted anomalous row counts.
+
+```mermaid
+flowchart LR
+  Airflow["Airflow Task (RunEvent START/COMPLETE)"] -->|"HTTP / Kafka"| OL["OpenLineage Collector (Marquez / DataHub)"]
+  Spark["Spark Job (ColumnLineage Facet)"] -->|"HTTP / Kafka"| OL
+  dbt["dbt Models (SQL + Quality Facets)"] -->|"HTTP / Kafka"| OL
+  OL --> Graph["Lineage Graph Store"]
+  Graph -->|"Outgoing BFS"| Blast["Downstream Blast Radius"]
+  Graph -->|"Incoming BFS"| Root["Upstream Root Cause"]
+```
+
+```json
+{
+  "eventType": "COMPLETE",
+  "eventTime": "2024-01-15T18:05:12Z",
+  "run": { "runId": "a91c34d2-8e44-4f19-a011-9c2d5e88b102" },
+  "job": { "namespace": "prod-dbt", "name": "mart.country_revenue" },
+  "inputs": [
+    { "namespace": "duckdb://prod", "name": "stg.orders" },
+    { "namespace": "duckdb://prod", "name": "stg.customers" }
+  ],
+  "outputs": [
+    {
+      "namespace": "duckdb://prod",
+      "name": "mart.country_revenue",
+      "facets": {
+        "outputStatistics": { "rowCount": 24, "size": 4096 },
+        "columnLineage": {
+          "fields": {
+            "gross_revenue": {
+              "inputFields": [{ "namespace": "duckdb://prod", "name": "stg.orders", "field": "order_total" }]
+            }
+          }
+        }
+      }
+    }
+  ]
+}
+```
+
+## Worked example
+
+First, compute downstream blast radius and revenue exposure in DuckDB using a recursive CTE over lineage edges paired with live row-count and revenue metrics from `retail_orders`:
+
+```sql
+WITH RECURSIVE lineage_edges(upstream, downstream, column_map) AS (
+  VALUES
+    ('raw.retail_customers', 'stg.customers', 'country -> customer_country'),
+    ('raw.retail_orders', 'stg.orders', 'customer_id, total -> customer_id, order_total'),
+    ('stg.customers', 'mart.country_revenue', 'customer_country -> country'),
+    ('stg.orders', 'mart.country_revenue', 'order_total -> gross_revenue'),
+    ('mart.country_revenue', 'bi.exec_country_kpi', 'gross_revenue -> ytd_revenue'),
+    ('mart.country_revenue', 'reverse_etl.crm_tiers', 'gross_revenue -> ltv_tier')
+),
+impact(root_source, impacted_asset, hop_depth, path) AS (
+  SELECT upstream, downstream, 1, upstream || ' -> ' || downstream
+  FROM lineage_edges
+  WHERE upstream = 'raw.retail_orders'
+  UNION ALL
+  SELECT i.root_source, e.downstream, i.hop_depth + 1, i.path || ' -> ' || e.downstream
+  FROM impact i
+  JOIN lineage_edges e ON e.upstream = i.impacted_asset
+),
+exposure AS (
+  SELECT COUNT(*) AS source_rows, ROUND(SUM(total), 2) AS source_revenue
+  FROM retail_orders
+)
+SELECT
+  i.impacted_asset,
+  i.hop_depth,
+  i.path,
+  e.source_rows,
+  e.source_revenue
+FROM impact i
+CROSS JOIN exposure e
+ORDER BY i.hop_depth, i.impacted_asset;
+```
+
+DuckDB output:
+
+```text
+impacted_asset        | hop_depth | path                                                                        | source_rows | source_revenue
+----------------------+-----------+-----------------------------------------------------------------------------+-------------+---------------
+stg.orders            |         1 | raw.retail_orders -> stg.orders                                             |         412 |        2328.60
+mart.country_revenue  |         2 | raw.retail_orders -> stg.orders -> mart.country_revenue                     |         412 |        2328.60
+bi.exec_country_kpi   |         3 | raw.retail_orders -> stg.orders -> mart.country_revenue -> bi.exec_country_kpi |         412 |        2328.60
+reverse_etl.crm_tiers |         3 | raw.retail_orders -> stg.orders -> mart.country_revenue -> reverse_etl.crm_tiers |         412 |        2328.60
+```
+
+Every downstream hop and consuming application (`bi.exec_country_kpi` and `reverse_etl.crm_tiers`) surfaces immediately along with the `412` orders (`2328.60` total revenue) at risk if `raw.retail_orders` breaks.
+
+Second, implement an OpenLineage graph builder and Breadth-First Search (BFS) blast-radius analyzer in Python that ingests `RunEvent` records and handles cyclic or diamond DAG topologies safely via a `visited` set:
+
+```python
+from collections import defaultdict, deque
+
+events = [
+    {"job": "ingest_orders", "inputs": ["pg.orders"], "outputs": ["raw.orders"]},
+    {"job": "dbt_stg_orders", "inputs": ["raw.orders"], "outputs": ["stg.orders"]},
+    {"job": "dbt_mart_rev", "inputs": ["stg.orders", "stg.customers"], "outputs": ["mart.country_revenue"]},
+    {"job": "sync_looker", "inputs": ["mart.country_revenue"], "outputs": ["bi.exec_dashboard"]},
+    {"job": "sync_crm", "inputs": ["mart.country_revenue"], "outputs": ["crm.customer_tiers"]},
+]
+
+adj: dict[str, list[tuple[str, str]]] = defaultdict(list)
+for ev in events:
+    for src in ev["inputs"]:
+        for dst in ev["outputs"]:
+            adj[src].append((dst, ev["job"]))
+
+
+def blast_radius(root: str) -> list[tuple[str, int, str]]:
+    visited = {root}
+    queue = deque([(root, 0)])
+    impacted = []
+    while queue:
+        node, depth = queue.popleft()
+        for nxt, job in adj.get(node, []):
+            if nxt not in visited:
+                visited.add(nxt)
+                impacted.append((nxt, depth + 1, job))
+                queue.append((nxt, depth + 1))
+    return impacted
+
+
+print("impact_from(raw.orders):", blast_radius("raw.orders"))
+```
+
+Python output:
+
+```text
+impact_from(raw.orders): [('stg.orders', 1, 'dbt_stg_orders'), ('mart.country_revenue', 2, 'dbt_mart_rev'), ('bi.exec_dashboard', 3, 'sync_looker'), ('crm.customer_tiers', 3, 'sync_crm')]
+```
+
+Key lineage engineering takeaways:
+
+- **Cross-system continuity:** `dbt_mart_rev`, `sync_looker`, and `sync_crm` span three separate runtime tools, yet OpenLineage stitches them into one continuous dependency graph.
+- **Cycle protection:** Maintaining a `visited` set in BFS prevents infinite loops even if an accidental feedback table edge appears in historical metadata.
+- **Hop-ordered triage:** Sorting impacted assets by BFS depth lets incident responders pause downstream Tier-1 syncs (`hop_depth = 3`) before corrupted staging rows propagate.
+
+## Common mistakes
+
+- **Relying exclusively on dbt `manifest.json` for organizational impact analysis:** Symptom: dbt reports zero downstream models depending on a table, so an engineer drops it, unknowingly breaking three Spark ML feature jobs and two reverse-ETL syncs outside dbt. Fix: aggregate runtime OpenLineage events from Airflow, Spark, dbt, and BI connectors into one shared graph.
+- **Stopping at table-level lineage for high-churn wide tables:** Symptom: a 90-column customer table shows 40 downstream consumers, forcing engineers to ping 12 teams before safely removing one unused legacy column. Fix: enable SQL AST `columnLineage` facets so blast-radius queries filter strictly to consumers referencing the changed column.
+- **Emitting inconsistent dataset namespaces across producers (`s3://bucket/path` vs `s3a://bucket/path` vs `prod.silver.orders`):** Symptom: Spark writes an output node under `s3a://corp-lake/silver/orders` while Trino reads `hive.silver.orders`, splitting the lineage graph into disconnected islands! Fix: enforce canonical OpenLineage dataset naming conventions (`namespace` + `name` mapping) across all integrations.
+- **Running unbounded recursive SQL lineage traversals without cycle guards:** Symptom: a misconfigured self-referencing backfill job (`tbl -> tbl`) causes a recursive CTE to hit max recursion depth errors. Fix: include a `visited` array or cycle check (`NOT downstream = ANY(path_array)`) in recursive queries and a `visited` set in Python traversals.
+
+## Practice
+
+Implement OpenLineage graph traversal and CI schema-drift checks in these exercises:
+
+- <a href={withBase('/problems/py-61-openlineage-impact-graph-analyzer/')}>OpenLineage Impact Graph Analyzer</a>: parse OpenLineage RunEvents and compute downstream blast radius and column impact in
+  Python.
+- <a href={withBase('/problems/sql-139-ci-schema-drift-null-rate-diff/')}>CI Schema Drift and Null Rate Diff</a>: verify schema compatibility and null-rate stability before deploying upstream changes.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="dataops-openlineage-impact"
+  questions={[
+    {
+      id: 'q1-column-vs-table',
+      prompt: 'When does column-level lineage provide decisive value over table-level lineage alone?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'When compressing Parquet files.',
+          explanation: 'Lineage analyzes metadata dependencies, not storage compression.',
+        },
+        {
+          label: 'B',
+          text: 'When dropping or altering one specific column on a wide table, proving exactly which downstream jobs actually reference that field.',
+          explanation: 'Column lineage avoids false-positive alarms across unrelated columns of the same table.',
+        },
+        {
+          label: 'C',
+          text: 'When replacing primary key constraints in OLTP Postgres.',
+          explanation: 'Lineage observes flows rather than enforcing database PKs.',
+        },
+        {
+          label: 'D',
+          text: 'When scheduling Airflow cron expressions.',
+          explanation: 'Cron scheduling operates independently of column-level AST lineage.',
+        },
+      ],
+    },
+    {
+      id: 'q2-namespace-mismatch',
+      prompt: 'What breaks in an OpenLineage graph if Spark emits output dataset s3a://lake/orders while dbt reads input dataset warehouse.raw.orders without namespace normalization?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Spark fails to write Parquet files.',
+          explanation: 'Storage writes still succeed; only the metadata graph splits.',
+        },
+        {
+          label: 'B',
+          text: 'OpenLineage drops all JSON payloads automatically.',
+          explanation: 'The collector stores both events as unrelated nodes.',
+        },
+        {
+          label: 'C',
+          text: 'The lineage graph splits into two disconnected components, breaking end-to-end blast-radius and root-cause traversal.',
+          explanation: 'Canonical dataset naming across Spark, Airflow, and warehouses keeps graph edges connected.',
+        },
+        {
+          label: 'D',
+          text: 'Kafka tombstones delete the table.',
+          explanation: 'OpenLineage events do not mutate warehouse tables.',
+        },
+      ],
+    },
+    {
+      id: 'q3-runtime-vs-static',
+      prompt: 'What does runtime OpenLineage capture that static dbt manifest.json parsing cannot see?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Cross-tool Python/Spark jobs, dynamic run failures, actual row counts written, and external BI or reverse-ETL sinks.',
+          explanation: 'Runtime events observe real execution telemetry across every engine in the stack.',
+        },
+        {
+          label: 'B',
+          text: 'SQL comments inside untracked local files.',
+          explanation: 'Runtime collectors only capture jobs configured with an OpenLineage emitter.',
+        },
+        {
+          label: 'C',
+          text: 'Git commit author emails before a job runs.',
+          explanation: 'Git metadata comes from CI/repo hooks rather than runtime datasets alone.',
+        },
+        {
+          label: 'D',
+          text: 'Uncompiled Jinja macro syntax errors.',
+          explanation: 'Compile errors prevent jobs from starting.',
+        },
+      ],
+    },
+    {
+      id: 'q4-openlineage-events',
+      prompt: 'Which core OpenLineage entities link together inside a RunEvent?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Pod, Volume, and Ingress.',
+          explanation: 'Those are Kubernetes infrastructure objects.',
+        },
+        {
+          label: 'B',
+          text: 'Index, Trigger, and Tablespace.',
+          explanation: 'Those are relational database storage internals.',
+        },
+        {
+          label: 'C',
+          text: 'Branch, Tag, and Rebase.',
+          explanation: 'Those are Git source-control primitives.',
+        },
+        {
+          label: 'D',
+          text: 'Job, Run (with UUID and lifecycle state), Input/Output Datasets, and extensible Facets.',
+          explanation: 'Job, Run, Dataset, and Facets form the core OpenLineage JSON specification.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (column lineage isolates which consumers actually depend on a specific column), 2-C (mismatched dataset namespaces
+    disconnect lineage graphs), 3-A (runtime OpenLineage captures non-dbt engines, actual row statistics, and failures), 4-D (Job, Run, Datasets, and Facets define OpenLineage RunEvents).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'OpenLineage Specification Documentation',
+      url: 'https://openlineage.io/docs/spec/object-model',
+      note: 'Official reference for Job, Run, Dataset, RunEvent lifecycle, and standard Facets.',
+    },
+    {
+      title: 'Marquez: Open-Source OpenLineage Backend',
+      url: 'https://marquezproject.ai/docs/',
+      note: 'Reference metadata server storing and visualizing OpenLineage job and dataset graphs.',
+    },
+    {
+      title: 'SQLGlot: Python SQL Parser & Column Lineage',
+      url: 'https://sqlglot.com/sqlglot/lineage.html',
+      note: 'AST-based SQL parser used widely to extract fine-grained column lineage across dialects.',
+    },
+  ]}
+/>

@@ -1,0 +1,141 @@
+---
+id: sql-149-feature-store-rolling-30d-quake-risk
+title: Feature Store Trailing 30-Day Seismic Risk Features
+type: sql
+difficulty: advanced
+module: serving-and-analytics-engineering
+tags:
+  - feature-store
+  - rolling-window
+  - time-series
+  - earthquakes
+datasets:
+  - usgs_earthquakes
+prompt: "Engineer leakage-free trailing 30-day seismic risk features in usgs_earthquakes (WHERE event_type = 'earthquake') for March 2024 evaluation dates. First aggregate daily metrics by event_date = CAST(occurred_at AS DATE): daily_quakes (COUNT(*)), daily_max_mag (MAX(magnitude)), and daily_deep_quakes (COUNT(*) FILTER (WHERE depth_km >= 70.0)). Over the full daily history, apply window frame ORDER BY event_date ASC RANGE BETWEEN INTERVAL '30 days' PRECEDING AND INTERVAL '1 day' PRECEDING (strictly excluding the target day) to compute quakes_30d (SUM(daily_quakes)), max_mag_30d (MAX(daily_max_mag)), avg_daily_peak_mag_30d (ROUND(AVG(daily_max_mag), 2)), and deep_quakes_30d (SUM(daily_deep_quakes)). Finally filter to event_date BETWEEN DATE '2024-03-01' AND DATE '2024-03-31', returning event_date, daily_quakes, quakes_30d, max_mag_30d, avg_daily_peak_mag_30d, and deep_quakes_30d ordered by event_date ASC."
+starterCode: |
+  WITH daily AS (
+    SELECT
+      CAST(occurred_at AS DATE) AS event_date,
+      COUNT(*) AS daily_quakes,
+      MAX(magnitude) AS daily_max_mag,
+      COUNT(*) FILTER (WHERE depth_km >= 70.0) AS daily_deep_quakes
+    FROM usgs_earthquakes
+    WHERE event_type = 'earthquake'
+    GROUP BY event_date
+  )
+  SELECT
+    event_date,
+    daily_quakes,
+    daily_max_mag,
+    daily_deep_quakes
+  FROM daily
+  WHERE event_date BETWEEN DATE '2024-03-01' AND DATE '2024-03-31'
+  -- Compute trailing 30-day features in a CTE BEFORE filtering to March 2024
+  ORDER BY event_date ASC;
+hints:
+  - "Compute the RANGE BETWEEN INTERVAL '30 days' PRECEDING AND INTERVAL '1 day' PRECEDING window functions in a CTE before filtering WHERE event_date BETWEEN DATE '2024-03-01' AND DATE '2024-03-31'."
+  - "Excluding CURRENT ROW via INTERVAL '1 day' PRECEDING guarantees zero label leakage from events happening later on event_date."
+  - 'Order by event_date ASC.'
+expectedQuery: |
+  WITH daily AS (
+    SELECT
+      CAST(occurred_at AS DATE) AS event_date,
+      COUNT(*) AS daily_quakes,
+      MAX(magnitude) AS daily_max_mag,
+      COUNT(*) FILTER (WHERE depth_km >= 70.0) AS daily_deep_quakes
+    FROM usgs_earthquakes
+    WHERE event_type = 'earthquake'
+    GROUP BY event_date
+  ),
+  rolled AS (
+    SELECT
+      event_date,
+      daily_quakes,
+      SUM(daily_quakes) OVER (
+        ORDER BY event_date ASC
+        RANGE BETWEEN INTERVAL '30 days' PRECEDING AND INTERVAL '1 day' PRECEDING
+      ) AS quakes_30d,
+      MAX(daily_max_mag) OVER (
+        ORDER BY event_date ASC
+        RANGE BETWEEN INTERVAL '30 days' PRECEDING AND INTERVAL '1 day' PRECEDING
+      ) AS max_mag_30d,
+      ROUND(
+        AVG(daily_max_mag) OVER (
+          ORDER BY event_date ASC
+          RANGE BETWEEN INTERVAL '30 days' PRECEDING AND INTERVAL '1 day' PRECEDING
+        ),
+        2
+      ) AS avg_daily_peak_mag_30d,
+      SUM(daily_deep_quakes) OVER (
+        ORDER BY event_date ASC
+        RANGE BETWEEN INTERVAL '30 days' PRECEDING AND INTERVAL '1 day' PRECEDING
+      ) AS deep_quakes_30d
+    FROM daily
+  )
+  SELECT
+    event_date,
+    daily_quakes,
+    quakes_30d,
+    max_mag_30d,
+    avg_daily_peak_mag_30d,
+    deep_quakes_30d
+  FROM rolled
+  WHERE event_date BETWEEN DATE '2024-03-01' AND DATE '2024-03-31'
+  ORDER BY event_date ASC;
+orderByMatters: true
+solution: |
+  WITH daily AS (
+    SELECT
+      CAST(occurred_at AS DATE) AS event_date,
+      COUNT(*) AS daily_quakes,
+      MAX(magnitude) AS daily_max_mag,
+      COUNT(*) FILTER (WHERE depth_km >= 70.0) AS daily_deep_quakes
+    FROM usgs_earthquakes
+    WHERE event_type = 'earthquake'
+    GROUP BY event_date
+  ),
+  rolled AS (
+    SELECT
+      event_date,
+      daily_quakes,
+      SUM(daily_quakes) OVER (
+        ORDER BY event_date ASC
+        RANGE BETWEEN INTERVAL '30 days' PRECEDING AND INTERVAL '1 day' PRECEDING
+      ) AS quakes_30d,
+      MAX(daily_max_mag) OVER (
+        ORDER BY event_date ASC
+        RANGE BETWEEN INTERVAL '30 days' PRECEDING AND INTERVAL '1 day' PRECEDING
+      ) AS max_mag_30d,
+      ROUND(
+        AVG(daily_max_mag) OVER (
+          ORDER BY event_date ASC
+          RANGE BETWEEN INTERVAL '30 days' PRECEDING AND INTERVAL '1 day' PRECEDING
+        ),
+        2
+      ) AS avg_daily_peak_mag_30d,
+      SUM(daily_deep_quakes) OVER (
+        ORDER BY event_date ASC
+        RANGE BETWEEN INTERVAL '30 days' PRECEDING AND INTERVAL '1 day' PRECEDING
+      ) AS deep_quakes_30d
+    FROM daily
+  )
+  SELECT
+    event_date,
+    daily_quakes,
+    quakes_30d,
+    max_mag_30d,
+    avg_daily_peak_mag_30d,
+    deep_quakes_30d
+  FROM rolled
+  WHERE event_date BETWEEN DATE '2024-03-01' AND DATE '2024-03-31'
+  ORDER BY event_date ASC;
+explanation: Computing trailing 30-day feature windows over the full daily series up to 1 day preceding before slicing March 2024 preserves complete historical lookbacks without leaking same-day outcomes.
+---
+
+Feature stores separate **window computation** from **evaluation slicing**: filtering to March 2024 before computing a 30-day rolling window truncates early March lookbacks and corrupts ML training features.
+
+1. Aggregate `usgs_earthquakes` (`WHERE event_type = 'earthquake'`) by `event_date = CAST(occurred_at AS DATE)` for `daily_quakes`, `daily_max_mag`, and `daily_deep_quakes` (`depth_km >= 70.0`).
+2. In a `rolled` CTE, compute `quakes_30d`, `max_mag_30d`, `avg_daily_peak_mag_30d`, and `deep_quakes_30d` over `RANGE BETWEEN INTERVAL '30 days' PRECEDING AND INTERVAL '1 day' PRECEDING`.
+3. Filter the outer query to `event_date BETWEEN DATE '2024-03-01' AND DATE '2024-03-31'`.
+
+Order by `event_date ASC`.

@@ -1,0 +1,110 @@
+---
+id: sql-135-wikimedia-volume-spike-threshold
+title: Per-Project Pageview Volume Spike Threshold Check
+type: sql
+difficulty: advanced
+module: data-quality-and-testing
+tags:
+  - anomaly-detection
+  - volume-spike
+  - window-functions
+  - wikimedia
+datasets:
+  - wikimedia_pageviews
+prompt: 'Detect extreme traffic spikes across wikimedia_pageviews using a per-project statistical threshold. Compute project_mean = AVG(views) OVER (PARTITION BY project), project_stddev = STDDEV_SAMP(views) OVER (PARTITION BY project), spike_threshold = project_mean + 5.0 * project_stddev, and raw_zscore = (views - project_mean) / project_stddev. Keep pages where views > spike_threshold and return project, page_title, views, ROUND(project_mean, 2) AS project_mean_views, ROUND(spike_threshold, 2) AS spike_threshold, ROUND(raw_zscore, 2) AS spike_zscore, and ROUND(1.0 * views / project_mean, 2) AS spike_ratio, ordered by raw_zscore DESC, project ASC, page_title ASC.'
+starterCode: |
+  WITH project_stats AS (
+    SELECT
+      project,
+      page_title,
+      views,
+      AVG(views) OVER (PARTITION BY project) AS project_mean,
+      STDDEV_SAMP(views) OVER (PARTITION BY project) AS project_stddev
+    FROM wikimedia_pageviews
+  )
+  SELECT
+    project,
+    page_title,
+    views,
+    ROUND(project_mean, 2) AS project_mean_views
+  FROM project_stats
+  -- Filter views > project_mean + 5.0 * project_stddev, add spike_threshold, spike_zscore, and spike_ratio, and order by raw_zscore DESC, project ASC, page_title ASC
+  ORDER BY views DESC
+  LIMIT 15;
+hints:
+  - 'Compute project_mean + 5.0 * project_stddev AS spike_threshold and (views - project_mean) / project_stddev AS raw_zscore in a CTE.'
+  - 'Filter WHERE views > spike_threshold rather than hard-coding numeric thresholds.'
+  - 'Order by raw_zscore DESC, project ASC, page_title ASC for deterministic ranking across en and en.m.'
+expectedQuery: |
+  WITH project_stats AS (
+    SELECT
+      project,
+      page_title,
+      views,
+      AVG(views) OVER (PARTITION BY project) AS project_mean,
+      STDDEV_SAMP(views) OVER (PARTITION BY project) AS project_stddev
+    FROM wikimedia_pageviews
+  ),
+  scored AS (
+    SELECT
+      project,
+      page_title,
+      views,
+      project_mean,
+      project_mean + 5.0 * project_stddev AS spike_threshold,
+      (views - project_mean) / project_stddev AS raw_zscore
+    FROM project_stats
+  )
+  SELECT
+    project,
+    page_title,
+    views,
+    ROUND(project_mean, 2) AS project_mean_views,
+    ROUND(spike_threshold, 2) AS spike_threshold,
+    ROUND(raw_zscore, 2) AS spike_zscore,
+    ROUND(1.0 * views / project_mean, 2) AS spike_ratio
+  FROM scored
+  WHERE views > spike_threshold
+  ORDER BY raw_zscore DESC, project ASC, page_title ASC;
+orderByMatters: true
+solution: |
+  WITH project_stats AS (
+    SELECT
+      project,
+      page_title,
+      views,
+      AVG(views) OVER (PARTITION BY project) AS project_mean,
+      STDDEV_SAMP(views) OVER (PARTITION BY project) AS project_stddev
+    FROM wikimedia_pageviews
+  ),
+  scored AS (
+    SELECT
+      project,
+      page_title,
+      views,
+      project_mean,
+      project_mean + 5.0 * project_stddev AS spike_threshold,
+      (views - project_mean) / project_stddev AS raw_zscore
+    FROM project_stats
+  )
+  SELECT
+    project,
+    page_title,
+    views,
+    ROUND(project_mean, 2) AS project_mean_views,
+    ROUND(spike_threshold, 2) AS spike_threshold,
+    ROUND(raw_zscore, 2) AS spike_zscore,
+    ROUND(1.0 * views / project_mean, 2) AS spike_ratio
+  FROM scored
+  WHERE views > spike_threshold
+  ORDER BY raw_zscore DESC, project ASC, page_title ASC;
+explanation: Setting a 5-sigma threshold per project edition adapts anomaly detection to different edition variances and isolates genuine traffic outliers such as Main_Page, Special:Search, and breaking news spikes.
+---
+
+Heavy-tailed clickstream traffic requires dynamic **sigma thresholds** computed separately for each edition (`en` desktop vs `en.m` mobile) so downstream ingestion alerts catch unusual surges without drowning in false positives.
+
+1. Compute per-`project` `AVG(views)` and `STDDEV_SAMP(views)` across `wikimedia_pageviews`.
+2. Derive `spike_threshold = project_mean + 5.0 * project_stddev` and `raw_zscore = (views - project_mean) / project_stddev`.
+3. Keep pages where `views > spike_threshold` returning `project`, `page_title`, `views`, `project_mean_views`, `spike_threshold`, `spike_zscore`, and `spike_ratio` (`ROUND(1.0 * views / project_mean, 2)`).
+
+Order by `raw_zscore DESC, project ASC, page_title ASC`.

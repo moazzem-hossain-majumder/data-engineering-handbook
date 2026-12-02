@@ -1,0 +1,333 @@
+---
+title: Docker and Compose for Data Stacks
+description: Package reproducible Python and SQL data pipelines using multi-stage Dockerfiles, layer-cache ordering, .dockerignore hygiene, and health-checked Docker Compose service stacks.
+track: production
+module: infrastructure-and-cloud
+moduleNumber: 15
+order: 1
+difficulty: beginner
+estimatedMinutes: 20
+prerequisites:
+  - shell-and-linux
+  - ingestion
+tags:
+  - docker
+  - docker-compose
+  - containers
+  - multi-stage
+  - healthchecks
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+An ingestion script runs cleanly on an engineer's macOS laptop, yet crashes in cloud production with `ImportError: libarrow.so` and `psycopg` version conflicts. Worse, when testing locally, an ingestion container launches two milliseconds before PostgreSQL finishes initializing on port `5432`, raising `ConnectionRefusedError` and failing CI randomly. **Docker** freezes OS libraries, Python wheels, and DuckDB/JVM binaries into immutable images, while **Docker Compose** coordinates multi-service local stacks (databases, object stores, orchestrators) deterministically with health checks and named volumes.
+
+## Core idea
+
+Building fast, deterministic containers for data engineering workloads rests on four practical rules:
+
+1. **Pin Base Images & Order Layers for Cache Reuse:** Use explicit tags (`python:3.11-slim`, `postgres:16-alpine`), never `:latest`. Copy `requirements.txt` (or `pyproject.toml` + lockfile) and run `pip install` **before** `COPY src/`. Because Docker invalidates every downstream layer once an earlier step changes, installing dependencies first ensures editing a SQL model rebuilds the image in 1 second instead of re-downloading 400 MB of PyArrow and DuckDB wheels.
+2. **Multi-Stage Builds & `.dockerignore`:** Compile C extensions or Terraform/Rust binaries inside a `builder` stage, copy only runtime artifacts into a slim final image, run as a non-root `USER`, and add `.git`, `.venv`, and local `*.parquet` caches to `.dockerignore` so `docker build` never ships multi-gigabyte data dumps into build contexts.
+3. **Compose Health Checks (`condition: service_healthy`):** Plain `depends_on: [postgres]` only waits for container creation, not database TCP readiness. Pair `healthcheck` (`pg_isready -U app`) with `condition: service_healthy` so Python/dbt workers wait cleanly until Postgres accepts queries.
+4. **Named Volumes vs Bind Mounts:** Store database state (`pgdata:/var/lib/postgresql/data`) in named Docker volumes so `docker compose down` preserves state across restarts (`down -v` wipes cleanly for fresh CI), and bind-mount `./src` or `./data` read-only (`:ro`) during local development.
+
+```dockerfile
+FROM python:3.11-slim AS builder
+WORKDIR /wheels
+COPY requirements.txt .
+RUN pip wheel --no-cache-dir --wheel-dir /wheels -r requirements.txt
+
+FROM python:3.11-slim
+RUN useradd --create-home appuser
+WORKDIR /app
+COPY --from=builder /wheels /wheels
+RUN pip install --no-cache-dir --no-index --find-links=/wheels /wheels/*.whl && rm -rf /wheels
+COPY src/ ./src/
+USER appuser
+CMD ["python", "src/ingest.py"]
+```
+
+```yaml
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: devpassword
+      POSTGRES_DB: warehouse
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U app -d warehouse']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+  ingestor:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./data:/data:ro
+volumes:
+  pgdata:
+```
+
+```mermaid
+flowchart LR
+  Host["Host Machine (Code & ./data:ro)"] -->|"Bind Mount & Compose Bridge DNS"| Ing["ingestor Container (Non-Root Slim Python)"]
+  PG["postgres:16-alpine (pg_isready Healthy)"] -->|"condition: service_healthy"| Ing
+  Ing -->|"INSERT / COPY Over Internal Network (postgres:5432)"| PG
+  PG -->|"Persist Tables Across Restarts"| Vol["Named Volume (pgdata)"]
+```
+
+## Worked example
+
+First, profile `github_events` slice footprint in DuckDB so you can size container memory limits (`mem_limit`) accurately before deploying an ingestion worker inside Docker Compose or ECS/Fargate:
+
+```sql
+SELECT
+  event_type,
+  COUNT(*) AS event_rows,
+  ROUND(
+    SUM(
+      LENGTH(COALESCE(repo_name, ''))
+      + LENGTH(COALESCE(actor_login, ''))
+      + LENGTH(COALESCE(org_login, ''))
+      + 64
+    ) / 1024.0,
+    1
+  ) AS approx_payload_kb
+FROM github_events
+GROUP BY event_type
+ORDER BY event_rows DESC
+LIMIT 6;
+```
+
+DuckDB output:
+
+```text
+event_type        | event_rows | approx_payload_kb
+------------------+------------+------------------
+PushEvent         |      12710 |            1248.5
+CreateEvent       |       2146 |             219.0
+PullRequestEvent  |       1347 |             140.1
+IssueCommentEvent |        867 |              90.5
+WatchEvent        |        747 |              73.8
+DeleteEvent       |        610 |              63.0
+```
+
+Second, implement a pure-Python Compose startup planner and Parquet memory-footprint estimator using `pyarrow.parquet` metadata from `DATA_DIR/nyc_yellow_taxi.parquet` to verify container RAM margins and health-check boot waves:
+
+```python
+import os
+import pyarrow.parquet as pq
+
+
+def resolve_compose_boot_waves(services: dict[str, list[str]]) -> list[list[str]]:
+    pending = {svc: set(deps) for svc, deps in services.items()}
+    waves: list[list[str]] = []
+    while pending:
+        ready = sorted(svc for svc, deps in pending.items() if not deps)
+        if not ready:
+            raise ValueError(f"Circular Compose depends_on detected: {sorted(pending)}")
+        waves.append(ready)
+        for svc in ready:
+            pending.pop(svc)
+        for deps in pending.values():
+            deps.difference_update(ready)
+    return waves
+
+
+data_dir = os.environ.get("DATA_DIR", "public/data")
+meta = pq.read_metadata(os.path.join(data_dir, "nyc_yellow_taxi.parquet"))
+uncompressed_mb = sum(meta.row_group(i).total_byte_size for i in range(meta.num_row_groups)) / (1024 * 1024)
+recommended_mem_mb = max(256, int(uncompressed_mb * 4 + 128))
+
+stack = {
+    "postgres": [],
+    "minio": [],
+    "ingestor": ["postgres", "minio"],
+    "dbt_runner": ["ingestor", "postgres"],
+}
+
+print("Compose healthy boot waves:", resolve_compose_boot_waves(stack))
+print(
+    f"nyc_yellow_taxi rows={meta.num_rows} uncompressed_mb={uncompressed_mb:.2f} recommended_container_ram_mb={recommended_mem_mb}"
+)
+```
+
+Python output:
+
+```text
+Compose healthy boot waves: [['minio', 'postgres'], ['ingestor'], ['dbt_runner']]
+nyc_yellow_taxi rows=39478 uncompressed_mb=1.07 recommended_container_ram_mb=256
+```
+
+Reading Parquet metadata before setting container limits prevents `OOMKilled` (`exit code 137`) crashes when compressed 640 KB files expand `5x` to `10x` in Arrow/Pandas memory buffers during decompression.
+
+## Common mistakes
+
+- **Placing `COPY . .` before `RUN pip install -r requirements.txt`:** Symptom: changing a single SQL comment invalidates the `pip install` layer and forces a slow 5-minute dependency rebuild on every commit. Fix: copy dependency lockfiles first, install wheels, and copy application code last.
+- **Using `depends_on: [postgres]` without `condition: service_healthy`:** Symptom: `ingestor` crashes intermittently on startup because Postgres started its container process 400 ms before its TCP socket accepted connections. Fix: add a `healthcheck` block (`pg_isready`) and wait on `condition: service_healthy`.
+- **Connecting to `localhost:5432` from inside an ingestion container:** Symptom: `ingestor` fails with `Connection refused` because `localhost` inside the container resolves to the container itself, not the `postgres` service! Fix: reference the Compose service hostname (`postgres:5432`, `minio:9000`) across the shared bridge network.
+- **Leaving out `.dockerignore` and building inside a folder holding raw data dumps:** Symptom: `docker build` takes 10 minutes sending gigabytes of `.venv` and Parquet files to the Docker daemon and bloats image size. Fix: add `.git`, `.venv`, `__pycache__`, and local data fixtures to `.dockerignore`.
+
+## Practice
+
+Apply containerized workflows across local multi-service Postgres ingestion and offline Terraform plan verification labs:
+
+- <a href={withBase('/labs/01-postgres-python-ingestion/')}>Lab 01: Postgres Ingestion Pipeline with Python</a>: run `docker compose up -d postgres` with health checks and an isolated Python ingestion
+  container.
+- <a href={withBase('/labs/07-terraform-s3-iam-plan/')}>Lab 07: Terraform S3 Data Lake and IAM Plan</a>: run offline-cached Terraform and pytest checks cleanly inside Docker Compose.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="infra-docker-compose-stacks"
+  questions={[
+    {
+      id: 'q1-layer-cache',
+      prompt: 'Why should COPY requirements.txt and RUN pip install appear BEFORE COPY src/ inside a Dockerfile?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Docker forbids copying Python files before text files.',
+          explanation: 'Docker permits any instruction order, though cache reuse depends strictly on layer order.',
+        },
+        {
+          label: 'B',
+          text: 'So editing Python or SQL source code reuses the cached dependency layer instead of re-installing packages on every build.',
+          explanation: 'Once a layer changes, every subsequent layer invalidates; keeping slow dependency installs above fast-changing code saves minutes per build.',
+        },
+        {
+          label: 'C',
+          text: 'pip refuses to install packages if src/ already exists.',
+          explanation: 'pip installs normally regardless of directory contents.',
+        },
+        {
+          label: 'D',
+          text: 'It reduces Parquet file sizes at runtime.',
+          explanation: 'Dockerfile instruction order governs build speed and image layering, not runtime Parquet encoding.',
+        },
+      ],
+    },
+    {
+      id: 'q2-service-healthy',
+      prompt: 'Why does depends_on: [postgres] alone still allow an ingestor container to fail with ConnectionRefusedError?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Docker Compose disables networking when depends_on is present.',
+          explanation: 'Compose attaches all stack services to the default bridge network automatically.',
+        },
+        {
+          label: 'B',
+          text: 'Alpine Linux blocks port 5432 by default.',
+          explanation: 'Postgres listens on 5432 inside the Compose network cleanly once initialization finishes.',
+        },
+        {
+          label: 'C',
+          text: 'Plain depends_on only waits for the container process to start, whereas condition: service_healthy waits until pg_isready confirms database readiness.',
+          explanation: 'Postgres takes a few seconds to initialize cluster directories and open TCP connections after container boot.',
+        },
+        {
+          label: 'D',
+          text: 'Python containers must run as root to connect to Postgres.',
+          explanation: 'Non-root containers connect over TCP sockets cleanly without root privileges.',
+        },
+      ],
+    },
+    {
+      id: 'q3-compose-dns',
+      prompt: 'Inside a Docker Compose stack with services named postgres and ingestor, which host string should ingestor use to reach PostgreSQL?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'postgres:5432 (the Compose service name over the bridge network).',
+          explanation: 'Compose provides internal DNS resolution mapping each service name to its container IP.',
+        },
+        {
+          label: 'B',
+          text: 'localhost:5432 inside ingestor.',
+          explanation: 'localhost inside ingestor points to ingestor itself, not the postgres container.',
+        },
+        {
+          label: 'C',
+          text: '127.0.0.1:5432.',
+          explanation: '127.0.0.1 is the container loopback address, isolated from sibling containers.',
+        },
+        {
+          label: 'D',
+          text: 'pgdata:5432 (the volume name).',
+          explanation: 'Volume names identify persistent storage mounts, not network hostnames.',
+        },
+      ],
+    },
+    {
+      id: 'q4-oom-exit-137',
+      prompt: 'A container reading a 200 MB compressed Parquet file crashes with exit code 137 (OOMKilled) under a 512 MB memory cap. What caused the crash?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Docker prohibits reading Parquet files larger than 100 MB.',
+          explanation: 'Docker places no file-size cap on Parquet reads.',
+        },
+        {
+          label: 'B',
+          text: 'Parquet stores strings in reverse byte order.',
+          explanation: 'Memory growth comes from decompression and column materialization, not byte ordering.',
+        },
+        {
+          label: 'C',
+          text: 'Named volumes restrict memory allocation.',
+          explanation: 'Volumes control disk persistence, not RAM ceilings.',
+        },
+        {
+          label: 'D',
+          text: 'Zstd/Snappy compressed Parquet expands 4x to 10x in RAM when materialized into Arrow/Pandas buffers alongside Python runtime overhead.',
+          explanation: 'Decompressing row groups into in-memory DataFrames multiplies memory usage well beyond compressed disk size; stream row groups or raise memory limits.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (install dependencies before copying fast-changing source files), 2-C (condition: service_healthy waits for
+    pg_isready TCP readiness), 3-A (reach sibling Compose services by service name such as postgres:5432), 4-D (compressed Parquet expands several fold in RAM when materialized).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Docker Documentation: Multi-Stage Builds & Layer Caching',
+      url: 'https://docs.docker.com/build/building/multi-stage/',
+      note: 'Reduce production container footprints and speed up CI rebuilds by separating build tools from runtime images.',
+    },
+    {
+      title: 'Docker Compose Docs: Control Startup Order with Healthchecks',
+      url: 'https://docs.docker.com/compose/how-tos/startup-order/',
+      note: 'Using condition: service_healthy to synchronize databases, queues, and data pipeline workers.',
+    },
+    {
+      title: 'Python Speed: Best Practices for Dockerizing Python Data Apps',
+      url: 'https://pythonspeed.com/articles/multi-stage-docker-python/',
+      note: 'Practical wheel caching, slim base images, and non-root container hardening.',
+    },
+  ]}
+/>

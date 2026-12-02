@@ -1,0 +1,330 @@
+---
+title: Quarantine Patterns and Circuit Breakers
+description: Isolate malformed records into auditable dead-letter quarantine tables, enforce Write-Audit-Publish (WAP) staging gates, and trip batch circuit breakers before corrupt data reaches production.
+track: production
+module: data-quality-and-testing
+moduleNumber: 14
+order: 6
+difficulty: advanced
+estimatedMinutes: 25
+prerequisites:
+  - anomaly-detection-with-soda-and-gx
+  - source-to-target-reconciliation
+tags:
+  - quarantine
+  - dead-letter-queue
+  - circuit-breaker
+  - write-audit-publish
+  - wap
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+When bad records arrive at 03:00 AM, pipelines face a painful dilemma: **halt the entire pipeline** because 3 out of 500,000 taxi trips have negative fares (missing the morning executive SLA over 0.0006% noise), or **blindly load everything** (corrupting revenue reports when a broken upstream deploy injects 40% garbage rows). Neither extreme works in production. Resilient data platforms combine **row-level quarantine tables** for isolated bad rows with **Write-Audit-Publish (WAP) circuit breakers** that freeze production snapshots whenever systemic thresholds fail.
+
+## Core idea
+
+Production quality gates enforce two distinct blast-radius boundaries:
+
+1. **Row-Level Quarantine (Dead-Letter Tables):** Instead of crashing on isolated malformed records or silently dropping them with `WHERE fare_amount > 0`, route failing rows into a dedicated `quarantine.*` table alongside structured triage metadata: `batch_id`, `quarantined_at`, `rejection_reason`, and the original `raw_payload`. Valid rows continue smoothly into Silver/Gold marts, while engineers inspect and replay fixed quarantine rows idempotently later.
+2. **Batch-Level Circuit Breakers:** A **circuit breaker** measures batch-wide health indicators (`bad_row_pct`, `volume_ratio` vs trailing baseline, `PSI` drift, or primary-key duplication). If `bad_row_pct > 2.0%` or `volume_ratio > 5.0`, the circuit opens: the job **aborts publication** before touching consumer tables so yesterday's clean snapshot stays visible instead of serving a corrupted partial reload.
+3. **Write-Audit-Publish (WAP):** Materialize every run into an isolated staging location (or an Apache Iceberg / Project Nessie branch) **first** (**Write**), execute all SQL/Soda/GX assertions and circuit breakers on that staging snapshot (**Audit**), and atomically fast-forward the production branch or swap the table pointer only if every gate passes (**Publish**).
+
+```mermaid
+flowchart TD
+  In["Incoming Batch"] -->|"Write to Isolated Stage / Branch"| Stage["Staging Snapshot (WAP Write)"]
+  Stage -->|"Evaluate Row Rules"| Split{"Valid vs Malformed Row?"}
+  Split -->|"Valid"| Clean["Staged Valid Table"]
+  Split -->|"Malformed"| DLQ["Quarantine Table (batch_id + rejection_reason)"]
+  Clean -->|"Run Audit & Circuit Breaker"| Gate{"bad_pct <= max_pct AND volume within bounds?"}
+  DLQ --> Gate
+  Gate -->|"All Gates Pass"| Pub["Atomic Pointer Swap (WAP Publish to Prod)"]
+  Gate -->|"Breaker Trips"| Halt["Abort Publish (Keep Clean Prod Snapshot + Page On-Call)"]
+```
+
+**Zero-Copy Lakehouse WAP & Quarantine Replay Hygiene:** On traditional warehouses, Write-Audit-Publish requires copying staging tables into production or running `ALTER TABLE ... SWAP`. Modern open table formats (Apache Iceberg and Project Nessie) execute **zero-copy WAP** using isolated catalog branches: an ETL job writes Parquet objects once onto branch `etl_batch_2024_01_15`, runs SQL/Soda circuit breakers on that branch, and commits a metadata-only fast-forward merge onto `main` when gates pass. Meanwhile, structure every quarantine table with immutable ingestion metadata (`quarantine_id`, `batch_id`, `source_table`, `rejection_reason`, `raw_payload`, `replayed_at`) so engineers can fix parsing bugs, backfill targeted `batch_id` slices idempotently via `MERGE`, and stamp `replayed_at` without ever losing financial audit trails.
+
+## Worked example
+
+First, classify every record in `nyc_yellow_taxi` (`39,478` rows) into `VALID` vs explicit quarantine `rejection_reason` buckets, and inspect extreme pageview bursts in `wikimedia_pageviews` (`25,000` rows) in DuckDB:
+
+```sql
+WITH taxi_quarantine AS (
+  SELECT
+    CASE
+      WHEN dropoff_at < pickup_at THEN 'INVERTED_TIMESTAMP'
+      WHEN fare_amount < 0 THEN 'NEGATIVE_FARE'
+      WHEN total_amount <= 0 THEN 'NON_POSITIVE_TOTAL'
+      ELSE 'VALID'
+    END AS route_status,
+    COUNT(*) AS row_count,
+    ROUND(100.0 * COUNT(*) / SUM(COUNT(*)) OVER (), 3) AS pct_of_batch
+  FROM nyc_yellow_taxi
+  GROUP BY 1
+),
+wiki_spikes AS (
+  SELECT
+    project,
+    COUNT(*) AS pages,
+    MAX(views) AS peak_views,
+    COUNT(*) FILTER (WHERE views > 5000) AS extreme_spike_pages
+  FROM wikimedia_pageviews
+  GROUP BY project
+)
+SELECT
+  'TAXI_ROUTE' AS gate_name,
+  route_status AS category,
+  row_count AS metric_count,
+  pct_of_batch AS pct_or_peak
+FROM taxi_quarantine
+UNION ALL
+SELECT
+  'WIKI_SPIKE_CHECK',
+  project,
+  extreme_spike_pages,
+  peak_views
+FROM wiki_spikes
+ORDER BY gate_name, metric_count DESC;
+```
+
+DuckDB output:
+
+```text
+gate_name        | category           | metric_count | pct_or_peak
+-----------------+--------------------+--------------+------------
+TAXI_ROUTE       | VALID              |        39448 |      99.924
+TAXI_ROUTE       | NEGATIVE_FARE      |           24 |       0.061
+TAXI_ROUTE       | NON_POSITIVE_TOTAL |            5 |       0.013
+TAXI_ROUTE       | INVERTED_TIMESTAMP |            1 |       0.003
+WIKI_SPIKE_CHECK | en.m               |           21 |    119606.0
+WIKI_SPIKE_CHECK | en                 |            7 |    111949.0
+```
+
+Only `30` out of `39,478` taxi trips (`0.076%`) fail validation (`24` negative fares, `5` non-positive totals, `1` inverted timestamp). Routing those `30` rows to `quarantine.nyc_yellow_taxi_dlq` preserves `99.924%` of clean trips safely without stalling downstream analytics, well below a `1.0%` batch circuit-breaker threshold.
+
+Second, implement a reusable **Write-Audit-Publish + Circuit Breaker gate** in Python that partitions incoming rows into `valid` vs `quarantine`, checks both `max_bad_pct` and `max_volume_spike_ratio`, and returns whether the atomic production pointer swap is authorized:
+
+```python
+def evaluate_wap_gate(
+    rows: list[dict],
+    baseline_row_count: int,
+    max_bad_pct: float = 1.0,
+    max_volume_ratio: float = 3.0,
+) -> dict:
+    valid: list[dict] = []
+    quarantine: list[dict] = []
+
+    for row in rows:
+        if row.get("fare_amount", 0) < 0:
+            quarantine.append({**row, "rejection_reason": "NEGATIVE_FARE"})
+        elif row.get("total_amount", 0) <= 0:
+            quarantine.append({**row, "rejection_reason": "NON_POSITIVE_TOTAL"})
+        else:
+            valid.append(row)
+
+    total = len(rows)
+    bad_pct = (100.0 * len(quarantine) / total) if total else 100.0
+    vol_ratio = total / baseline_row_count if baseline_row_count else 0.0
+
+    reasons: list[str] = []
+    if bad_pct > max_bad_pct:
+        reasons.append(f"bad_pct {bad_pct:.2f}% > {max_bad_pct}%")
+    if vol_ratio > max_volume_ratio or vol_ratio < 0.2:
+        reasons.append(f"volume_ratio {vol_ratio:.2f}x outside [0.2x, {max_volume_ratio}x]")
+
+    decision = "PUBLISH" if not reasons else "TRIP_CIRCUIT_BREAKER"
+    return {
+        "decision": decision,
+        "valid_count": len(valid),
+        "quarantine_count": len(quarantine),
+        "bad_pct": round(bad_pct, 2),
+        "breaker_reasons": reasons,
+    }
+
+
+healthy_batch = [{"id": i, "fare_amount": 15.0, "total_amount": 18.0} for i in range(995)] + [
+    {"id": 999, "fare_amount": -5.0, "total_amount": 10.0}
+] * 5
+corrupted_batch = [{"id": i, "fare_amount": -2.0, "total_amount": -2.0} for i in range(80)] + [
+    {"id": 500 + i, "fare_amount": 12.0, "total_amount": 15.0} for i in range(920)
+]
+
+print("Healthy WAP:", evaluate_wap_gate(healthy_batch, baseline_row_count=1000))
+print("Corrupt WAP:", evaluate_wap_gate(corrupted_batch, baseline_row_count=1000))
+```
+
+Python output:
+
+```text
+Healthy WAP: {'decision': 'PUBLISH', 'valid_count': 995, 'quarantine_count': 5, 'bad_pct': 0.5, 'breaker_reasons': []}
+Corrupt WAP: {'decision': 'TRIP_CIRCUIT_BREAKER', 'valid_count': 920, 'quarantine_count': 80, 'bad_pct': 8.0, 'breaker_reasons': ['bad_pct 8.00% > 1.0%']}
+```
+
+On `healthy_batch` (`0.5%` bad rows), the 5 invalid trips isolate cleanly to quarantine and WAP promotes the 995 valid rows to production. On `corrupted_batch` (`8.0%` bad rows), the circuit breaker trips and blocks publication before bad records or broken revenue metrics ever reach BI consumers.
+
+## Common mistakes
+
+- **Silently filtering invalid rows with `WHERE fare_amount > 0` without writing to a quarantine table:** Symptom: finance wonders why `$12,000` in daily transactions vanished with zero audit trail or replay path. Fix: route every rejected row into a persisted quarantine table tagged with `batch_id` and `rejection_reason`.
+- **Running quality audits directly against live production tables after overwriting them (Publish-then-Audit):** Symptom: analysts see corrupt numbers on dashboards for 20 minutes before the post-load test fails and triggers an alert. Fix: use Write-Audit-Publish (WAP) so audits execute on an isolated branch or staging table _before_ swapping the production pointer.
+- **Treating quarantine tables as write-only garbage dumps with no retention or replay SLA:** Symptom: millions of quarantined records accumulate unread for months, hiding real upstream bugs. Fix: monitor `quarantine_count` as an operational metric, attach an SLA for root-cause triage, and keep replay scripts idempotent (`MERGE`).
+- **Missing a lower-bound volume circuit breaker (`vol_ratio < 0.2x`):** Symptom: an upstream bug drops 98% of rows cleanly, leaving `bad_pct = 0.0%` so a bad-row-only breaker publishes an almost empty partition! Fix: check both upper and lower volume ratios (`0.2x <= vol_ratio <= 3.0x`) alongside bad-row rates.
+
+## Practice
+
+Calibrate volume spike thresholds, quarantine malformed records, and combine drift checks with circuit-breaker gates:
+
+- <a href={withBase('/problems/sql-135-wikimedia-volume-spike-threshold/')}>Flag Wikimedia Pageview Volume Spikes Above Thresholds</a>: evaluate burst volume gates on `wikimedia_pageviews`.
+- <a href={withBase('/problems/sql-129-dq-null-and-negative-fare-audit/')}>Audit Null Counts and Negative Fares in NYC Taxi</a>: isolate candidate quarantine anomalies in `nyc_yellow_taxi`.
+- <a href={withBase('/problems/py-58-distribution-psi-drift-detector/')}>Measure Distribution Drift with Population Stability Index (PSI)</a>: feed PSI drift scores into batch circuit breakers before
+  publishing.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="dq-quarantine-circuit-breakers"
+  questions={[
+    {
+      id: 'q1-wap-order',
+      prompt: 'In the Write-Audit-Publish (WAP) pattern, why must the Audit step execute BEFORE the Publish step?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'SQL databases forbid querying published tables.',
+          explanation: 'Published tables are queried constantly; the point is preventing consumers from ever reading unverified rows.',
+        },
+        {
+          label: 'B',
+          text: 'Auditing an isolated staging table or branch prevents corrupt batches from ever becoming visible to BI dashboards and downstream models if a circuit breaker trips.',
+          explanation: 'Production continues serving yesterday clean snapshot reliably without interruption while staging fails.',
+        },
+        {
+          label: 'C',
+          text: 'WAP deletes all Parquet files during Audit.',
+          explanation: 'Audit runs read-only checks on the staged snapshot.',
+        },
+        {
+          label: 'D',
+          text: 'WAP bypasses primary key uniqueness.',
+          explanation: 'WAP explicitly enforces uniqueness and quality assertions inside the Audit gate.',
+        },
+      ],
+    },
+    {
+      id: 'q2-quarantine-vs-drop',
+      prompt: 'Why is routing malformed rows to a quarantine table superior to filtering them out silently with WHERE total_amount > 0?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Quarantine tables eliminate disk storage usage.',
+          explanation: 'Quarantine tables consume modest storage to retain rejected records.',
+        },
+        {
+          label: 'B',
+          text: 'Silent WHERE clauses execute slower than DDL swaps.',
+          explanation: 'Both execute quickly; the issue is auditability and recoverability.',
+        },
+        {
+          label: 'C',
+          text: 'Quarantine preserves full source-to-target row auditability, records exact rejection reasons, and allows idempotent replay once upstream bugs are fixed.',
+          explanation: 'Without a quarantine table, dropped financial or user events vanish silently and cannot be reconciled.',
+        },
+        {
+          label: 'D',
+          text: 'WHERE filters cannot evaluate negative numbers.',
+          explanation: 'SQL WHERE filters handle numeric comparisons directly.',
+        },
+      ],
+    },
+    {
+      id: 'q3-lower-volume-breaker',
+      prompt: 'A pipeline circuit breaker checks only bad_row_pct <= 1.0%. Why could a catastrophically broken empty or 95%-truncated upstream drop still pass into production?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'If all remaining 5% of records have valid schemas, bad_row_pct stays 0%, so without a minimum volume-ratio check the breaker misses silent data truncation.',
+          explanation: 'Always pair bad-row percentages with both lower and upper volume bounds relative to historical baselines.',
+        },
+        {
+          label: 'B',
+          text: 'Circuit breakers ignore empty lists.',
+          explanation: 'An explicit empty-batch and lower-bound ratio check catches missing data cleanly.',
+        },
+        {
+          label: 'C',
+          text: 'Parquet removes bad_row_pct metadata.',
+          explanation: 'Circuit-breaker ratios are computed by the audit query at runtime.',
+        },
+        {
+          label: 'D',
+          text: 'Upper volume spikes automatically invert bad_row_pct.',
+          explanation: 'Volume ratios and bad-row percentages measure orthogonal failure modes.',
+        },
+      ],
+    },
+    {
+      id: 'q4-replay-hygiene',
+      prompt: 'After fixing a parser bug that sent 2,400 valid customer events to quarantine over the weekend, how should you replay them into the Silver table?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'TRUNCATE the entire Silver production table and hope historical files still exist.',
+          explanation: 'Truncating production destroys healthy historical partitions.',
+        },
+        {
+          label: 'B',
+          text: 'Blindly INSERT them twice without checking primary keys.',
+          explanation: 'Blind inserts risk duplicating keys if a partial retry already loaded some rows.',
+        },
+        {
+          label: 'C',
+          text: 'Delete the quarantine rows immediately before re-ingesting.',
+          explanation: 'Keep quarantine records intact (marked replayed_at) until the replay target confirms commit.',
+        },
+        {
+          label: 'D',
+          text: 'Re-run the fixed transform over the targeted batch_ids and upsert (MERGE) idempotently into Silver, marking those quarantine records as replayed.',
+          explanation: 'Idempotent MERGE replay restores lost data cleanly without duplicating already-loaded keys.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (WAP audits staging snapshots before swapping production pointers), 2-C (quarantine preserves auditability and
+    enables replay), 3-A (lower-bound volume checks catch silent 95% truncation when bad_row_pct is 0%), 4-D (replay quarantined batches idempotently via MERGE and mark replayed).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Apache Iceberg: Branching, Tagging, and Write-Audit-Publish (WAP)',
+      url: 'https://iceberg.apache.org/docs/latest/branching/',
+      note: 'Zero-copy staging branch patterns enabling atomic audit gates before fast-forwarding main.',
+    },
+    {
+      title: 'Bauplan / Nessie Blog: The Write-Audit-Publish Pattern in Data Lakes',
+      url: 'https://projectnessie.org/blog/',
+      note: 'Practical lakehouse workflows combining branch isolation, Python/SQL audits, and circuit breakers.',
+    },
+    {
+      title: 'Databricks: Quarantine Invalid Records in Pipelines',
+      url: 'https://docs.databricks.com/en/ldp/expectation-patterns.html',
+      note: 'Routing malformed records to quarantine tables while tracking expectation violation metrics.',
+    },
+  ]}
+/>

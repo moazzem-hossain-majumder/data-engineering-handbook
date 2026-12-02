@@ -1,0 +1,139 @@
+---
+id: mod-25-interview-multi-tenant-telemetry-cube
+title: Multi-Tenant SaaS Telemetry Rollup Cube and Tenant Isolation
+type: modeling
+difficulty: advanced
+module: interview-prep
+tags:
+  - interview-prep
+  - multi-tenant
+  - pre-aggregation
+  - olap-cube
+  - clickhouse
+prompt: 'Design a multi-tenant API telemetry rollup cube schema supporting sub-second customer-facing analytics dashboards across 50,000 tenants (with extreme whale skew), including raw event ingest, 1-minute and hourly rollup tables with HLL/quantile sketches, and safe tenant-scoped query SQL.'
+starterCode: |
+  -- 1. Tenant metadata & tier routing dimension:
+  CREATE TABLE dim_tenant (
+    ...
+  );
+
+  -- 2. Raw API request telemetry table (short TTL, partitioned by day + clustered by tenant_id):
+  CREATE TABLE raw_api_telemetry (
+    ...
+  );
+
+  -- 3. Pre-aggregated hourly tenant rollup cube (additive counts + mergeable HLL/quantile sketches):
+  CREATE TABLE cube_tenant_api_hourly (
+    ...
+  );
+
+  -- 4. Incremental merge SQL & tenant-scoped p95/unique-user dashboard query:
+hints:
+  - 'Put tenant_id as the leading clustering/sort key after coarse time partitioning (e.g., PARTITION BY DATE(event_time), CLUSTER/ORDER BY (tenant_id, endpoint_group, bucket_hour)) so tenant dashboards read only contiguous blocks.'
+  - 'Never store pre-computed p95_latency or distinct_users integers in rollup cubes because percentiles and distinct counts are non-additive across hours; store mergeable t-digest/DDSketch or histogram buckets plus HyperLogLog sketches.'
+  - 'Guard against noisy-neighbor / whale-tenant skew by adding a shard_salt or tenant tier isolation flag in dim_tenant and enforcing mandatory tenant_id predicates in query templates.'
+solution: |
+  -- Tenant Dimension: tracks tier isolation and retention SLAs
+  CREATE TABLE dim_tenant (
+    tenant_id VARCHAR(64) PRIMARY KEY,
+    plan_tier VARCHAR(24) NOT NULL CHECK (plan_tier IN ('FREE', 'PRO', 'ENTERPRISE')),
+    isolation_pool VARCHAR(24) NOT NULL CHECK (isolation_pool IN ('SHARED', 'DEDICATED_WHALE')),
+    raw_retention_days INTEGER NOT NULL CHECK (raw_retention_days BETWEEN 7 AND 365),
+    rollup_retention_days INTEGER NOT NULL CHECK (rollup_retention_days BETWEEN 90 AND 1095)
+  );
+
+  -- Raw Telemetry Fact (Grain: 1 row per API request; 7-30 day hot retention)
+  -- Warehouse physical layout: PARTITION BY DATE(event_at), CLUSTER BY (tenant_id, event_at)
+  CREATE TABLE raw_api_telemetry (
+    tenant_id VARCHAR(64) NOT NULL,
+    request_id VARCHAR(64) NOT NULL,
+    event_at TIMESTAMP NOT NULL,
+    endpoint_group VARCHAR(128) NOT NULL,
+    http_status_class CHAR(3) NOT NULL CHECK (http_status_class IN ('2xx', '4xx', '5xx')),
+    actor_user_id VARCHAR(64) NOT NULL,
+    latency_ms INTEGER NOT NULL CHECK (latency_ms >= 0),
+    payload_bytes BIGINT NOT NULL CHECK (payload_bytes >= 0),
+    PRIMARY KEY (tenant_id, event_at, request_id)
+  );
+
+  -- Pre-Aggregated Hourly Cube (Grain: 1 row per tenant_id, bucket_hour, endpoint_group, http_status_class)
+  -- Stores additive sums/counts plus mergeable histogram buckets and HLL binary sketches
+  -- Physical layout: PARTITION BY DATE(bucket_hour), CLUSTER BY (tenant_id, bucket_hour, endpoint_group)
+  CREATE TABLE cube_tenant_api_hourly (
+    tenant_id VARCHAR(64) NOT NULL REFERENCES dim_tenant(tenant_id),
+    bucket_hour TIMESTAMP NOT NULL,
+    endpoint_group VARCHAR(128) NOT NULL,
+    http_status_class CHAR(3) NOT NULL,
+    request_count BIGINT NOT NULL CHECK (request_count >= 0),
+    error_5xx_count BIGINT NOT NULL CHECK (error_5xx_count >= 0),
+    total_payload_bytes BIGINT NOT NULL CHECK (total_payload_bytes >= 0),
+    -- Fixed-bucket latency histogram (re-aggregatable across hours for approximate p95)
+    lat_le_50ms_cnt BIGINT NOT NULL DEFAULT 0,
+    lat_51_200ms_cnt BIGINT NOT NULL DEFAULT 0,
+    lat_201_1000ms_cnt BIGINT NOT NULL DEFAULT 0,
+    lat_gt_1000ms_cnt BIGINT NOT NULL DEFAULT 0,
+    -- Mergeable HyperLogLog sketch (e.g., Snowflake HLL_ACCUMULATE / ClickHouse uniqState)
+    unique_actors_hll BYTEA NOT NULL,
+    PRIMARY KEY (tenant_id, bucket_hour, endpoint_group, http_status_class)
+  );
+
+  -- Query 1: Incremental Idempotent Hourly Rollup Upsert (late-safe for a sliding 2-hour window)
+  -- (PostgreSQL/ANSI-style aggregation template; HLL sketch uses engine-native state function)
+  INSERT INTO cube_tenant_api_hourly (
+    tenant_id, bucket_hour, endpoint_group, http_status_class,
+    request_count, error_5xx_count, total_payload_bytes,
+    lat_le_50ms_cnt, lat_51_200ms_cnt, lat_201_1000ms_cnt, lat_gt_1000ms_cnt,
+    unique_actors_hll
+  )
+  SELECT
+    r.tenant_id,
+    DATE_TRUNC('hour', r.event_at) AS bucket_hour,
+    r.endpoint_group,
+    r.http_status_class,
+    COUNT(*) AS request_count,
+    COUNT(*) FILTER (WHERE r.http_status_class = '5xx') AS error_5xx_count,
+    SUM(r.payload_bytes) AS total_payload_bytes,
+    COUNT(*) FILTER (WHERE r.latency_ms <= 50) AS lat_le_50ms_cnt,
+    COUNT(*) FILTER (WHERE r.latency_ms BETWEEN 51 AND 200) AS lat_51_200ms_cnt,
+    COUNT(*) FILTER (WHERE r.latency_ms BETWEEN 201 AND 1000) AS lat_201_1000ms_cnt,
+    COUNT(*) FILTER (WHERE r.latency_ms > 1000) AS lat_gt_1000ms_cnt,
+    HLL_ACCUMULATE(r.actor_user_id) AS unique_actors_hll
+  FROM raw_api_telemetry r
+  WHERE r.event_at >= DATE_TRUNC('hour', CURRENT_TIMESTAMP) - INTERVAL '2 hours'
+    AND r.event_at <  DATE_TRUNC('hour', CURRENT_TIMESTAMP)
+  GROUP BY r.tenant_id, DATE_TRUNC('hour', r.event_at), r.endpoint_group, r.http_status_class
+  ON CONFLICT (tenant_id, bucket_hour, endpoint_group, http_status_class)
+  DO UPDATE SET
+    request_count = EXCLUDED.request_count,
+    error_5xx_count = EXCLUDED.error_5xx_count,
+    total_payload_bytes = EXCLUDED.total_payload_bytes,
+    lat_le_50ms_cnt = EXCLUDED.lat_le_50ms_cnt,
+    lat_51_200ms_cnt = EXCLUDED.lat_51_200ms_cnt,
+    lat_201_1000ms_cnt = EXCLUDED.lat_201_1000ms_cnt,
+    lat_gt_1000ms_cnt = EXCLUDED.lat_gt_1000ms_cnt,
+    unique_actors_hll = EXCLUDED.unique_actors_hll;
+
+  -- Query 2: Sub-Second Tenant-Scoped 7-Day Dashboard Rollup
+  SELECT
+    DATE_TRUNC('day', bucket_hour)::DATE AS report_day,
+    endpoint_group,
+    SUM(request_count) AS total_requests,
+    ROUND(100.0 * SUM(error_5xx_count) / NULLIF(SUM(request_count), 0), 3) AS error_rate_pct,
+    ROUND(100.0 * SUM(lat_gt_1000ms_cnt) / NULLIF(SUM(request_count), 0), 2) AS slow_gt_1s_pct,
+    HLL_ESTIMATE(HLL_COMBINE(unique_actors_hll)) AS est_unique_actors
+  FROM cube_tenant_api_hourly
+  WHERE tenant_id = 'tenant_acme_01'
+    AND bucket_hour >= CURRENT_DATE - INTERVAL '7 days'
+  GROUP BY DATE_TRUNC('day', bucket_hour)::DATE, endpoint_group
+  ORDER BY report_day DESC, total_requests DESC;
+rubric:
+  - 'Leads physical clustering/indexing with tenant_id and coarse time buckets to isolate per-tenant dashboard scans.'
+  - 'Models cube_tenant_api_hourly using additive counts, fixed latency histogram buckets, and mergeable HyperLogLog sketches instead of non-additive scalar p95 or distinct counts.'
+  - 'Uses an idempotent sliding-window upsert pattern (ON CONFLICT DO UPDATE) to absorb late-arriving telemetry cleanly.'
+  - 'Addresses noisy-neighbor whale tenants via tier/isolation metadata and strict tenant_id query predicates.'
+explanation: 'Customer-facing analytics dashboards cannot scan raw multi-terabyte telemetry logs on every page load, nor can they average hourly p95 latencies or sum hourly distinct user counts. Pairing tenant-clustered hourly cubes with mergeable histogram buckets and HyperLogLog sketches keeps queries under 200ms while preserving exact rollups across arbitrary date ranges.'
+---
+
+You are asked in an interview to design the analytical data model behind a B2B SaaS product's embedded customer usage dashboard. The platform serves 50,000 tenants where the top 50 whale tenants generate 40% of total API traffic, and customers expect sub-second 30-day charts of request volume, 5xx error rates, p95 latency, and unique active users.
+
+Design the tenant metadata dimension, raw event table, pre-aggregated hourly cube with mergeable sketches/buckets, and incremental rollup plus tenant-scoped dashboard queries.

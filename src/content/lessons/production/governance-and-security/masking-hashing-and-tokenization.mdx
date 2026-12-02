@@ -1,0 +1,288 @@
+---
+title: Masking Hashing and Tokenization
+description: Compare static vs dynamic masking, salted/HMAC deterministic hashing for analytics joins, and reversible vault tokenization while preventing rainbow-table re-identification.
+track: production
+module: governance-and-security
+moduleNumber: 17
+order: 2
+difficulty: intermediate
+estimatedMinutes: 25
+prerequisites:
+  - data-classification-and-pii-discovery
+tags:
+  - pii-masking
+  - sha256
+  - salted-hash
+  - tokenization
+  - pseudonymization
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Marketing asks for a warehouse table linking website clickstreams to customer purchases by email address, while legal bans cleartext customer emails from analytics tools. An engineer quickly wraps `email` in plain `SHA256(email)` and deploys it to BI. Two weeks later, security flags the table as a high-severity leak: any attacker with a list of common emails or 10-digit phone numbers can hash candidate strings in seconds with a laptop GPU and recover every single customer identity! Choosing safely between **redaction/masking**, **keyed HMAC hashing**, and **reversible tokenization** lets analytics run at full fidelity without exposing raw identities.
+
+## Core idea
+
+Different consumers need different guarantees from de-identified data. Pick among four mechanisms based on whether downstream users need **human readability**, **cross-table joins**, or **reversibility**:
+
+1. **Static vs. Dynamic Masking (Redaction and Partial Display):**
+   - **Partial masking** (`LEFT(first_name, 1) || '***'`, `***-**-6789`, `a***@example.com`) helps customer support agents confirm identity clues without viewing full secrets.
+   - **Dynamic masking** evaluates caller role at query time (`CREATE MASKING POLICY` in Snowflake/BigQuery), showing cleartext to `billing_ops` and masked strings to `analyst` on one shared table.
+   - **Static masking** writes permanently redacted datasets before copying production snapshots into non-production staging or ML sandboxes.
+2. **Deterministic Hashing (Why Unsalted SHA-256 Fails):**
+   - Analysts frequently need `COUNT(DISTINCT customer)` or `JOIN orders ON customer_token` without knowing who the customer is.
+   - **Never use unsalted `SHA256(phone)` or `SHA256(email)`!** Because phone numbers (~10 billion combinations in North America) and common emails have tiny input spaces, attackers precompute rainbow tables or brute-force all digests offline in minutes.
+   - **Keyed HMAC-SHA256 (or Secret Pepper + Salt):** Compute `HMAC(secret_pepper, normalized_value)` where `secret_pepper` lives inside KMS or Secrets Manager (never committed to Git). Identical normalized inputs (`" Alice@Example.COM " -> "alice@example.com"`) yield identical join tokens while preventing offline brute-force dictionary attacks without the secret key.
+3. **Reversible Tokenization (Token Vault / FPE):**
+   - When downstream reverse-ETL or payment gateways must recover the original email or card number, irreversible hashes fail.
+   - **Tokenization** replaces cleartext with a random or format-preserving token (`tok_9f82a1c4`) and stores the `token <-> cleartext` mapping inside an isolated, tightly audited **Token Vault** service. The analytics warehouse stores only opaque tokens, eliminating PCI/PII scope across BI layers.
+4. **Input Normalization Before Hashing:**
+   - Trim whitespace and lowercase emails (`TRIM(LOWER(email))`), and standardize phone numbers to E.164 (`+15550199`) before hashing so minor formatting differences never split one person into two distinct tokens.
+
+```mermaid
+flowchart LR
+  Raw["Cleartext PII (Normalize Trim/Lower)"] --> Choice{"Consumer Need"}
+  Choice -->|"Support Display"| Mask["Partial Dynamic Masking (L***)"]
+  Choice -->|"Analytics Joins & Distinct Counts"| HMAC["Keyed HMAC-SHA256 (KMS Pepper)"]
+  Choice -->|"Reversible Billing / Reverse-ETL"| Vault["Token Vault (Opaque tok_xxx)"]
+```
+
+## Worked example
+
+First, compute deterministic SHA-256 pseudonymized customer tokens and partially masked names in DuckDB over `retail_customers` joined with `retail_orders`, proving that replacing cleartext customer names with deterministic digests preserves exact country-level customer counts, order totals, and join cardinality:
+
+```sql
+WITH masked_customers AS (
+  SELECT
+    customer_id,
+    SHA256(CAST(customer_id AS VARCHAR) || '|' || LOWER(first_name) || '|' || LOWER(last_name)) AS customer_token,
+    LEFT(first_name, 1) || '***' AS masked_first_name,
+    country
+  FROM retail_customers
+)
+SELECT
+  m.country,
+  COUNT(DISTINCT m.customer_token) AS distinct_tokenized_customers,
+  COUNT(o.invoice_id) AS order_count,
+  ROUND(SUM(o.total), 2) AS total_spend
+FROM masked_customers m
+JOIN retail_orders o USING (customer_id)
+GROUP BY m.country
+ORDER BY total_spend DESC, m.country
+LIMIT 5;
+```
+
+DuckDB output:
+
+```text
+country | distinct_tokenized_customers | order_count | total_spend
+--------+------------------------------+-------------+------------
+USA     |                           13 |          91 |      523.06
+Canada  |                            8 |          56 |      303.96
+France  |                            5 |          35 |      195.10
+Brazil  |                            5 |          35 |      190.10
+Germany |                            4 |          28 |      156.48
+```
+
+Notice that analytics queries count `13` unique customers and `523.06` revenue in `USA` with 100% accuracy while cleartext `first_name` and `last_name` stay completely absent from the analytical layer. (In production, prepend a KMS-managed secret pepper inside the hash input!)
+
+Second, contrast unsalted SHA-256 against normalized keyed `HMAC-SHA256` in Python, verifying both resistance to offline guessing and deterministic join consistency across whitespace/case differences:
+
+```python
+import hashlib
+import hmac
+
+SECRET_PEPPER = b"kms-key-v3-prod-pepper"
+
+
+def hmac_pseudonym(value: str, pepper: bytes) -> str:
+    normalized = value.strip().lower().encode("utf-8")
+    return hmac.new(pepper, normalized, hashlib.sha256).hexdigest()[:16]
+
+
+unsalted = hashlib.sha256(b"555-0199").hexdigest()[:16]
+keyed = hmac_pseudonym("555-0199", SECRET_PEPPER)
+
+print("unsalted:", unsalted)
+print("hmac_keyed:", keyed)
+print("deterministic_match:", keyed == hmac_pseudonym(" 555-0199 ", SECRET_PEPPER))
+```
+
+Python output:
+
+```text
+unsalted: 53322e97907190d2
+hmac_keyed: d2b03acfd346af6c
+deterministic_match: True
+```
+
+Key design wins in the Python implementation:
+
+- **Rainbow-table immunity:** Without `SECRET_PEPPER`, an attacker hashing `555-0199` gets `53322e97907190d2` rather than `d2b03acfd346af6c`, preventing dictionary inversion.
+- **Canonical join consistency:** `" 555-0199 "` normalizes cleanly to match `"555-0199"` (`deterministic_match: True`).
+
+## Common mistakes
+
+- **Hashing low-entropy PII (phone numbers, SSNs, dates of birth, emails) with unsalted SHA-256 or MD5:** Symptom: security teams crack hashed tables in under a minute using standard rainbow-table hardware. Fix: always use keyed `HMAC-SHA256` with a high-entropy secret stored in KMS/Secrets Manager, and remember that GDPR still classifies pseudonymized hashes as personal data while the key exists!
+- **Generating a random per-row salt when analysts need deterministic cross-table joins:** Symptom: `customer_hash` differs between `orders` and `web_sessions`, breaking every downstream `JOIN` and inflating `COUNT(DISTINCT)` metrics. Fix: use a consistent secret key/pepper (`HMAC`) when deterministic joins are required, or random per-row salts strictly for password verification.
+- **Hardcoding the hashing pepper literal inside SQL model files checked into Git:** Symptom: any developer or CI runner with repository read access recovers the secret pepper and can mount brute-force dictionary attacks against warehouse hashes. Fix: inject the pepper at runtime from KMS/Secrets Manager or perform HMAC tokenization inside an isolated ingestion/vault boundary.
+- **Forgetting to normalize case and whitespace before hashing emails or names:** Symptom: `"Alice@Acme.com"` and `"alice@acme.com "` produce two separate tokens, splitting customer LTV metrics in half. Fix: apply `TRIM(LOWER(...))` consistently across every producer.
+
+## Practice
+
+Implement deterministic SHA-256 pseudonymization in SQL and automated PII scanning/masking in Python:
+
+- <a href={withBase('/problems/sql-142-deterministic-sha256-pii-masking/')}>Deterministic SHA-256 PII Masking</a>: produce join-safe hashed identifiers and partially masked attributes in DuckDB.
+- <a href={withBase('/problems/py-63-pii-regex-scanner-and-redactor/')}>PII Regex Scanner and Redactor</a>: locate and redact sensitive patterns automatically before staging data lands in shared
+  buckets.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="governance-masking-hashing-tokenization"
+  questions={[
+    {
+      id: 'q1-unsalted-sha256',
+      prompt: 'Why is unsalted SHA256(phone_number) unsafe for protecting phone numbers or SSNs in an analytics table?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'SHA-256 produces different hashes each time it runs.',
+          explanation: 'SHA-256 is deterministic; the danger is low-entropy dictionary inversion.',
+        },
+        {
+          label: 'B',
+          text: 'The input domain is small enough that attackers can precompute hashes for all valid phone numbers or SSNs and reverse the column rapidly.',
+          explanation: 'Keyed HMAC-SHA256 with a secret KMS pepper prevents offline brute-force reversal.',
+        },
+        {
+          label: 'C',
+          text: 'SHA-256 cannot hash digits.',
+          explanation: 'SHA-256 hashes arbitrary byte strings.',
+        },
+        {
+          label: 'D',
+          text: 'SQL JOINs fail on hex strings.',
+          explanation: 'Warehouses join fixed-length hex strings efficiently.',
+        },
+      ],
+    },
+    {
+      id: 'q2-tokenization-vs-hash',
+      prompt: 'When must an architecture choose reversible vault tokenization instead of irreversible HMAC-SHA256 hashing?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'When counting distinct daily users in BI dashboards.',
+          explanation: 'Distinct counts and joins work cleanly with irreversible HMAC hashes.',
+        },
+        {
+          label: 'B',
+          text: 'When building public aggregate country revenue.',
+          explanation: 'Aggregates need neither reversible tokens nor user keys.',
+        },
+        {
+          label: 'C',
+          text: 'When an authorized downstream workflow such as billing settlement or customer email delivery must recover the original cleartext value.',
+          explanation: 'Vault tokenization isolates cleartext behind strict vault ACLs while permitting authorized detokenization.',
+        },
+        {
+          label: 'D',
+          text: 'When compressing Parquet column chunks.',
+          explanation: 'Tokenization protects semantics rather than compressing bytes.',
+        },
+      ],
+    },
+    {
+      id: 'q3-random-salt-join',
+      prompt: 'What happens if you hash customer_id with a fresh random per-row salt in both orders and sessions tables?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'The same customer produces different tokens in each table, breaking all downstream SQL JOINs and inflating COUNT(DISTINCT).',
+          explanation: 'Use a shared secret pepper (HMAC) for deterministic analytical joins across tables.',
+        },
+        {
+          label: 'B',
+          text: 'SQL automatically detects and reverses random salts during joins.',
+          explanation: 'SQL engines compare token strings literally.',
+        },
+        {
+          label: 'C',
+          text: 'Storage size shrinks by 50%.',
+          explanation: 'Salted digests take fixed output width.',
+        },
+        {
+          label: 'D',
+          text: 'Rows become immune to GDPR erasure.',
+          explanation: 'Per-row salts do not grant compliance exemption if keys remain traceable.',
+        },
+      ],
+    },
+    {
+      id: 'q4-normalization',
+      prompt: 'Why should values like email addresses be trimmed and lowercased before applying HMAC tokenization?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'SHA-256 fails on uppercase ASCII letters.',
+          explanation: 'SHA-256 accepts any bytes; normalization avoids semantic token splits.',
+        },
+        {
+          label: 'B',
+          text: 'Lowercase strings consume fewer UTF-8 bytes.',
+          explanation: 'ASCII uppercase and lowercase characters use 1 byte each.',
+        },
+        {
+          label: 'C',
+          text: 'HMAC strips punctuation automatically.',
+          explanation: 'HMAC processes exact input bytes without normalizing whitespace or casing.',
+        },
+        {
+          label: 'D',
+          text: 'So minor formatting variations ("Alice@Ex.com" vs "alice@ex.com ") consistently map to the exact same token for joins and deduplication.',
+          explanation: 'Canonical input formatting guarantees reliable entity matching.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (unsalted hashes of low-entropy PII fail against brute-force/rainbow tables), 2-C (vault tokenization supports
+    authorized reversal), 3-A (random per-row salts break deterministic analytical joins), 4-D (TRIM/LOWER normalization ensures identical entities hash to the same token).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'OWASP Cryptographic Storage Cheat Sheet',
+      url: 'https://cheatsheetseries.owasp.org/cheatsheets/Cryptographic_Storage_Cheat_Sheet.html',
+      note: 'Guidance on HMAC keys, key rotation, and avoiding unsalted hashes for sensitive identifiers.',
+    },
+    {
+      title: 'Snowflake Dynamic Data Masking Policies',
+      url: 'https://docs.snowflake.com/en/user-guide/security-column-ddm-intro',
+      note: 'Applying query-time role-aware masking functions across columns and tags.',
+    },
+    {
+      title: 'NIST SP 800-38G: Format-Preserving Encryption (FF1)',
+      url: 'https://csrc.nist.gov/pubs/sp/800/38/g/final',
+      note: 'Cryptographic specification for schema-compatible reversible tokenization.',
+    },
+  ]}
+/>

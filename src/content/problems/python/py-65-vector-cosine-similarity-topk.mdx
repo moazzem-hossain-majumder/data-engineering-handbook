@@ -1,0 +1,114 @@
+---
+id: py-65-vector-cosine-similarity-topk
+title: Rank Top-K Vector Embeddings by Cosine Similarity
+type: python
+difficulty: intermediate
+module: serving-and-analytics-engineering
+tags:
+  - vectors
+  - cosine-similarity
+  - rag
+  - serving
+prompt: Implement search_top_k_cosine(query_vector, corpus, k, metadata_filter=None) to filter corpus embeddings by exact metadata attributes and return the top-k documents ranked by cosine similarity.
+starterCode: |
+  import math
+
+
+  def search_top_k_cosine(
+      query_vector: list[float],
+      corpus: list[dict[str, object]],
+      k: int,
+      metadata_filter: dict[str, object] | None = None,
+  ) -> list[dict[str, object]]:
+      # Pre-filter by metadata, compute cosine similarity in pure Python, and return top k sorted results
+      raise NotImplementedError
+hints:
+  - 'Validate k >= 1, len(query_vector) > 0, and non-zero L2 norm for query_vector (raise ValueError otherwise).'
+  - 'Pre-filter each corpus entry so every key-value pair in metadata_filter matches entry.get("metadata", {}).'
+  - 'Compute dot(q, v) / (||q|| * ||v||), skipping zero-norm corpus vectors and raising ValueError on dimension mismatches; sort by (-score, id) and slice [:k].'
+solution: |
+  import math
+
+
+  def _l2_norm(vec: list[float]) -> float:
+      return math.sqrt(sum(float(x) * float(x) for x in vec))
+
+
+  def search_top_k_cosine(
+      query_vector: list[float],
+      corpus: list[dict[str, object]],
+      k: int,
+      metadata_filter: dict[str, object] | None = None,
+  ) -> list[dict[str, object]]:
+      if k < 1:
+          raise ValueError(f"k must be >= 1, got {k}")
+      if not query_vector:
+          raise ValueError("query_vector must be non-empty")
+
+      q_norm = _l2_norm(query_vector)
+      if q_norm == 0.0:
+          raise ValueError("query_vector must have non-zero L2 norm")
+
+      dim = len(query_vector)
+      scored: list[tuple[float, str, dict[str, object]]] = []
+
+      for item in corpus:
+          meta = dict(item.get("metadata") or {})  # type: ignore[arg-type]
+          if metadata_filter:
+              if not all(meta.get(fk) == fv for fk, fv in metadata_filter.items()):
+                  continue
+
+          vec = list(item["vector"])  # type: ignore[arg-type]
+          if len(vec) != dim:
+              raise ValueError(f"Dimension mismatch for {item['id']}: expected {dim}, got {len(vec)}")
+
+          v_norm = _l2_norm(vec)
+          if v_norm == 0.0:
+              continue
+
+          dot = sum(float(a) * float(b) for a, b in zip(query_vector, vec))
+          score = round(dot / (q_norm * v_norm), 6)
+          scored.append((score, str(item["id"]), meta))
+
+      scored.sort(key=lambda row: (-row[0], row[1]))
+      return [
+          {"id": doc_id, "score": score, "metadata": meta}
+          for score, doc_id, meta in scored[:k]
+      ]
+tests: |
+  def test_ranks_by_cosine_similarity_with_metadata_prefilter():
+      corpus = [
+          {"id": "doc_b", "vector": [1.0, 1.0, 0.0], "metadata": {"tenant": "acme", "lang": "en"}},
+          {"id": "doc_a", "vector": [2.0, 0.0, 0.0], "metadata": {"tenant": "acme", "lang": "en"}},
+          {"id": "doc_c", "vector": [1.0, 0.0, 0.0], "metadata": {"tenant": "other", "lang": "en"}},
+          {"id": "doc_zero", "vector": [0.0, 0.0, 0.0], "metadata": {"tenant": "acme", "lang": "en"}},
+      ]
+      res = search_top_k_cosine([1.0, 0.0, 0.0], corpus, k=2, metadata_filter={"tenant": "acme"})
+      assert res == [
+          {"id": "doc_a", "score": 1.0, "metadata": {"tenant": "acme", "lang": "en"}},
+          {"id": "doc_b", "score": 0.707107, "metadata": {"tenant": "acme", "lang": "en"}},
+      ]
+
+
+  def test_rejects_dimension_mismatch_or_zero_query_vector():
+      for bad_q, corp in [
+          ([0.0, 0.0], [{"id": "d1", "vector": [1.0, 0.0], "metadata": {}}]),
+          ([1.0, 0.0], [{"id": "d1", "vector": [1.0, 0.0, 0.0], "metadata": {}}]),
+      ]:
+          raised = False
+          try:
+              search_top_k_cosine(bad_q, corp, k=1)
+          except ValueError:
+              raised = True
+          assert raised
+explanation: Pre-filtering metadata attributes before cosine scoring enforces multi-tenant isolation without wasting top-k slots on documents belonging to other tenants.
+---
+
+Implement `search_top_k_cosine(query_vector: list[float], corpus: list[dict[str, object]], k: int, metadata_filter: dict[str, object] | None = None) -> list[dict[str, object]]`.
+
+Requirements:
+
+- Validate `k >= 1`, non-empty `query_vector` with non-zero L2 norm, and matching vector length for every candidate (`ValueError` otherwise).
+- When `metadata_filter` is given, keep only corpus items whose `metadata` dict matches every key-value pair.
+- Skip zero-norm corpus vectors; score remaining candidates with `round(dot(q, v) / (||q|| * ||v||), 6)`.
+- Return the top `k` items ordered by `(-score, id)` as `[{"id": str, "score": float, "metadata": dict}]`.

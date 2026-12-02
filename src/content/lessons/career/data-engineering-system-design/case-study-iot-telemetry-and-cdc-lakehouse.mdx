@@ -1,0 +1,314 @@
+---
+title: Case Study IoT Telemetry and CDC Lakehouse
+description: Design scalable time-series IoT ingestion with edge buffering and rollups alongside ordered Debezium WAL CDC ingestion into an Iceberg or Delta lakehouse.
+track: career
+module: data-engineering-system-design
+moduleNumber: 19
+order: 6
+difficulty: advanced
+estimatedMinutes: 30
+prerequisites:
+  - case-study-ecommerce-ledger-and-inventory
+  - cdc-concepts-and-log-tailing
+  - open-table-formats-iceberg-delta-hudi
+tags:
+  - case-study
+  - iot-telemetry
+  - cdc
+  - debezium
+  - iceberg
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Modern data platforms routinely unify two very different ingestion patterns inside the same lakehouse: **high-frequency IoT sensor telemetry** (millions of devices emitting temperature, vibration, or seismic pings over flaky cellular networks) and **operational database Change Data Capture (CDC)** (replicating mutable `INSERT`/`UPDATE`/`DELETE` row changes from PostgreSQL or MySQL into Snowflake/Iceberg without running heavy `SELECT *` table dumps). Combining edge buffering, time-series downsampling, LSN-ordered CDC compaction, and automated file maintenance keeps both pipelines fast and affordable.
+
+## Core idea
+
+### Pattern A: IoT Fleet Time-Series Telemetry
+
+1. **MQTT / gRPC Gateway + Edge Buffering:**
+   Vehicles, sensors, and edge gateways maintain a local ring buffer (SQLite/disk) when cellular links drop, compressing batches before uploading via MQTT/HTTPS. Events arrive **out of order** with delayed timestamps (`event_ts` vs `ingested_at`).
+2. **Partitioning & Small-File Prevention:**
+   Never write one Parquet file per device per minute (`100,000 devices * 1,440 min = 144M tiny files/day`). Buffer in Kafka keyed by `device_id` (or `fleet_region`), micro-batch into Parquet every 1 to 5 minutes, partition by `DAY(event_ts)` (never `device_id`!), and Z-order / sort within files by `(device_id, event_ts)` for fast single-device range scans.
+3. **Multi-Resolution Tiering (Hot Raw -> Warm Rollups):**
+   Keep raw 1-second sensor readings for 30 days, while continuously materializing 1-minute and 1-hour min/max/avg rollups (`downsampling`) for 5-year fleet health trendlines.
+
+### Pattern B: Database CDC to Iceberg / Snowflake Lakehouse
+
+1. **Initial Consistent Snapshot + WAL Streaming:**
+   Debezium takes a lock-free initial snapshot (`READ COMMITTED` / repeatable snapshot watermark) and transitions cleanly to tailing Postgres WAL (`pgoutput`) or MySQL binlog, stamping every envelope with `lsn` (Log Sequence Number), `op` (`c`, `u`, `d`, `r`), and `ts_ms`. When schema changes (`ALTER TABLE ADD COLUMN`) arrive in the WAL, Debezium emits updated Avro/Protobuf schemas into a Schema Registry so downstream lakehouse writers evolve target schemas safely.
+2. **Partitioning by Primary Key + LSN Ordering:**
+   Publish each source table to a dedicated Kafka topic keyed by primary key (`pk`) so all mutations for row `id=42` stay strictly ordered on one partition. Guard primary Postgres disks by setting `max_slot_wal_keep_size` and alerting on replication slot lag before unconsumed WAL fills the OLTP volume.
+3. **Staging Append + Periodic Iceberg `MERGE`:**
+   Do not run synchronous row-by-row `UPDATE` statements against Iceberg on every message. Append CDC envelopes into a Bronze staging table every 1 to 5 minutes, deduplicate each batch by keeping the **highest `(lsn, ts_ms)` per primary key**, and execute a single set-based `MERGE INTO silver_table` handling `INSERT`, `UPDATE`, and `DELETE` (or soft-delete `is_deleted = true`). Pair Merge-on-Read delete files with scheduled background `rewrite_data_files` compaction to keep query read speeds fast.
+
+```mermaid
+flowchart LR
+  IoT["IoT Devices (Edge Ring Buffer)"] -->|"MQTT / Kafka"| Stream["Stream Micro-Batcher (Sort by device_id, ts)"]
+  PG["OLTP Postgres (WAL / LSN)"] -->|"Debezium CDC (Keyed by PK)"| KafkaCDC["Kafka CDC Topic"]
+  Stream -->|"Append + 1h Rollups"| Lake["Iceberg Lakehouse (Daily Partitions)"]
+  KafkaCDC -->|"Bronze CDC Log"| Merge["Deduplicate Latest LSN + Iceberg MERGE"]
+  Merge --> Lake
+  Lake --> Compact["Async Compaction (128-512MB Target Files)"]
+```
+
+## Worked example
+
+First, downsample high-frequency seismic/weather telemetry into 6-hour fleet-health rollup buckets in DuckDB over `usgs_earthquakes` and `open_meteo_weather`, demonstrating how time-series aggregation reduces row volume while preserving min/max anomaly bounds:
+
+```sql
+WITH seismic_buckets AS (
+  SELECT
+    DATE_TRUNC('day', occurred_at)
+      + INTERVAL '6 hours' * FLOOR(EXTRACT(HOUR FROM occurred_at) / 6) AS bucket_6h,
+    COUNT(*) AS event_count,
+    ROUND(MIN(magnitude), 2) AS min_mag,
+    ROUND(AVG(magnitude), 2) AS avg_mag,
+    ROUND(MAX(magnitude), 2) AS max_mag,
+    ROUND(MAX(depth_km), 1) AS max_depth_km
+  FROM usgs_earthquakes
+  WHERE occurred_at >= TIMESTAMP '2024-03-01 00:00:00'
+    AND occurred_at < TIMESTAMP '2024-03-03 00:00:00'
+  GROUP BY bucket_6h
+)
+SELECT
+  bucket_6h,
+  event_count,
+  min_mag,
+  avg_mag,
+  max_mag,
+  max_depth_km
+FROM seismic_buckets
+ORDER BY bucket_6h ASC;
+```
+
+DuckDB output:
+
+```text
+bucket_6h           | event_count | min_mag | avg_mag | max_mag | max_depth_km
+--------------------+-------------+---------+---------+---------+-------------
+2024-03-01 00:00:00 |          17 |    2.50 |    3.77 |    5.10 |        593.4
+2024-03-01 06:00:00 |          20 |    2.70 |    3.79 |    4.70 |        268.4
+2024-03-01 12:00:00 |          12 |    2.50 |    4.22 |    5.40 |        555.0
+2024-03-01 18:00:00 |          15 |    2.50 |    3.59 |    5.90 |        105.2
+2024-03-02 00:00:00 |          18 |    2.50 |    3.92 |    4.90 |        616.5
+2024-03-02 06:00:00 |          20 |    2.57 |    3.91 |    5.80 |        547.5
+2024-03-02 12:00:00 |          22 |    2.50 |    3.90 |    4.80 |        225.7
+2024-03-02 18:00:00 |          18 |    2.50 |    3.49 |    5.00 |        157.8
+```
+
+`142` raw readings compress cleanly into `8` rollup rows (`~18x` reduction) while retaining exact peak anomaly metrics (`max_mag`, `max_depth_km`) for operational alerting. At million-sensor fleet scale, pairing 1-minute and 1-hour continuous downsampling tables cuts analytical dashboard scan costs by orders of magnitude.
+
+Second, implement a Python **Debezium LSN-ordered CDC compactor** that collapses an out-of-order / multi-mutation micro-batch into the exact final Silver Iceberg state (handling creates, updates, updates-after-replay, and deletes cleanly):
+
+```python
+def compact_cdc_batch(silver_table: dict[int, dict], cdc_events: list[dict]) -> dict[int, dict]:
+    # Keep only the highest LSN per primary key within the micro-batch
+    latest_per_pk: dict[int, dict] = {}
+    for ev in cdc_events:
+        pk = ev["pk"]
+        if pk not in latest_per_pk or ev["lsn"] > latest_per_pk[pk]["lsn"]:
+            latest_per_pk[pk] = ev
+
+    merged = dict(silver_table)
+    for pk, ev in latest_per_pk.items():
+        existing = merged.get(pk)
+        if existing and ev["lsn"] <= existing["last_lsn"]:
+            continue  # Ignore stale replayed event older than committed Silver LSN
+        if ev["op"] == "d":
+            merged.pop(pk, None)
+        else:
+            merged[pk] = {**ev["after"], "last_lsn": ev["lsn"]}
+    return merged
+
+
+silver = {101: {"status": "OPEN", "temp_c": 22.4, "last_lsn": 900}}
+batch = [
+    {"pk": 101, "lsn": 850, "op": "u", "after": {"status": "STALE_REPLAY", "temp_c": 19.0}},
+    {"pk": 102, "lsn": 905, "op": "c", "after": {"status": "OPEN", "temp_c": 25.1}},
+    {"pk": 102, "lsn": 910, "op": "u", "after": {"status": "WARN", "temp_c": 31.8}},
+    {"pk": 103, "lsn": 912, "op": "c", "after": {"status": "OPEN", "temp_c": 20.0}},
+    {"pk": 103, "lsn": 915, "op": "d", "after": None},
+]
+
+result = compact_cdc_batch(silver, batch)
+print("Compacted Silver state:", result)
+```
+
+Python output:
+
+```text
+Compacted Silver state: {101: {'status': 'OPEN', 'temp_c': 22.4, 'last_lsn': 900}, 102: {'status': 'WARN', 'temp_c': 31.8, 'last_lsn': 910}}
+```
+
+Notice three critical invariants: stale replay `lsn=850` did not overwrite `101` (`last_lsn=900`), multiple mutations on `102` collapsed to `lsn=910` before hitting Iceberg, and `103` (created then deleted within the same batch) never wrote wasted rows into Silver.
+
+## Common mistakes
+
+- **Partitioning an IoT Iceberg table by `device_id` when tracking 500,000 devices:** Symptom: every 5-minute batch opens half a million tiny 2 KB Parquet files, bringing Iceberg metadata planning and S3 `LIST` operations to a grinding halt. Fix: partition by coarse time (`DAY(event_ts)` or `HOUR(event_ts)`) and **sort / Z-order within files** by `(device_id, event_ts)` so Parquet min/max column stats prune irrelevant files automatically.
+- **Allowing CDC consumers to ignore `lsn` ordering during replay or backfill:** Symptom: replaying an older Kafka segment overwrites today's updated customer tier with last month's value. Fix: store `last_lsn` (or source commit timestamp) in the Silver row and enforce `WHEN MATCHED AND src.lsn > tgt.last_lsn` inside the `MERGE` predicate.
+- **Leaving Postgres replication slots orphaned when a Debezium connector stops for days:** Symptom: PostgreSQL refuses to recycle WAL segments, filling the primary OLTP SSD until the production database crashes! Fix: monitor `pg_replication_slots` lag aggressively, set `max_slot_wal_keep_size` safeguards, and trigger alerts before disk saturation.
+- **Running `MERGE` every 5 seconds on Iceberg copy-on-write tables without compaction:** Symptom: each 5-second merge rewrites entire 256 MB Parquet files just to update 10 rows, causing 100x write amplification. Fix: batch merges every 1 to 15 minutes (or use merge-on-read delete files paired with scheduled async compaction).
+
+## Practice
+
+Design IoT time-series and Debezium CDC lakehouse architectures and run an end-to-end CDC lab:
+
+- <a href={withBase('/problems/sys-04-iot-fleet-time-series-telemetry/')}>IoT Fleet Time-Series Telemetry Pipeline</a>: architect edge offline buffering, high-throughput MQTT/Kafka ingestion, and
+  multi-resolution time-series storage.
+- <a href={withBase('/problems/sys-05-cdc-database-to-snowflake-iceberg/')}>CDC Database Replication to Snowflake and Iceberg</a>: design consistent snapshotting, WAL slot monitoring, LSN-ordered
+  deduplication, and efficient lakehouse merges.
+- <a href={withBase('/labs/06-debezium-postgres-cdc-lake/')}>Lab 06: Debezium Postgres CDC into Delta Lake</a>: stream live PostgreSQL WAL mutations through Debezium and Redpanda into ACID lakehouse
+  tables.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="sysdesign-iot-cdc"
+  questions={[
+    {
+      id: 'q1-iot-partition',
+      prompt: 'Why is partitioning an Iceberg IoT table by device_id across 200,000 sensors an anti-pattern?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Iceberg cannot store string partition keys.',
+          explanation: 'Iceberg supports string keys; high cardinality is the problem.',
+        },
+        {
+          label: 'B',
+          text: 'Every micro-batch creates up to 200,000 tiny Parquet files, causing severe small-file metadata bloat and slow query planning.',
+          explanation: 'Partition by coarse time (DAY) and sort/Z-order by (device_id, event_ts) inside large 256 MB files instead.',
+        },
+        {
+          label: 'C',
+          text: 'Sensors stop sending MQTT packets if partitioned by device_id.',
+          explanation: 'Storage layout does not affect upstream MQTT devices.',
+        },
+        {
+          label: 'D',
+          text: 'Parquet compression fails on numeric temperatures.',
+          explanation: 'Parquet compresses numeric columns very effectively inside larger row groups.',
+        },
+      ],
+    },
+    {
+      id: 'q2-wal-slot',
+      prompt: 'What production database outage happens if a Debezium CDC connector crashes for 48 hours while its PostgreSQL replication slot remains active with no WAL keep-size limit?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'PostgreSQL retains all unconsumed WAL segments indefinitely until the primary OLTP disk fills up and crashes the database.',
+          explanation: 'Monitor replication slot lag and configure max_slot_wal_keep_size to protect the OLTP primary.',
+        },
+        {
+          label: 'B',
+          text: 'PostgreSQL automatically deletes all user tables.',
+          explanation: 'Tables remain intact until disk exhaustion halts writes.',
+        },
+        {
+          label: 'C',
+          text: 'Kafka brokers automatically rewrite PostgreSQL WAL files.',
+          explanation: 'Kafka has no write access to Postgres WAL directories.',
+        },
+        {
+          label: 'D',
+          text: 'Parquet files in S3 turn back into CSV.',
+          explanation: 'Upstream WAL retention does not mutate existing S3 files.',
+        },
+      ],
+    },
+    {
+      id: 'q3-lsn-dedup',
+      prompt: 'Why should CDC MERGE jobs check src.lsn > tgt.last_lsn rather than blindly overwriting target rows?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'LSN values convert timestamps to UTC.',
+          explanation: 'LSNs are monotonic log byte offsets, not timestamps.',
+        },
+        {
+          label: 'B',
+          text: 'DuckDB requires LSN in every SELECT.',
+          explanation: 'LSN is an explicit CDC ordering column, not a SQL syntax requirement.',
+        },
+        {
+          label: 'C',
+          text: 'To prevent out-of-order replays or stale backfills from overwriting newer committed database mutations.',
+          explanation: 'Monotonic LSN comparisons guarantee idempotent, order-safe merges.',
+        },
+        {
+          label: 'D',
+          text: 'To skip deleting tombstoned rows.',
+          explanation: 'Delete operations also carry LSNs so newer deletes apply cleanly while older ones are ignored.',
+        },
+      ],
+    },
+    {
+      id: 'q4-edge-buffer',
+      prompt: 'A connected vehicle drives through a 20-minute cellular dead zone. How does a well-designed IoT pipeline preserve telemetry without dropping readings?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Require synchronous HTTP 200 per 1-second sensor tick with zero retries.',
+          explanation: 'Drops 100% of dead-zone readings.',
+        },
+        {
+          label: 'B',
+          text: 'Replace event_ts with server arrival time.',
+          explanation: 'Destroys true physical event ordering.',
+        },
+        {
+          label: 'C',
+          text: 'Have the lakehouse poll the vehicle over SSH.',
+          explanation: 'Edge devices behind NAT/cellular cannot accept inbound polling.',
+        },
+        {
+          label: 'D',
+          text: 'Buffer compressed batches with original event_ts in an on-device ring buffer and drain via idempotent batch uploads upon reconnect.',
+          explanation: 'Edge ring buffering paired with event-time watermarks handles intermittent connectivity cleanly.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (partition by day and sort by device_id to avoid small files), 2-A (unbounded stalled replication slots fill
+    Postgres WAL disks), 3-C (LSN guards prevent stale replays from overwriting newer state), 4-D (edge ring buffers retain event_ts across outages).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Debezium PostgreSQL Connector & Replication Slots',
+      url: 'https://debezium.io/documentation/reference/stable/connectors/postgresql.html',
+      note: 'Detailed operational guide to pgoutput logical decoding, snapshotting, and WAL slot management.',
+    },
+    {
+      title: 'Apache Iceberg Maintenance & Compaction',
+      url: 'https://iceberg.apache.org/docs/latest/maintenance/',
+      note: 'Best practices for rewrite_data_files compaction, merge-on-read vs copy-on-write, and Z-ordering.',
+    },
+    {
+      title: 'Timescale: Time-Series Compression & Continuous Aggregates',
+      url: 'https://docs.timescale.com/use-timescale/latest/continuous-aggregates/',
+      note: 'Reference patterns for multi-resolution downsampling and retention tiering in IoT telemetry.',
+    },
+  ]}
+/>

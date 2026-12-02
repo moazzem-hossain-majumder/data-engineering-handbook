@@ -1,0 +1,59 @@
+---
+id: sys-12-video-streaming-qos-telemetry-metrics
+title: Video Streaming QoS Heartbeat and Buffering Telemetry Platform
+type: system-design
+difficulty: intermediate
+module: data-engineering-system-design
+tags:
+  - streaming
+  - metrics
+  - qos
+  - clickhouse
+  - rollup
+prompt: 'Design a real-time Quality-of-Service (QoS) telemetry pipeline ingesting player heartbeats every 10 seconds from 10 million concurrent viewers (1,000,000 heartbeats/sec) to detect regional CDN buffering spikes within 20 seconds and power multi-month engineering analytics.'
+starterCode: |
+  1. Back-of-envelope sizing (heartbeats/sec, daily TB, CDN/ASN cardinality):
+     - ...
+  2. Client batching, sampling & regional collector ingestion:
+     - ...
+  3. Streaming session QoS aggregation (<20s CDN anomaly detection):
+     - ...
+  4. Multi-resolution rollup tables, late heartbeats & cost controls:
+     - ...
+hints:
+  - '1M heartbeats/sec * 400 B = 400 MB/sec (~34.5 TB/day raw). Pre-aggregate 10-second heartbeats into per-minute (cdn, region, asn, bitrate_tier) counters in Flink to shrink ClickHouse/Druid write volume by 100x.'
+  - 'Compute Video Start Failures and Rebuffer Ratio accurately by rolling up additive numerators (rebuffer_ms, play_ms, startup_fail_count, session_start_count) rather than pre-computing session ratios.'
+  - 'Separate a 100% raw heartbeat archive for only 14 days (or 10% stratified sample long-term) from 1-minute QoS cubes retained for 2 years.'
+solution: |
+  1. Back-of-Envelope Sizing:
+     - Concurrent Viewers: 10M live streams * 1 heartbeat / 10s = 1,000,000 heartbeats/sec sustained (2.5M/sec during live sports kickoffs).
+     - Payload: 400 B JSON -> 150 B Protobuf = 150 MB/sec avg (~12.96 TB/day Protobuf, ~2.6 TB/day ZSTD Parquet).
+     - Pre-aggregated Cube Size: Rolling up across `(minute, country, asn, cdn_provider, device_os, player_version)` (~150k active dimension tuples/minute) produces only 2,500 rows/sec -> ~216M rows/day (~15 GB/day in ClickHouse/Druid = 170x smaller than raw heartbeats!).
+     - Kafka Sizing: 192 partitions in `video.qos.heartbeats.v1` keyed by `playback_session_id`, 12-hour retention (~6.5 TB compressed across 16 brokers).
+
+  2. Client Batching & Regional Edge Ingestion:
+     - Video players emit lightweight Protobuf heartbeats (`playback_session_id`, `cdn_node`, `asn`, `rebuffer_ms`, `bitrate_kbps`, `error_code`) every 10s (and immediately on `play_start` or `fatal_error`).
+     - Edge collectors behind Anycast DNS validate payloads, enrich client IP -> `(country, asn)` via local MaxMind MMDB in <1ms, and produce to regional Kafka clusters.
+
+  3. Real-Time QoS Anomaly Engine (<20s SLA):
+     - Apache Flink consumes heartbeats keyed by `(country, cdn_provider, asn)` for 10-second tumbling metric windows (stateless/lightweight RocksDB state <5 GB, 15s checkpoints) emitting additive counters (`rebuffer_ms_sum`, `watch_ms_sum`, `fatal_error_cnt`, `active_session_hll`).
+     - A downstream anomaly detector compares each `(cdn_provider, asn, country)` against its trailing 30-minute EWMA baseline; if `rebuffer_ratio = rebuffer_ms / watch_ms` jumps >2x with >=500 active viewers, it triggers automated CDN traffic-steering webhooks within 18s p99.
+     - 1-minute rollups stream continuously into ClickHouse/Apache Druid for sub-second NOC dashboards.
+
+  4. Session Reconciliation, Sampling & Cost Controls:
+     - A parallel Flink job keyed by `playback_session_id` (45-minute inactivity session gap, ~80 GB RocksDB state for 10M sessions) emits 1 summary row per completed viewer session into `iceberg.gold_video_sessions` (~800M rows/day -> ~120 GB/day ZSTD Parquet) for long-term churn/engagement analysis.
+     - Cost control: Retain 100% raw 10-second heartbeats in S3 Iceberg for only 7 days (debugging acute CDN incidents) and keep a deterministic 5% `hash(playback_session_id) % 20 == 0` sample for 1 year, cutting raw Iceberg storage bills by ~93%.
+tradeoffs:
+  - 'Aggregating heartbeats into 1-minute (cdn, asn, device) metric cubes before writing to ClickHouse reduces OLAP ingestion volume by >100x while preventing NOC dashboard timeouts during 2.5M/sec live sports peaks.'
+  - 'Retaining 100% raw heartbeats for only 7 days plus a deterministic 5% session sample long-term saves ~93% on S3 storage while keeping full-population session-level summaries in Iceberg.'
+  - 'Keying Flink anomaly windows by (country, cdn_provider, asn) delivers <20s CDN steering alerts, though per-session metrics require a separate consumer keyed by playback_session_id.'
+explanation: 'At 1 million player heartbeats per second, writing raw telemetry directly into an OLAP database overwhelms storage and query budgets. Splitting fast 10-second CDN health rollups, per-session Iceberg summaries, and 7-day raw + 5% sampled archives balances instant operational response with multi-year analytical depth.'
+---
+
+A streaming media platform serves 10 million concurrent viewers during live sports broadcasts. Every video player emits a telemetry heartbeat every 10 seconds (1,000,000 events/sec sustained, 2.5M/sec peak) reporting bitrate switches, startup time, rebuffer milliseconds, and fatal playback errors.
+
+Design a QoS telemetry platform that:
+
+- Detects ISP or CDN regional buffering regressions within 20 seconds to trigger automated traffic steering.
+- Tracks accurate per-session startup failure and rebuffer ratios without double-counting heartbeats.
+- Stores multi-year playback analytics while keeping raw heartbeat storage costs bounded.

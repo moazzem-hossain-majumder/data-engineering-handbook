@@ -1,0 +1,75 @@
+---
+id: sql-142-deterministic-sha256-pii-masking
+title: Deterministic SHA-256 PII Tokenization and Masking
+type: sql
+difficulty: beginner
+module: governance-and-security
+tags:
+  - governance
+  - pii-masking
+  - sha256
+  - retail
+datasets:
+  - retail_customers
+prompt: "Create a governed analytics view over retail_customers for top markets (WHERE country IN ('USA', 'Canada', 'Brazil', 'France', 'Germany')) that tokenizes identity and masks names while keeping geographic and rep attributes intact. Return customer_id, customer_token (sha256(CAST(customer_id AS VARCHAR) || ':' || LOWER(first_name) || ':' || LOWER(last_name))), masked_first_name (LEFT(first_name, 1) || REPEAT('*', GREATEST(LENGTH(first_name) - 1, 0))), masked_last_name (LEFT(last_name, 1) || '***'), country, region_state (COALESCE(state, 'N/A')), and support_rep_id, ordered by customer_id ASC."
+starterCode: |
+  SELECT
+    customer_id,
+    first_name,
+    last_name,
+    country,
+    COALESCE(state, 'N/A') AS region_state,
+    support_rep_id
+  FROM retail_customers
+  WHERE country IN ('USA', 'Canada', 'Brazil', 'France', 'Germany')
+  -- Replace first_name and last_name with customer_token (sha256), masked_first_name, and masked_last_name
+  ORDER BY customer_id ASC;
+hints:
+  - "Build the deterministic token via sha256(CAST(customer_id AS VARCHAR) || ':' || LOWER(first_name) || ':' || LOWER(last_name))."
+  - "Mask first_name with LEFT(first_name, 1) || REPEAT('*', GREATEST(LENGTH(first_name) - 1, 0)) and last_name with LEFT(last_name, 1) || '***'."
+  - "Filter country IN ('USA', 'Canada', 'Brazil', 'France', 'Germany') and order by customer_id ASC."
+expectedQuery: |
+  SELECT
+    customer_id,
+    sha256(
+      CAST(customer_id AS VARCHAR) || ':' || LOWER(first_name) || ':' || LOWER(last_name)
+    ) AS customer_token,
+    LEFT(first_name, 1) || REPEAT('*', GREATEST(LENGTH(first_name) - 1, 0)) AS masked_first_name,
+    LEFT(last_name, 1) || '***' AS masked_last_name,
+    country,
+    COALESCE(state, 'N/A') AS region_state,
+    support_rep_id
+  FROM retail_customers
+  WHERE country IN ('USA', 'Canada', 'Brazil', 'France', 'Germany')
+  ORDER BY customer_id ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    customer_id,
+    sha256(
+      CAST(customer_id AS VARCHAR) || ':' || LOWER(first_name) || ':' || LOWER(last_name)
+    ) AS customer_token,
+    LEFT(first_name, 1) || REPEAT('*', GREATEST(LENGTH(first_name) - 1, 0)) AS masked_first_name,
+    LEFT(last_name, 1) || '***' AS masked_last_name,
+    country,
+    COALESCE(state, 'N/A') AS region_state,
+    support_rep_id
+  FROM retail_customers
+  WHERE country IN ('USA', 'Canada', 'Brazil', 'France', 'Germany')
+  ORDER BY customer_id ASC;
+explanation: Deterministic SHA-256 hashing produces a consistent pseudonymous join key across tables while string masking hides raw PII names from downstream analysts.
+---
+
+Governance layers expose **pseudonymous tokens** (`sha256(...)`) alongside masked display strings so analysts can count unique customers and join fact tables without reading raw names.
+
+For `retail_customers` where `country IN ('USA', 'Canada', 'Brazil', 'France', 'Germany')`, return:
+
+- `customer_id`
+- `customer_token`: `sha256(CAST(customer_id AS VARCHAR) || ':' || LOWER(first_name) || ':' || LOWER(last_name))`
+- `masked_first_name`: `LEFT(first_name, 1) || REPEAT('*', GREATEST(LENGTH(first_name) - 1, 0))`
+- `masked_last_name`: `LEFT(last_name, 1) || '***'`
+- `country`
+- `region_state`: `COALESCE(state, 'N/A')`
+- `support_rep_id`
+
+Order by `customer_id ASC`.

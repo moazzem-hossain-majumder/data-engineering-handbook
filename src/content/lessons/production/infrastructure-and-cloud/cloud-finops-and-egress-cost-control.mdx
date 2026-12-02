@@ -1,0 +1,309 @@
+---
+title: Cloud FinOps and Egress Cost Control
+description: Eliminate surprise cloud bills by mapping regional/cross-AZ/internet egress tiers, enforcing mandatory cost-attribution tags and warehouse query quotas, and modeling unit economics cleanly.
+track: production
+module: infrastructure-and-cloud
+moduleNumber: 15
+order: 7
+difficulty: advanced
+estimatedMinutes: 25
+prerequisites:
+  - compute-tiers-serverless-vs-clusters
+  - networking-vpcs-and-private-endpoints
+  - parquet-partition-and-storage-tiering
+tags:
+  - finops
+  - egress
+  - cost-attribution
+  - chargeback
+  - quotas
+  - budgets
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+A company migrates a 40 TB data lake to the cloud and watches monthly spend double unexpectedly from `$4,500` to `$11,200` within two quarters. Digging through the invoice uncovers three quiet leaks: a European BI tool exports `20 TB/month` out over the public internet (`~$0.09/GB` egress), an `eu-west-1` Spark job reads an `us-east-1` S3 bucket daily (`$0.02/GB` cross-region transfer), and `73%` of warehouse credits carry zero ownership tags so no team feels accountable for runaway `SELECT *` queries. **Cloud FinOps** combines network topology discipline, hard compute guardrails, and clear cost attribution to bring unit economics back under control.
+
+## Core idea
+
+Sustainable cloud cost control rests on three operational pillars:
+
+1. **The Cloud Egress Price Ladder (Keep Compute Near Storage):**
+   - **Same-AZ, Same-Region (`$0.00/GB`):** Always co-locate warehouses, Spark clusters, and object buckets in the exact same region (`us-east-1` compute reading `us-east-1` S3 via Gateway Endpoint).
+   - **Cross-AZ Same-Region (`~$0.01-$0.02/GB`):** Multi-AZ Spark shuffles, Kafka cross-AZ broker replication, and RDS standby traffic incur subtle per-GB charges on every byte shuffled across availability zones.
+   - **Cross-Region (`~$0.02/GB`):** Querying `us-east-1` storage from `us-west-2` or replicating buckets globally bills cross-region egress on every transfer.
+   - **Cloud-to-Internet / Cross-Cloud (`~$0.05-$0.09/GB`):** Exporting raw extracts from AWS to external clouds or desktop BI tools is the most expensive byte movement tier (`50 TB = ~$4,500/mo`). Push pre-aggregated Gold tables or move consumers into the same region instead!
+2. **Mandatory Cost Attribution & Chargeback:** Enforce `CostCenter`, `Team`, `Environment`, and `Pipeline` tags via Terraform/IaC (`default_tags`) and inject `QUERY_TAG` metadata (`dbt_model`, `dag_id`, `owner`) into every warehouse SQL session. Unallocated ("untagged") spend must stay near zero rather than hiding 70% of the bill in shared infrastructure buckets.
+3. **Preventative Guardrails & Unit Economics:**
+   - **Query & Scan Ceilings:** Enable BigQuery `maximum_bytes_billed` and `require_partition_filter = true`, Snowflake `STATEMENT_TIMEOUT_IN_SECONDS` + `Resource Monitors`, and auto-suspend `60s`.
+   - **Unit Cost Tracking:** Track **cost per million rows processed** or **cost per dashboard refresh** alongside total spend so healthy user growth is never mistaken for inefficiency.
+
+```mermaid
+flowchart LR
+  Cost["Cloud Drivers (Compute + Storage + Egress)"] --> Tag["Attribution (Terraform Tags + SQL QUERY_TAG)"]
+  Tag --> Guard["Preventative Guardrails (Same-Region, Gateway VPCE, maximum_bytes_billed, Auto-Suspend)"]
+  Guard --> Metric["Unit Economics (USD per Million Rows & Anomaly Budget Alerts)"]
+```
+
+## Worked example
+
+First, analyze a real attribution gap in `github_events` (`20,000` events) using DuckDB: treating `org_login` as a `cost_center` tag exposes how `73.12%` of activity (`14,624` events, `35,887` commits) carries `NULL org_login` (`UNALLOCATED_NO_ORG`), mirroring cloud accounts where missing resource tags prevent chargeback accountability:
+
+```sql
+SELECT
+  COALESCE(org_login, 'UNALLOCATED_NO_ORG') AS cost_center,
+  COUNT(*) AS events_processed,
+  SUM(COALESCE(commit_count, 0)) AS commits_processed,
+  ROUND(100.0 * COUNT(*) / SUM(COUNT(*)) OVER (), 2) AS spend_share_pct
+FROM github_events
+GROUP BY 1
+ORDER BY events_processed DESC
+LIMIT 6;
+```
+
+DuckDB output:
+
+```text
+cost_center                 | events_processed | commits_processed | spend_share_pct
+----------------------------+------------------+-------------------+----------------
+UNALLOCATED_NO_ORG          |            14624 |             35887 |           73.12
+fadsgxch34                  |              320 |               320 |            1.60
+microsoft                   |               45 |                 7 |            0.23
+static-web-apps-testing-org |               43 |                38 |            0.21
+redhat-appstudio-qe         |               37 |                17 |            0.18
+openshift                   |               27 |                 0 |            0.14
+```
+
+Second, build a Python **Multi-Dimensional Cloud FinOps Bill & Savings Simulator** comparing a naive unoptimized platform (cross-region S3 reads, NAT Gateway S3 hops, 15 TB raw internet BI exports, idle compute) against a FinOps-hardened platform (same-region compute + S3 Gateway Endpoint + Gold aggregation reducing exports 20x + `auto_suspend=60s`):
+
+```python
+def finops_monthly_bill(
+    compute_hours: float,
+    compute_rate_hr: float,
+    s3_nat_gb: float,
+    cross_region_gb: float,
+    internet_egress_gb: float,
+    storage_gb: float,
+    storage_rate_gb: float,
+    total_million_rows: float,
+) -> dict[str, float]:
+    compute_usd = compute_hours * compute_rate_hr
+    nat_usd = s3_nat_gb * 0.045
+    cross_reg_usd = cross_region_gb * 0.02
+    egress_usd = internet_egress_gb * 0.09
+    storage_usd = storage_gb * storage_rate_gb
+    total = compute_usd + nat_usd + cross_reg_usd + egress_usd + storage_usd
+    return {
+        "compute_usd": round(compute_usd, 2),
+        "network_egress_usd": round(nat_usd + cross_reg_usd + egress_usd, 2),
+        "storage_usd": round(storage_usd, 2),
+        "total_usd": round(total, 2),
+        "usd_per_million_rows": round(total / total_million_rows, 4),
+    }
+
+
+naive = finops_monthly_bill(
+    compute_hours=720,
+    compute_rate_hr=4.00,
+    s3_nat_gb=30_000,
+    cross_region_gb=25_000,
+    internet_egress_gb=15_000,
+    storage_gb=100_000,
+    storage_rate_gb=0.023,
+    total_million_rows=5_000,
+)
+hardened = finops_monthly_bill(
+    compute_hours=180,
+    compute_rate_hr=2.50,
+    s3_nat_gb=0,
+    cross_region_gb=0,
+    internet_egress_gb=750,
+    storage_gb=100_000,
+    storage_rate_gb=0.011,
+    total_million_rows=5_000,
+)
+
+print("Naive monthly bill:   ", naive)
+print("Hardened monthly bill:", hardened)
+pct_saved = 100.0 * (naive["total_usd"] - hardened["total_usd"]) / naive["total_usd"]
+print(f"Monthly savings: ${naive['total_usd'] - hardened['total_usd']:.2f} ({pct_saved:.1f}%)")
+```
+
+Python output:
+
+```text
+Naive monthly bill:    {'compute_usd': 2880.0, 'network_egress_usd': 3200.0, 'storage_usd': 2300.0, 'total_usd': 8380.0, 'usd_per_million_rows': 1.676}
+Hardened monthly bill: {'compute_usd': 450.0, 'network_egress_usd': 67.5, 'storage_usd': 1100.0, 'total_usd': 1617.5, 'usd_per_million_rows': 0.3235}
+Monthly savings: $6762.50 (80.7%)
+```
+
+Notice that **`$3,200` of the `$8,380` naive bill (`38.2%`) was pure avoidable network/egress waste**! Co-locating compute in the storage region, attaching an S3 Gateway Endpoint, aggregating BI extracts into Gold summaries, compacting cold storage tiers, and enabling auto-suspend cuts total spend by **`80.7%`** (`$1.676 -> $0.3235` per million rows) with zero loss of analytical capability.
+
+## Common mistakes
+
+- **Placing warehouse or Spark compute in a different region (or cloud) from the raw S3/GCS bucket:** Symptom: reading a `50 TB` bucket daily across regions silently adds `$1,000/day` in cross-region egress plus higher latency. Fix: provision compute clusters and analytical warehouses in the exact same cloud region as primary data buckets.
+- **Allowing BI tools or external SaaS connectors to pull unaggregated raw Bronze tables over the internet:** Symptom: syncing 100 million raw events hourly out to an external cloud racks up `$0.09/GB` internet egress bills. Fix: aggregate to compact Gold metrics inside the warehouse first, or run BI compute inside the same region.
+- **Omitting `maximum_bytes_billed` / `require_partition_filter` and `STATEMENT_TIMEOUT_IN_SECONDS`:** Symptom: one accidental cross-join or `SELECT *` on an unpruned 50 TB table burns an entire week's budget in 90 seconds. Fix: set query byte caps, mandatory partition filters on large facts, and resource monitor auto-suspend thresholds.
+- **Tracking only raw monthly total spend instead of tagged unit economics:** Symptom: leadership panics when total spend grows 20% during a 3x business traffic surge, or fails to spot a broken query when overall seasonal volume dips. Fix: pair mandatory `CostCenter`/`QUERY_TAG` attribution with cost-per-million-rows unit metrics.
+
+## Practice
+
+Analyze skewed slot compute spend, classify hot vs cold storage footprints, and model S3 storage/API bills in SQL and Python:
+
+- <a href={withBase('/problems/sql-138-github-compute-slot-skew-cost/')}>Quantify Compute Slot Skew Cost Across GitHub Actors</a>: uncover straggler slot multipliers wasting provisioned compute
+  dollars.
+- <a href={withBase('/problems/sql-137-wikimedia-hot-vs-cold-tier-bytes/')}>Classify Hot vs Cold Tier Storage Bytes on Wikimedia</a>: allocate active hot vs archival cold storage shares for FinOps
+  tiering.
+- <a href={withBase('/problems/py-59-s3-multipart-storage-cost-calculator/')}>Calculate S3 Multipart and Storage Tier Costs</a>: build accurate storage, API, KMS, and orphan upload cost models.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="infra-finops-egress-control"
+  questions={[
+    {
+      id: 'q1-egress-ladder',
+      prompt: 'Which data movement pattern carries the HIGHEST per-GB cloud network egress charge?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Private compute reading an S3 bucket in the same region through a Gateway VPC Endpoint.',
+          explanation: 'Same-region S3 traffic via a Gateway Endpoint costs $0.00/GB.',
+        },
+        {
+          label: 'B',
+          text: 'Exporting 50 TB of raw event rows out over the public internet to another cloud provider (~$0.05 to $0.09/GB).',
+          explanation: 'Internet and cross-cloud egress is the steepest network tariff tier; aggregate before exporting or co-locate compute.',
+        },
+        {
+          label: 'C',
+          text: 'Reading an in-memory DuckDB table inside a single container.',
+          explanation: 'Intra-node RAM access incurs zero network transfer cost.',
+        },
+        {
+          label: 'D',
+          text: 'Communicating between two containers in the same Availability Zone.',
+          explanation: 'Same-AZ internal VPC traffic is free ($0.00/GB).',
+        },
+      ],
+    },
+    {
+      id: 'q2-query-guardrails',
+      prompt: 'Which combination best stops an accidental unpartitioned SELECT * cross-join from burning thousands of dollars on a serverless SQL warehouse?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Changing all table column names to uppercase.',
+          explanation: 'Identifier casing has zero impact on scan volume.',
+        },
+        {
+          label: 'B',
+          text: 'Disabling SQL query history logs.',
+          explanation: 'Disabling logs hides spend rather than capping it.',
+        },
+        {
+          label: 'C',
+          text: 'Enforcing require_partition_filter = true on large tables alongside maximum_bytes_billed (or warehouse timeouts + Resource Monitors).',
+          explanation: 'Rejecting unpartitioned scans at compile time and bounding bytes billed/timeout stops runaway queries instantly.',
+        },
+        {
+          label: 'D',
+          text: 'Switching Parquet files to uncompressed JSON.',
+          explanation: 'Uncompressed JSON increases scanned bytes and costs dramatically.',
+        },
+      ],
+    },
+    {
+      id: 'q3-attribution-tags',
+      prompt: 'Why is enforcing Terraform default_tags and SQL QUERY_TAG critical for cloud FinOps?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Without consistent CostCenter/Pipeline/QUERY_TAG attribution, the majority of spend vanishes into an unallocated shared bucket with zero team accountability.',
+          explanation: 'Clear chargeback/showback mapping connects pipeline authors directly to cost optimization.',
+        },
+        {
+          label: 'B',
+          text: 'AWS automatically deletes untagged S3 buckets after 24 hours.',
+          explanation: 'Untagged buckets stay alive and bill indefinitely, just invisibly under unallocated spend.',
+        },
+        {
+          label: 'C',
+          text: 'Tags cut S3 Standard pricing in half automatically.',
+          explanation: 'Tags measure attribution rather than granting direct billing discounts.',
+        },
+        {
+          label: 'D',
+          text: 'QUERY_TAG disables cross-AZ shuffles.',
+          explanation: 'QUERY_TAG adds observability metadata to warehouse query logs.',
+        },
+      ],
+    },
+    {
+      id: 'q4-unit-economics',
+      prompt: 'Business order volume triples over Black Friday week, raising pipeline warehouse spend from $1,000 to $1,500. How does a FinOps unit-economics view interpret this?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'The pipeline became 50% less efficient.',
+          explanation: 'Raw total spend rose 1.5x while volume rose 3x, meaning efficiency actually improved!',
+        },
+        {
+          label: 'B',
+          text: 'Shut down all ingestion pipelines immediately.',
+          explanation: 'Healthy scaling requires evaluating cost relative to business volume.',
+        },
+        {
+          label: 'C',
+          text: 'Egress fees dropped to negative values.',
+          explanation: 'Network tariffs stay non-negative.',
+        },
+        {
+          label: 'D',
+          text: 'Cost per million rows dropped by 50% (improved sublinear scaling), indicating healthy platform efficiency rather than waste.',
+          explanation: 'Normalizing spend by rows processed or business events separates healthy growth from architectural waste.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (public internet / cross-cloud egress carries the highest per-GB tariff), 2-C (require_partition_filter plus
+    maximum_bytes_billed and timeouts prevent runaway scans), 3-A (mandatory resource and QUERY_TAG attribution prevents unallocated cost blind spots), 4-D (unit metrics like USD per million rows
+    distinguish healthy scale from waste).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'FinOps Foundation: Cloud FinOps Framework & Principles',
+      url: 'https://www.finops.org/framework/',
+      note: 'Industry standard practices for cloud cost allocation, showback/chargeback, and unit economics.',
+    },
+    {
+      title: 'AWS Architecture Blog: Overview of Data Transfer Costs',
+      url: 'https://aws.amazon.com/blogs/architecture/overview-of-data-transfer-costs-for-common-architectures/',
+      note: 'Detailed cost matrix across same-AZ, cross-AZ, cross-region, NAT Gateway, and internet egress.',
+    },
+    {
+      title: 'Google Cloud BigQuery: Control Costs with Maximum Bytes Billed & Partition Filters',
+      url: 'https://cloud.google.com/bigquery/docs/best-practices-costs',
+      note: 'Enforcing partition predicates, custom cost quotas, and clustering to curb serverless SQL spend.',
+    },
+  ]}
+/>

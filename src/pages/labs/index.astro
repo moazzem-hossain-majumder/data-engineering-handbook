@@ -4,15 +4,6 @@ import HandbookLayout from '../../layouts/HandbookLayout.astro';
 import { withBase } from '../../lib/paths';
 
 const labs = (await getCollection('labs')).sort((a, b) => a.data.labNumber - b.data.labNumber);
-
-const upcomingLabs = [
-  { number: 5, title: 'Kafka producer and consumer with windowed aggregation (Milestone 7)' },
-  {
-    number: 6,
-    title: 'Debezium Postgres CDC into an Iceberg or Delta lake folder (Milestone 7)',
-  },
-  { number: 7, title: 'Terraform S3 bucket and IAM role plan (Milestone 7)' },
-];
 ---
 
 <HandbookLayout title="Local Labs | Data Engineering Handbook">
@@ -56,19 +47,6 @@ const upcomingLabs = [
         </div>
       </section>
     )}
-
-    <section aria-label="Upcoming local labs">
-      <h2>Upcoming in Milestone 7</h2>
-      <ul>
-        {upcomingLabs
-          .filter((item) => !labs.some((l) => l.data.labNumber === item.number))
-          .map((item) => (
-            <li>
-              Lab {String(item.number).padStart(2, '0')}: {item.title}
-            </li>
-          ))}
-      </ul>
-    </section>
   </article>
 </HandbookLayout>
 

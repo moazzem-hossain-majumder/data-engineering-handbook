@@ -1,0 +1,164 @@
+---
+id: sql-133-telco-referential-and-domain-checks
+title: Telco Subscriber Domain Invariant Test Suite
+type: sql
+difficulty: beginner
+module: data-quality-and-testing
+tags:
+  - data-quality
+  - domain-validation
+  - data-contracts
+  - telco
+datasets:
+  - telco_customer_churn
+prompt: "Implement a six-rule domain validation suite over telco_customer_churn combined with UNION ALL. Evaluate these exact checks: 'null_total_charges' (total_charges IS NULL), 'zero_tenure_records' (tenure_months = 0), 'negative_charge_values' (monthly_charges < 0 OR COALESCE(total_charges, 0.0) < 0), 'no_internet_monthly_over_26' (internet_service = 'No' AND monthly_charges > 26.0), 'tenure_billing_drift_gt_300' (tenure_months > 0 AND ABS(total_charges - tenure_months * monthly_charges) > 300.0), and 'no_phone_and_no_internet' (NOT phone_service AND internet_service = 'No'). Return check_name, rows_checked (COUNT(*)), failed_rows, pass_rate_pct (ROUND(100.0 * (COUNT(*) - failed_rows) / COUNT(*), 2)), and check_status ('PASS' when failed_rows = 0 else 'FAIL'), ordered by failed_rows DESC, check_name ASC."
+starterCode: |
+  SELECT
+    'null_total_charges' AS check_name,
+    COUNT(*) AS rows_checked,
+    COUNT(*) FILTER (WHERE total_charges IS NULL) AS failed_rows
+  FROM telco_customer_churn
+  -- Add pass_rate_pct, check_status, and UNION ALL all remaining five domain rules
+  ORDER BY failed_rows DESC, check_name ASC;
+hints:
+  - 'Compute each rule inside its own SELECT branch over telco_customer_churn using COUNT(*) FILTER (WHERE <failure_predicate>) AS failed_rows, or pre-aggregate in a single scan and unpivot.'
+  - 'Remember to guard total_charges with COALESCE or tenure_months > 0 so NULL total_charges rows do not silently trigger arithmetic comparisons.'
+  - 'Wrap the combined branches in a CTE or subquery and order by failed_rows DESC, check_name ASC.'
+expectedQuery: |
+  WITH checks AS (
+    SELECT
+      'null_total_charges' AS check_name,
+      COUNT(*) AS rows_checked,
+      COUNT(*) FILTER (WHERE total_charges IS NULL) AS failed_rows
+    FROM telco_customer_churn
+    UNION ALL
+    SELECT
+      'zero_tenure_records' AS check_name,
+      COUNT(*) AS rows_checked,
+      COUNT(*) FILTER (WHERE tenure_months = 0) AS failed_rows
+    FROM telco_customer_churn
+    UNION ALL
+    SELECT
+      'negative_charge_values' AS check_name,
+      COUNT(*) AS rows_checked,
+      COUNT(*) FILTER (
+        WHERE monthly_charges < 0
+          OR COALESCE(total_charges, 0.0) < 0
+      ) AS failed_rows
+    FROM telco_customer_churn
+    UNION ALL
+    SELECT
+      'no_internet_monthly_over_26' AS check_name,
+      COUNT(*) AS rows_checked,
+      COUNT(*) FILTER (
+        WHERE internet_service = 'No'
+          AND monthly_charges > 26.0
+      ) AS failed_rows
+    FROM telco_customer_churn
+    UNION ALL
+    SELECT
+      'tenure_billing_drift_gt_300' AS check_name,
+      COUNT(*) AS rows_checked,
+      COUNT(*) FILTER (
+        WHERE tenure_months > 0
+          AND ABS(total_charges - tenure_months * monthly_charges) > 300.0
+      ) AS failed_rows
+    FROM telco_customer_churn
+    UNION ALL
+    SELECT
+      'no_phone_and_no_internet' AS check_name,
+      COUNT(*) AS rows_checked,
+      COUNT(*) FILTER (
+        WHERE NOT phone_service
+          AND internet_service = 'No'
+      ) AS failed_rows
+    FROM telco_customer_churn
+  )
+  SELECT
+    check_name,
+    rows_checked,
+    failed_rows,
+    ROUND(100.0 * (rows_checked - failed_rows) / rows_checked, 2) AS pass_rate_pct,
+    CASE
+      WHEN failed_rows = 0 THEN 'PASS'
+      ELSE 'FAIL'
+    END AS check_status
+  FROM checks
+  ORDER BY failed_rows DESC, check_name ASC;
+orderByMatters: true
+solution: |
+  WITH checks AS (
+    SELECT
+      'null_total_charges' AS check_name,
+      COUNT(*) AS rows_checked,
+      COUNT(*) FILTER (WHERE total_charges IS NULL) AS failed_rows
+    FROM telco_customer_churn
+    UNION ALL
+    SELECT
+      'zero_tenure_records' AS check_name,
+      COUNT(*) AS rows_checked,
+      COUNT(*) FILTER (WHERE tenure_months = 0) AS failed_rows
+    FROM telco_customer_churn
+    UNION ALL
+    SELECT
+      'negative_charge_values' AS check_name,
+      COUNT(*) AS rows_checked,
+      COUNT(*) FILTER (
+        WHERE monthly_charges < 0
+          OR COALESCE(total_charges, 0.0) < 0
+      ) AS failed_rows
+    FROM telco_customer_churn
+    UNION ALL
+    SELECT
+      'no_internet_monthly_over_26' AS check_name,
+      COUNT(*) AS rows_checked,
+      COUNT(*) FILTER (
+        WHERE internet_service = 'No'
+          AND monthly_charges > 26.0
+      ) AS failed_rows
+    FROM telco_customer_churn
+    UNION ALL
+    SELECT
+      'tenure_billing_drift_gt_300' AS check_name,
+      COUNT(*) AS rows_checked,
+      COUNT(*) FILTER (
+        WHERE tenure_months > 0
+          AND ABS(total_charges - tenure_months * monthly_charges) > 300.0
+      ) AS failed_rows
+    FROM telco_customer_churn
+    UNION ALL
+    SELECT
+      'no_phone_and_no_internet' AS check_name,
+      COUNT(*) AS rows_checked,
+      COUNT(*) FILTER (
+        WHERE NOT phone_service
+          AND internet_service = 'No'
+      ) AS failed_rows
+    FROM telco_customer_churn
+  )
+  SELECT
+    check_name,
+    rows_checked,
+    failed_rows,
+    ROUND(100.0 * (rows_checked - failed_rows) / rows_checked, 2) AS pass_rate_pct,
+    CASE
+      WHEN failed_rows = 0 THEN 'PASS'
+      ELSE 'FAIL'
+    END AS check_status
+  FROM checks
+  ORDER BY failed_rows DESC, check_name ASC;
+explanation: Consolidating cross-column contract checks into a structured test summary table reveals both clean invariants and subtle billing anomalies such as zero-tenure NULL total charges or plan-price drift.
+---
+
+Automated data contract suites (such as SodaCL or Great Expectations SQL checks) output a uniform assertion table recording each check name, row count, failure count, pass rate, and status.
+
+Run these six domain rules across `telco_customer_churn` using `UNION ALL`:
+
+1. `null_total_charges`: `total_charges IS NULL`
+2. `zero_tenure_records`: `tenure_months = 0`
+3. `negative_charge_values`: `monthly_charges < 0 OR COALESCE(total_charges, 0.0) < 0`
+4. `no_internet_monthly_over_26`: `internet_service = 'No' AND monthly_charges > 26.0`
+5. `tenure_billing_drift_gt_300`: `tenure_months > 0 AND ABS(total_charges - tenure_months * monthly_charges) > 300.0`
+6. `no_phone_and_no_internet`: `NOT phone_service AND internet_service = 'No'`
+
+Return `check_name`, `rows_checked`, `failed_rows`, `pass_rate_pct`, and `check_status` (`'PASS'` or `'FAIL'`), ordered by `failed_rows DESC, check_name ASC`.

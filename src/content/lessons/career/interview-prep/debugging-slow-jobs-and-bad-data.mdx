@@ -1,0 +1,271 @@
+---
+title: Debugging Slow Jobs and Bad Data
+description: Diagnose Spark shuffle spills, small-file explosions, join fan-out, and silent data corruption systematically during live troubleshooting interviews.
+track: career
+module: interview-prep
+moduleNumber: 20
+order: 5
+difficulty: intermediate
+estimatedMinutes: 25
+prerequisites:
+  - spark-internals-shuffle-and-skew
+  - data-contracts-and-slas
+tags:
+  - interview-prep
+  - debugging
+  - spark-skew
+  - data-quality
+  - troubleshooting
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Staff and senior data engineering interviews increasingly replace toy puzzles with live incident triage: "Our nightly Spark job usually finishes in 12 minutes, but tonight it has been stuck at 99% for three hours", or "Finance says daily revenue jumped 40% overnight even though order count stayed flat". Guessing blindly ("throw more memory at the executors") signals weak production intuition. Interviewers look for a methodical diagnostic funnel that separates compute bottlenecks (skew, spill, small files, broadcast OOM) from semantic data defects (null join keys, un-deduplicated CDC replays, timezone boundary shifts) using observable telemetry first.
+
+## Core idea
+
+Separate every production debugging prompt into two parallel diagnostic trees: **Slow Job Triage** and **Bad Data Triage**.
+
+1. **Slow Job Triage (Latency and OOMs):**
+   - **99% stuck stage (`199/200` tasks done):** Classic **data skew** or a single massive `gzip` unsplittable file. Inspect task max vs median shuffle read bytes and duration. Fix null-key skew by filtering or separating nulls before joining; fix non-null hot keys via **key salting** (broadcasting the small side or replicating it across `S` salt buckets) or Spark AQE skew join handling.
+   - **High disk spill and GC pause time:** Shuffle partitions are too large or `spark.sql.shuffle.partitions` is left at `200` on multi-terabyte joins. Increase partition parallelism, prune unused columns before the shuffle, and switch bloated Python UDFs to native vectorized SQL expressions.
+   - **Slow task startup / S3 throttling before compute:** **Small-file problem** (`500,000` files of `50 KB` each). Listing and opening Parquet footers dominates runtime. Fix by compacting upstream partitions (`128-256 MB` targets) or enabling Iceberg/Delta metadata indexing.
+2. **Bad Data Triage (Wrong Numbers):**
+   - **Sudden revenue/row spike with stable source count:** Check **duplicate primary keys** from non-idempotent retries or **many-to-many join fan-out** (`NULL` or empty string keys matching across both sides, or joining un-aggregated child tables).
+   - **Sudden drop with zero job errors:** Check **silent filter mismatches** (upstream enum case change, UTC vs local timezone midnight cutoff, or late-arriving partitions missed by a rigid schedule).
+
+```mermaid
+flowchart TD
+  Symptom["Incident Alert"] --> Kind{"Slow Job or Bad Data?"}
+  Kind -->|"Slow / Stuck 99%"| Skew["Check Task Max vs Median & Spill"]
+  Kind -->|"Slow Before Compute"| Files["Check Input File Count & Sizes"]
+  Kind -->|"Inflated Numbers"| Fanout["Check Duplicate Keys & Null Join Explosion"]
+  Kind -->|"Missing / Low Numbers"| Filters["Check Enum Drift, Timezones & Late Partitions"]
+```
+
+**Always preserve evidence before mutating state:** In an interview, explicitly state that you snapshot the failing input partition or dead-letter bad records into quarantine first, stop downstream publishing (circuit breaker), diagnose root cause on immutable inputs, and only then run an idempotent backfill.
+
+## Worked example
+
+In a troubleshooting interview, you often back up hypotheses with fast diagnostic queries against raw files or tables. First, measure key skew in `github_events` using DuckDB to see how a naive `GROUP BY` or join on `repo_name` concentrates records onto a single partition:
+
+```sql
+WITH repo_counts AS (
+  SELECT
+    repo_name,
+    COUNT(*) AS event_cnt
+  FROM github_events
+  GROUP BY repo_name
+)
+SELECT
+  COUNT(*) AS distinct_repos,
+  SUM(event_cnt) AS total_events,
+  MAX(event_cnt) AS hottest_repo_events,
+  ROUND(AVG(event_cnt), 2) AS avg_events_per_repo,
+  ROUND(MAX(event_cnt) / AVG(event_cnt), 1) AS max_to_avg_skew_ratio
+FROM repo_counts;
+```
+
+DuckDB output:
+
+```text
+distinct_repos | total_events | hottest_repo_events | avg_events_per_repo | max_to_avg_skew_ratio
+---------------+--------------+---------------------+---------------------+----------------------
+         12173 |      20000.0 |                 223 |                1.64 |                 135.7
+```
+
+Even in a 20,000-row sample, the hottest repository carries `135.7x` the average event count per key. At 100 million rows, a `135x` skew ratio leaves 199 Spark tasks idle while one executor spills gigabytes to disk.
+
+Second, inspect `nyc_yellow_taxi` joined to `nyc_taxi_zones` for both structural orphan foreign keys and silent semantic unknowns that pass `INNER JOIN` checks yet still corrupt borough reporting:
+
+```sql
+SELECT
+  COUNT(*) AS total_trips,
+  COUNT(*) FILTER (WHERE pu.location_id IS NULL) AS orphan_pu_keys,
+  COUNT(*) FILTER (WHERE do_z.location_id IS NULL) AS orphan_do_keys,
+  COUNT(*) FILTER (WHERE pu.borough IN ('Unknown', 'N/A')) AS unknown_pu_boroughs
+FROM nyc_yellow_taxi t
+LEFT JOIN nyc_taxi_zones pu
+  ON pu.location_id = t.pu_location_id
+LEFT JOIN nyc_taxi_zones do_z
+  ON do_z.location_id = t.do_location_id;
+```
+
+DuckDB output:
+
+```text
+total_trips | orphan_pu_keys | orphan_do_keys | unknown_pu_boroughs
+------------+----------------+----------------+--------------------
+      39478 |              0 |              0 |                165
+```
+
+Notice the diagnostic nuance: `orphan_pu_keys = 0` proves referential integrity passes, yet `165` trips resolve to `'Unknown'` or `'N/A'` pickup boroughs. In an interview, spotting both structural orphans and valid-but-sentinel foreign keys demonstrates senior data debugging rigor.
+
+## Common mistakes
+
+- **Scaling cluster size before reading the stage metrics:** Symptom: doubling executor count leaves a `199/200` skewed stage running just as slowly while doubling the cloud bill. Fix: check max vs median task duration and shuffle spill first; salt skewed keys or enable broadcast joins.
+- **Fixing duplicate rows in dashboards with `SELECT DISTINCT`:** Symptom: query latency climbs across every BI workbook while underlying fact tables remain double-counted. Fix: trace the duplicate back to un-deduplicated CDC envelopes, missing `MERGE` keys, or Cartesian join fan-out and fix the upstream table grain.
+- **Overlooking `NULL` or sentinel values during join debugging:** Symptom: two tables with default `user_id = -1` or empty strings join cleanly on non-null checks yet explode row counts quadratically. Fix: profile top-5 most frequent join keys in both tables before running the join.
+- **Re-running failed backfills blindly without idempotent partition overwrites:** Symptom: partial retry runs append duplicate chunks on top of yesterday's failure. Fix: use atomic `INSERT OVERWRITE` / `replaceWhere` partition replacements or `MERGE` keys, and coalesce fragmented backfill intervals beforehand.
+
+## Practice
+
+Apply debugging instincts to real CDC deduplication edge cases, backfill window recovery, and automated distribution drift checks:
+
+- <a href={withBase('/labs/06-debezium-postgres-cdc-lake/')}>Lab 06: Debezium Postgres CDC into Delta Lake</a>: collapse duplicate `(lsn, ts_ms)` CDC envelopes, handle `None` tombstones, and verify
+  idempotent merges.
+- <a href={withBase('/problems/py-68-interview-merge-overlapping-backfill-windows/')}>Merge Overlapping and Adjacent Backfill Windows</a>: coalesce fragmented recovery intervals before triggering
+  expensive re-runs.
+- <a href={withBase('/problems/py-58-distribution-psi-drift-detector/')}>Measure Distribution Drift with Population Stability Index (PSI)</a>: catch silent category and numeric distribution shifts
+  automatically before bad batches publish.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="interview-debugging-slow-bad"
+  questions={[
+    {
+      id: 'q1-99pct-stuck',
+      prompt: 'A Spark join stage completes 199 out of 200 tasks in 40 seconds while task 200 runs for 90 minutes and spills 80 GB to disk. What is the primary cause?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'The driver needs more local disk space.',
+          explanation: 'Executor shuffle spill in a single task points to partition data skew, not driver disk.',
+        },
+        {
+          label: 'B',
+          text: 'Severe join-key skew (such as a hot customer_id, NULL, or sentinel -1) routed most records to one reducer partition.',
+          explanation: 'Hash partitioning assigns identical keys to one task, creating a classic straggler.',
+        },
+        {
+          label: 'C',
+          text: 'Parquet dictionary encoding failed.',
+          explanation: 'Encoding slows scans uniformly rather than stalling a single shuffle task.',
+        },
+        {
+          label: 'D',
+          text: 'Adding 100 more executors will automatically split task 200.',
+          explanation: 'A single hash bucket cannot be split across executors without salting or AQE skew splitting.',
+        },
+      ],
+    },
+    {
+      id: 'q2-small-files',
+      prompt: 'A job reading only 2 GB of Parquet data spends 18 minutes in metadata listing before starting compute tasks. What happened?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Severe small-file fragmentation (tens of thousands of tiny kilobyte files) inflated object-store LIST and footer GET latency.',
+          explanation: 'Object storage metadata operations scale with file count rather than total gigabytes.',
+        },
+        {
+          label: 'B',
+          text: 'Zstd decompression uses too much CPU.',
+          explanation: 'Zstd decompresses 2 GB in seconds once files are opened.',
+        },
+        {
+          label: 'C',
+          text: 'The SQL query used COUNT(*) instead of COUNT(1).',
+          explanation: 'Modern engines optimize COUNT(*) and COUNT(1) identically.',
+        },
+        {
+          label: 'D',
+          text: 'Broadcast join threshold was set too high.',
+          explanation: 'Broadcast thresholds affect join execution after files are already planned.',
+        },
+      ],
+    },
+    {
+      id: 'q3-silent-spike',
+      prompt: 'Daily revenue doubled overnight while source order_count stayed unchanged and every pipeline task exited 0. What should you inspect first?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Upgrade the warehouse cluster size.',
+          explanation: 'Compute sizing does not explain duplicated metric values.',
+        },
+        {
+          label: 'B',
+          text: 'Change FLOAT columns to VARCHAR.',
+          explanation: 'Changing numeric columns to text breaks aggregations.',
+        },
+        {
+          label: 'C',
+          text: 'Check for primary-key duplicates from an un-deduplicated retry/CDC stream or a many-to-many join fan-out on a child table.',
+          explanation: 'Row multiplication from joins or non-idempotent appends inflates sums while jobs remain green.',
+        },
+        {
+          label: 'D',
+          text: 'Switch S3 lifecycle tiering to Glacier.',
+          explanation: 'Storage tiering changes retrieval cost, not SQL metric math.',
+        },
+      ],
+    },
+    {
+      id: 'q4-sentinel-nulls',
+      prompt: 'Why can a query pass an INNER JOIN foreign-key check (zero orphans) yet still distort regional metrics?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'INNER JOIN automatically drops rows with revenue > 0.',
+          explanation: 'INNER JOIN matches keys cleanly regardless of measure amounts.',
+        },
+        {
+          label: 'B',
+          text: 'DuckDB ignores WHERE clauses after joins.',
+          explanation: 'SQL engines evaluate WHERE filters accurately on joined outputs.',
+        },
+        {
+          label: 'C',
+          text: 'Parquet stores strings as integers.',
+          explanation: 'Schema types remain faithful to declared column definitions.',
+        },
+        {
+          label: 'D',
+          text: 'Lookup tables often contain valid sentinel keys (such as location_id = 264 -> Unknown) that pass FK joins while masking upstream missing metadata.',
+          explanation: 'Monitoring sentinel percentages catches semantic degradation that referential checks miss.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (hot-key skew on one reducer), 2-A (small-file metadata amplification), 3-C (duplicate keys or join fan-out), 4-D
+    (sentinel lookup keys mask missing metadata).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Apache Spark Adaptive Query Execution (AQE)',
+      url: 'https://spark.apache.org/docs/latest/sql-performance-tuning.html#adaptive-query-execution',
+      note: 'How Spark dynamically coalesces partitions and splits skewed shuffle partitions at runtime.',
+    },
+    {
+      title: 'Databricks: Skew Join Optimization and Key Salting',
+      url: 'https://docs.databricks.com/en/optimizations/skew-join.html',
+      note: 'Diagnosing straggler tasks in Spark UI and breaking skewed keys across workers.',
+    },
+    {
+      title: 'Monte Carlo: Data Incident Triage & Root Cause Analysis',
+      url: 'https://www.montecarlodata.com/blog-data-observability/',
+      note: 'Separating freshness, volume, schema, and distribution failures during production outages.',
+    },
+  ]}
+/>

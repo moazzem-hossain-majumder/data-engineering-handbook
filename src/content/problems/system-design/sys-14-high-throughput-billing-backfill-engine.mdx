@@ -1,0 +1,58 @@
+---
+id: sys-14-high-throughput-billing-backfill-engine
+title: Petabyte-Scale Historical Billing Reprocessing and Backfill Engine
+type: system-design
+difficulty: advanced
+module: data-engineering-system-design
+tags:
+  - backfill
+  - reprocessing
+  - iceberg-branching
+  - spark
+  - data-quality
+prompt: 'Design an automated, zero-downtime backfill engine capable of reprocessing 18 months of historical usage and pricing data (1.2 PB compressed Parquet, 3 trillion events) within 24 hours after a pricing-rule bug fix without disrupting live production SLAs or duplicating customer charges.'
+starterCode: |
+  1. Back-of-envelope sizing (1.2 PB read/shuffle/write throughput to finish in <24h):
+     - ...
+  2. Live-vs-backfill isolation (compute, Kafka, Iceberg branching/WAP):
+     - ...
+  3. Partitioned DAG sharding, spot-instance resilience & progress checkpointing:
+     - ...
+  4. Diff validation, delta credit/debit emission & atomic cutover:
+     - ...
+hints:
+  - '1.2 PB in 24 hours = 14 GB/sec sustained read + transform throughput! Run backfill on an isolated ephemeral Spark/Trino spot cluster reading S3 Iceberg snapshots so production streaming/BI warehouses never feel CPU contention.'
+  - 'Use Iceberg Write-Audit-Publish (WAP) branching: write all reprocessed months into an isolated Iceberg branch (backfill_fix_v2), run automated row-count and dollar-diff checks against main, and fast-forward or emit net delta memos.'
+  - 'Never run a single 24-hour Spark job over 18 months at once; shard into 540 independent daily partition tasks with idempotent overwrite/replace-partition semantics so spot preemptions lose minutes, not hours.'
+solution: |
+  1. Back-of-Envelope Sizing:
+     - Input Volume: 18 months (548 days) * ~2.2 TB/day compressed Iceberg Parquet = ~1.2 PB total (~3 trillion events).
+     - Target Speed (<24h wall time, aiming for 12h target with 12h buffer): 1.2 PB / 43,200 sec = ~28 GB/sec sustained Parquet scan throughput.
+     - Compute Sizing: At ~150 MB/sec per vCPU across columnar ZSTD decompression + pricing join, 28 GB/sec requires ~200-250 concurrent worker nodes (e.g., 250x r6id.4xlarge / 4,000 vCPUs on AWS Spot with on-demand fallback) partitioned into 548 daily Spark runs (max 40 concurrent daily jobs).
+
+  2. Production Isolation & Iceberg WAP Branching:
+     - Isolated Compute & Storage Branch: Backfill clusters spin up in a separate Spark compute queue with dedicated S3 request prefixes/rate limits, leaving live Flink streaming and production BI warehouses untouched.
+     - Write-Audit-Publish (WAP): Before starting, the orchestrator creates an Iceberg branch `backfill_pricing_fix_2026` from `main`. Every daily Spark task executes `INSERT OVERWRITE` / `replacePartitions` on its target `day` inside the isolated branch, so production queries on `main` never see half-backfilled inconsistencies.
+
+  3. Sharded Orchestration, Skew Mitigation & Spot Resilience:
+     - Airflow/Dagster generates a dynamic task-mapped DAG of 548 daily partition tasks (1 day = ~2.2 TB, finishing in ~15-20 minutes per 80-vCPU sub-cluster).
+     - If a Spot interruption kills a worker, only that single day's task retries idempotently. S3 Express / local NVMe shuffle and adaptive query execution (AQE) skew-join splitting prevent whale-tenant days from hanging reducers.
+     - Prioritization: Days are scheduled newest-first (`T-1` back to `T-548`) so current-month invoicing gets fixed within the first hour.
+
+  4. Automated Diff Validation & Non-Destructive Delta Cutover:
+     - Once all 548 days complete on branch `backfill_pricing_fix_2026`, an automated audit step computes per-tenant monthly totals comparing `backfill_pricing_fix_2026` vs `main`, verifying zero missing partitions, exact event counts, and expected variance bounds.
+     - Because historical customer invoices already settled, the engine does NOT re-trigger raw charge APIs; instead it writes exact `(new_amount - billed_amount)` delta adjustment records to `billing_adjustments` (with deterministic `backfill_run_id:tenant_id:month` idempotency keys) and fast-forwards Iceberg `main` atomically to publish corrected analytical history.
+tradeoffs:
+  - 'Splitting an 18-month backfill into 548 independent daily partition tasks on Spot instances slashes compute cost by ~65% and bounds failure blast radius to 15 minutes, assuming pricing rules do not require cross-month stateful windows (or require loading a small prior-month carry-over state).'
+  - 'Using Iceberg WAP branching guarantees production readers never observe partial backfill states during the 12-hour run, at the cost of temporarily holding ~1.2 PB of duplicate rewritten Parquet blocks until old snapshots expire.'
+  - 'Scheduling backfill partitions newest-first prioritizes active billing cycle accuracy while historical analytical cohorts catch up asynchronously.'
+explanation: 'Petabyte backfills become disasters when run as monolithic jobs against live production tables. Sharding by day on isolated Spot clusters, writing into an Iceberg WAP branch, auditing full diffs before cutover, and emitting idempotent delta adjustments keeps both production SLAs and customer invoices safe.'
+---
+
+A pricing calculation bug affected a usage-based billing pipeline for the past 18 months, miscalculating tiered volume discounts across 1.2 PB of compressed Parquet (3 trillion events). Finance needs all 18 months reprocessed within 24 hours so customer credit/debit memos can be issued accurately.
+
+Design a petabyte-scale backfill engine that:
+
+- Finishes reprocessing 1.2 PB inside a 24-hour SLA without impacting live streaming ingestion or BI dashboards.
+- Survives cloud Spot instance preemptions without restarting multi-hour jobs from scratch.
+- Validates corrected totals before atomically exposing results and prevents duplicate billing charges.

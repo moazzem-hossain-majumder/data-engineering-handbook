@@ -1,0 +1,155 @@
+---
+id: mod-20-offline-online-feature-store-schema
+title: Offline and Online Feature Store Schema with Point-in-Time Joins
+type: modeling
+difficulty: advanced
+module: serving-and-analytics-engineering
+tags:
+  - feature-store
+  - point-in-time
+  - ml-ops
+  - online-serving
+  - skew-prevention
+datasets:
+  - retail_customers
+  - retail_orders
+prompt: 'Design an offline historical feature store schema and an online low-latency serving table for customer churn and purchase propensity models using retail_customers and retail_orders, preventing future data leakage via point-in-time ASOF joins.'
+starterCode: |
+  -- 1. Feature metadata registry & entity definitions:
+  CREATE TABLE feature_registry (
+    ...
+  );
+
+  -- 2. Offline append-only feature snapshot log (training & backfill source):
+  CREATE TABLE offline_customer_features (
+    ...
+  );
+
+  -- 3. Online latest-value serving table (synced to Redis/DynamoDB for <10ms lookup):
+  CREATE TABLE online_customer_features (
+    ...
+  );
+
+  -- 4. Training label events + point-in-time ASOF join & skew audit query:
+hints:
+  - 'Store offline features as an append-only event-time log keyed by (customer_id, feature_timestamp) with an explicit created_at ingestion timestamp to model arrival delay.'
+  - 'Join training labels (entity_id, label_timestamp) to offline_customer_features using a point-in-time lookup where feature_timestamp <= label_timestamp and within the feature TTL window, picking the latest valid row per label event.'
+  - 'Maintain a single transformation definition in feature_registry that feeds both the offline Iceberg/Parquet table and the online key-value table (keyed strictly by customer_id) to prevent training-serving skew.'
+solution: |
+  -- Feature Registry: single source of truth for feature definitions, TTLs, and owners
+  CREATE TABLE feature_registry (
+    feature_view_name VARCHAR(100) NOT NULL,
+    feature_name VARCHAR(100) NOT NULL,
+    entity_name VARCHAR(64) NOT NULL,
+    data_type VARCHAR(32) NOT NULL,
+    ttl_hours INTEGER NOT NULL CHECK (ttl_hours > 0),
+    transformation_sql_hash CHAR(64) NOT NULL,
+    online_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    owner_team VARCHAR(64) NOT NULL,
+    PRIMARY KEY (feature_view_name, feature_name)
+  );
+
+  -- Offline Feature Table (Grain: 1 row per customer_id per feature_timestamp snapshot)
+  -- Stored in Iceberg/Parquet partitioned by DATE(feature_timestamp) for training set generation
+  CREATE TABLE offline_customer_features (
+    customer_id VARCHAR(64) NOT NULL,
+    feature_timestamp TIMESTAMP NOT NULL,
+    created_at TIMESTAMP NOT NULL,
+    orders_30d INTEGER NOT NULL CHECK (orders_30d >= 0),
+    spend_90d NUMERIC(12, 2) NOT NULL CHECK (spend_90d >= 0),
+    days_since_last_order INTEGER CHECK (days_since_last_order >= 0),
+    avg_basket_size_90d NUMERIC(10, 2) NOT NULL DEFAULT 0,
+    feature_version VARCHAR(16) NOT NULL,
+    PRIMARY KEY (customer_id, feature_timestamp, feature_version)
+  );
+
+  -- Online Feature Serving Table (Grain: 1 row per customer_id; mirrors Redis/DynamoDB key-value state)
+  -- Updated via streaming sink or micro-batch upsert only when incoming feature_timestamp >= stored feature_timestamp
+  CREATE TABLE online_customer_features (
+    customer_id VARCHAR(64) PRIMARY KEY,
+    feature_timestamp TIMESTAMP NOT NULL,
+    orders_30d INTEGER NOT NULL CHECK (orders_30d >= 0),
+    spend_90d NUMERIC(12, 2) NOT NULL CHECK (spend_90d >= 0),
+    days_since_last_order INTEGER CHECK (days_since_last_order >= 0),
+    avg_basket_size_90d NUMERIC(10, 2) NOT NULL DEFAULT 0,
+    feature_version VARCHAR(16) NOT NULL,
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
+
+  -- Training Spine / Observation Labels (Grain: 1 row per prediction observation event)
+  CREATE TABLE ml_training_labels (
+    observation_id VARCHAR(64) PRIMARY KEY,
+    customer_id VARCHAR(64) NOT NULL,
+    label_timestamp TIMESTAMP NOT NULL,
+    churned_within_30d SMALLINT NOT NULL CHECK (churned_within_30d IN (0, 1))
+  );
+
+  -- Verification Query 1: Point-in-Time (ASOF) Training Dataset Generation without Future Leakage
+  -- Enforces feature_timestamp <= label_timestamp and respects a 7-day (168h) feature freshness TTL
+  WITH ranked_features AS (
+    SELECT
+      lbl.observation_id,
+      lbl.customer_id,
+      lbl.label_timestamp,
+      lbl.churned_within_30d,
+      feat.feature_timestamp,
+      feat.orders_30d,
+      feat.spend_90d,
+      feat.days_since_last_order,
+      feat.avg_basket_size_90d,
+      ROW_NUMBER() OVER (
+        PARTITION BY lbl.observation_id
+        ORDER BY feat.feature_timestamp DESC, feat.created_at DESC
+      ) AS rn
+    FROM ml_training_labels lbl
+    LEFT JOIN offline_customer_features feat
+      ON lbl.customer_id = feat.customer_id
+     AND feat.feature_version = 'v2'
+     AND feat.feature_timestamp <= lbl.label_timestamp
+     AND feat.feature_timestamp >= lbl.label_timestamp - INTERVAL '168 hours'
+  )
+  SELECT
+    observation_id,
+    customer_id,
+    label_timestamp,
+    churned_within_30d,
+    feature_timestamp,
+    COALESCE(orders_30d, 0) AS orders_30d,
+    COALESCE(spend_90d, 0.00) AS spend_90d,
+    days_since_last_order,
+    COALESCE(avg_basket_size_90d, 0.00) AS avg_basket_size_90d
+  FROM ranked_features
+  WHERE rn = 1;
+
+  -- Verification Query 2: Online vs Offline Parity & Freshness Skew Audit
+  WITH latest_offline AS (
+    SELECT DISTINCT ON (customer_id)
+      customer_id,
+      feature_timestamp AS offline_ts,
+      spend_90d AS offline_spend_90d,
+      orders_30d AS offline_orders_30d
+    FROM offline_customer_features
+    WHERE feature_version = 'v2'
+    ORDER BY customer_id, feature_timestamp DESC
+  )
+  SELECT
+    COUNT(*) AS compared_customers,
+    COUNT(*) FILTER (
+      WHERE ABS(COALESCE(o.spend_90d, 0) - COALESCE(f.offline_spend_90d, 0)) > 0.01
+         OR COALESCE(o.orders_30d, -1) <> COALESCE(f.offline_orders_30d, -1)
+    ) AS value_mismatch_count,
+    COUNT(*) FILTER (WHERE o.feature_timestamp < f.offline_ts) AS stale_online_count
+  FROM latest_offline f
+  LEFT JOIN online_customer_features o
+    ON f.customer_id = o.customer_id;
+rubric:
+  - 'Separates the append-only offline_customer_features history table (keyed by customer_id, feature_timestamp, feature_version) from the single-row-per-entity online_customer_features lookup table.'
+  - 'Tracks feature definitions, TTLs, and transformation hashes in feature_registry to enforce training-serving consistency.'
+  - 'Implements point-in-time ASOF join logic (feature_timestamp <= label_timestamp within TTL) using window ranking to eliminate target leakage.'
+  - 'Provides an online-versus-offline parity audit query comparing latest offline values against materialized online state.'
+explanation: 'Training a churn model on current customer aggregates leaks future purchases into historical labels. Separating an append-only offline snapshot log from a latest-value online table, joined via point-in-time ASOF semantics within a bounded TTL, prevents leakage while guaranteeing online serving matches offline training computations.'
+---
+
+Your ML team built a customer churn classifier using `retail_customers` and `retail_orders`, achieving 0.94 AUC in offline validation but dropping to 0.61 AUC in production. Post-mortem inspection showed that the training query joined historical churn labels to today's cumulative `spend_90d` table (future leakage), and the online API computed `orders_30d` with a different timezone boundary than the batch Spark job (training-serving skew).
+
+Design the feature registry, offline historical feature table, and online serving schema, then write the point-in-time ASOF training query and an online-offline parity audit check.

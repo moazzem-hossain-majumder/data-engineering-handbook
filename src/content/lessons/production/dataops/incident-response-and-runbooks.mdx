@@ -1,0 +1,325 @@
+---
+title: Incident Response and Runbooks
+description: Handle data outages cleanly with severity classification, containment, linkable runbooks, deterministic recovery via time travel or bounded backfills, and blameless postmortems.
+track: production
+module: dataops
+moduleNumber: 16
+order: 6
+difficulty: advanced
+estimatedMinutes: 25
+prerequisites:
+  - observability-logs-metrics-traces
+  - metadata-catalogs-datahub-and-openmetadata
+tags:
+  - incident-response
+  - runbooks
+  - postmortems
+  - sev-levels
+  - on-call
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+At 06:45 AM, an SLO freshness alert fires because `mart.daily_revenue` dropped by 57% in the latest monthly partition while three BI dashboards and a customer billing sync sit scheduled to run at 07:00 AM. Without a clear incident response protocol, the on-call engineer panics, kicks off an ad-hoc manual SQL script that accidentally duplicates 10 days of orders, forgets to warn Finance before the billing sync fires, and fixes the symptom without adding a CI check. Structured **incident response** and concrete **runbooks** slash recovery time (**MTTR**) and prevent small data bugs from becoming customer-facing disasters.
+
+## Core idea
+
+Data incidents differ from web outages: instead of returning HTTP `500`, broken pipelines often publish silent partial drops, stale snapshots, or duplicated joins. Effective response follows four disciplined phases:
+
+1. **Detect and Classify Severity (`SEV-1` to `SEV-3`):**
+   - **SEV-1 (Critical):** Tier-1 executive/customer billing data corrupted or missing past SLA, PII exposure, or reverse-ETL sending wrong customer notices. Immediate page, incident channel opened (`#inc-2026-1202-orders`), 15-minute status cadence.
+   - **SEV-2 (Major):** Tier-1 freshness delayed without data corruption, or Tier-2 internal mart broken. Work-hours escalation, targeted stakeholder notice.
+   - **SEV-3 (Minor):** Non-critical experimental dataset failed or single non-blocking test warning. Tracked via normal ticket queue.
+2. **Contain Before Fixing (Stop the Bleeding):**
+   - Before debugging SQL for 45 minutes, **halt downstream propagation**: pause reverse-ETL syncs or downstream BI extract refreshes, and post a visible `Incident / Stale Data` banner in the metadata catalog so analysts do not make decisions on broken metrics.
+3. **Execute the Linkable Runbook:**
+   Every Tier-1 pipeline alert must link straight to a Markdown runbook containing:
+   - **Owner and Upstream Escalation:** Team Slack handle, PagerDuty rotation, upstream service owner.
+   - **Blast Radius Link:** Pre-built OpenLineage or catalog URL showing downstream consumers.
+   - **Diagnostic Queries:** Exact read-only SQL checks comparing current partition counts and sums against trailing baselines.
+   - **Safe Mitigation Options:** Either **instant rollback** (`ALTER TABLE prod.mart REPLACE` or Iceberg `CALL rollback_to_snapshot(...)`) if a bad code deploy caused the regression, or **bounded idempotent backfill** (`airflow dags backfill -s ... -e ...`) after fixing upstream input gaps.
+4. **Incident Roles and Stakeholder Communication:**
+   Assign explicit roles on SEV-1 incidents so engineers do not talk over each other or skip stakeholder updates:
+   - **Incident Commander (IC):** Coordinates triage, enforces containment first, tracks the timeline, and shields debugging engineers from ad-hoc executive pings.
+   - **Technical Lead:** Runs runbook diagnostics, identifies root cause, and executes verified rollbacks or bounded replays.
+   - **Communications Lead:** Posts structured 15-to-30-minute status updates in `#data-incidents` and updates the catalog `Stale Data` banner until post-recovery reconciliation passes.
+5. **Blameless Postmortem and Guardrail Conversion:**
+   Within 48 hours of resolution, document exact timestamps (**MTTD** = time to detect, **MTTR** = time to mitigate), a root-cause timeline asking _why systems allowed the failure_ rather than _who typed the commit_, and concrete engineering action items (for example, adding a canary row-count gate in CI, enforcing data contracts upstream, or wiring an automatic circuit-breaker test before publishing).
+
+```markdown
+# Runbook: mart.daily_revenue (Tier-1)
+
+- **Owner:** @data-finance-eng (PagerDuty: data-platform-primary)
+- **Upstream Dependencies:** pg.orders -> raw.retail_orders -> stg.orders
+- **Downstream Blast Radius:** bi.exec_revenue, crm.customer_tiers_reverse_etl
+- **Step 1 (Contain):** Pause `crm_reverse_etl` DAG and mark catalog URN `stale`.
+- **Step 2 (Diagnose):** Run trailing 7-day volume & null-rate SQL check.
+- **Step 3 (Mitigate):**
+  - If bad PR merged < 2h ago: run `CALL system.rollback_to_snapshot('mart.daily_revenue', <prev_id>)`.
+  - If upstream drop confirmed: replay affected date slice via `airflow dags backfill -s <start> -e <end>`.
+- **Step 4 (Verify):** Confirm reconciliation delta = 0.00%, unpause downstream syncs, clear catalog banner.
+```
+
+```mermaid
+flowchart TD
+  Alert["SLO Alert Fires (Burn Rate / Volume Drop)"] --> Classify["Triage & Classify Severity (SEV-1 / SEV-2)"]
+  Classify --> Contain["Contain (Pause Reverse-ETL + Flag Catalog Stale)"]
+  Contain --> Runbook["Follow Runbook Diagnostics"]
+  Runbook -->|"Bad Code Deploy"| Rollback["Time-Travel / Blue-Green Rollback"]
+  Runbook -->|"Upstream Partial Drop"| Backfill["Fix Input & Run Bounded Backfill"]
+  Rollback --> Verify["Run Reconciliation Query"]
+  Backfill --> Verify
+  Verify --> Postmortem["Blameless Postmortem + CI Guardrail"]
+```
+
+## Worked example
+
+First, run a runbook diagnostic triage query in DuckDB over `retail_orders`. Simulate a silent partial ingestion failure in `2025-12` (where rows for `customer_id > 25` dropped silently while the job exited `0`) and compare each month against its trailing 3-month order average:
+
+```sql
+WITH broken_ingest AS (
+  SELECT *
+  FROM retail_orders
+  WHERE invoice_at >= TIMESTAMP '2025-07-01 00:00:00'
+    AND NOT (STRFTIME(invoice_at, '%Y-%m') = '2025-12' AND customer_id > 25)
+),
+monthly_orders AS (
+  SELECT
+    STRFTIME(invoice_at, '%Y-%m') AS order_month,
+    COUNT(*) AS order_count,
+    ROUND(SUM(total), 2) AS revenue
+  FROM broken_ingest
+  GROUP BY 1
+),
+with_baseline AS (
+  SELECT
+    order_month,
+    order_count,
+    revenue,
+    ROUND(AVG(order_count) OVER (ORDER BY order_month ROWS BETWEEN 3 PRECEDING AND 1 PRECEDING), 2) AS trailing_avg_orders
+  FROM monthly_orders
+)
+SELECT
+  order_month,
+  order_count,
+  revenue,
+  trailing_avg_orders,
+  CASE
+    WHEN trailing_avg_orders IS NOT NULL AND order_count < trailing_avg_orders * 0.6 THEN 'SEV2_PARTIAL_LOAD'
+    ELSE 'NORMAL'
+  END AS triage_status
+FROM with_baseline
+ORDER BY order_month;
+```
+
+DuckDB output:
+
+```text
+order_month | order_count | revenue | trailing_avg_orders | triage_status
+------------+-------------+---------+---------------------+------------------
+2025-07     |           7 |   37.62 |                None | NORMAL
+2025-08     |           7 |   37.62 |                 7.0 | NORMAL
+2025-09     |           7 |   37.62 |                 7.0 | NORMAL
+2025-10     |           7 |   37.62 |                 7.0 | NORMAL
+2025-11     |           7 |   49.62 |                 7.0 | NORMAL
+2025-12     |           3 |    7.92 |                 7.0 | SEV2_PARTIAL_LOAD
+```
+
+Comparing `2025-12` (`3` orders, `7.92` revenue) against the `7.0` trailing average immediately surfaces `SEV2_PARTIAL_LOAD`, giving the on-call engineer exact boundaries (`2025-12`) for targeted replay without touching earlier healthy months.
+
+Second, compute operational MTTD, MTTR, and recurring failure signatures in Python across an incident log to prioritize which runbooks need automated self-healing or stricter CI gates:
+
+```python
+from collections import defaultdict
+
+incidents = [
+    {"id": "INC-101", "signature": "freshness_lag_taxi", "detect_min": 12, "mitigate_min": 38, "sev": "SEV2"},
+    {"id": "INC-102", "signature": "null_spike_orders", "detect_min": 4, "mitigate_min": 22, "sev": "SEV1"},
+    {"id": "INC-103", "signature": "freshness_lag_taxi", "detect_min": 15, "mitigate_min": 45, "sev": "SEV2"},
+]
+
+mttd = sum(i["detect_min"] for i in incidents) / len(incidents)
+mttr = sum(i["mitigate_min"] for i in incidents) / len(incidents)
+counts: dict[str, int] = defaultdict(int)
+for i in incidents:
+    counts[i["signature"]] += 1
+
+print(f"mttd_min={mttd:.1f} mttr_min={mttr:.1f} recurring={dict(counts)}")
+```
+
+Python output:
+
+```text
+mttd_min=10.3 mttr_min=35.0 recurring={'freshness_lag_taxi': 2, 'null_spike_orders': 1}
+```
+
+Key operational takeaways from the metrics:
+
+- **Repeat-offender prioritization:** `freshness_lag_taxi` accounts for 2 of 3 incidents, signaling a systemic upstream bottleneck or sensor configuration issue worth fixing permanently rather than patching manually each month.
+- **Measurable recovery speed:** Tracking `mttd_min=10.3` and `mttr_min=35.0` shows whether new observability alerts and runbook automation genuinely speed up real-world recovery over time.
+
+## Common mistakes
+
+- **Allowing downstream reverse-ETL or billing syncs to run during an active data incident:** Symptom: broken warehouse metrics overwrite customer CRM tiers or trigger inaccurate automated invoices before anyone pauses downstream consumers. Fix: add circuit-breaker checks before reverse-ETL jobs and make "pause downstream syncs" step 1 in every SEV-1 runbook.
+- **Deleting and manually re-inserting production rows ad hoc without a runbook:** Symptom: an engineer rushes a manual SQL query under stress, drops the `WHERE` date filter or duplicates rows, turning a 20-minute minor delay into a 6-hour SEV-1 corruption outage. Fix: keep tested rollback commands and bounded parameterized backfill scripts inside versioned runbooks.
+- **Writing blameful postmortems ("Engineer X forgot to check nulls"):** Symptom: engineers hide near-misses out of fear, and the next hire makes the exact same mistake six months later. Fix: run blameless postmortems focused on missing CI gates, unclear contracts, and missing observability guardrails.
+- **Filing alerts that link to empty Slack channels instead of actionable runbooks:** Symptom: an on-call responder woken at 03:00 AM spends 30 minutes hunting for who owns the dataset, which warehouse holds it, and how to replay safely. Fix: require a valid `runbook_url` metadata field on every production alert rule before deployment.
+
+## Practice
+
+Apply burn-rate alerting, SLA freshness triage, and canary variance checks in these exercises:
+
+- <a href={withBase('/problems/py-62-slo-error-budget-burn-rate-alert/')}>SLO Error Budget Burn Rate Alert</a>: detect sustained multi-window error-budget burn that triggers incident escalation.
+- <a href={withBase('/problems/sql-140-sla-freshness-lag-breach-report/')}>SLA Freshness Lag Breach Report</a>: pinpoint exact hourly partitions violating freshness SLAs during triage.
+- <a href={withBase('/problems/sql-141-canary-deploy-row-count-variance/')}>Canary Deploy Row Count Variance Check</a>: verify partition completeness and catch partial loads before promoting builds.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="dataops-incident-runbooks"
+  questions={[
+    {
+      id: 'q1-containment-first',
+      prompt: 'When a Tier-1 revenue mart shows a 60% unexpected drop 15 minutes before a scheduled CRM reverse-ETL sync, what should the on-call engineer do first?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Contain the blast radius by pausing downstream reverse-ETL syncs and marking the catalog asset stale before debugging the root cause.',
+          explanation: 'Stopping downstream propagation protects customers and billing while you investigate safely.',
+        },
+        {
+          label: 'B',
+          text: 'Start a full 2-year historical backfill immediately without checking the cause.',
+          explanation: 'Blind full backfills risk overloading databases and repeating the same bug.',
+        },
+        {
+          label: 'C',
+          text: 'Silence the alert so Finance does not see it.',
+          explanation: 'Silencing alerts hides active data corruption.',
+        },
+        {
+          label: 'D',
+          text: 'Wait until the next day’s cron run to see if it resolves.',
+          explanation: 'Waiting lets corrupted metrics sync straight to external customer systems.',
+        },
+      ],
+    },
+    {
+      id: 'q2-blameless-postmortem',
+      prompt: 'What is the core objective of a blameless postmortem after resolving a SEV-1 pipeline outage?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Identify which individual engineer should lose production Git access.',
+          explanation: 'Blame encourages hiding mistakes rather than fixing systemic gaps.',
+        },
+        {
+          label: 'B',
+          text: 'Delete historical logs from the incident channel.',
+          explanation: 'Timelines and telemetry logs remain valuable learning records.',
+        },
+        {
+          label: 'C',
+          text: 'Reconstruct an accurate MTTD/MTTR timeline and convert systemic gaps into concrete guardrails such as CI canary diffs or circuit breakers.',
+          explanation: 'Treating human errors as symptoms of missing systemic safety nets prevents recurrence.',
+        },
+        {
+          label: 'D',
+          text: 'Rewrite all SQL models in C++.',
+          explanation: 'Action items target concrete process, testing, and architectural fixes.',
+        },
+      ],
+    },
+    {
+      id: 'q3-runbook-contents',
+      prompt: 'Which set of components makes an on-call pipeline runbook genuinely actionable at 03:00 AM?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'A general mission statement and company org chart.',
+          explanation: 'High-level prose offers zero help during urgent triage.',
+        },
+        {
+          label: 'B',
+          text: 'Team owner contacts, downstream blast-radius links, copy-pasteable diagnostic SQL checks, and tested rollback or bounded backfill commands.',
+          explanation: 'Concrete diagnostics and pre-tested recovery commands cut MTTR dramatically.',
+        },
+        {
+          label: 'C',
+          text: 'Hardcoded root database passwords.',
+          explanation: 'Credentials must never appear in Markdown runbooks; use IAM/SSO roles.',
+        },
+        {
+          label: 'D',
+          text: 'Unparameterized DELETE FROM prod commands.',
+          explanation: 'Unsafe destructive commands worsen outages under stress.',
+        },
+      ],
+    },
+    {
+      id: 'q4-mttd-mttr',
+      prompt: 'What do MTTD and MTTR measure across data incident reviews?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Parquet compression ratio and memory usage.',
+          explanation: 'Those are storage and execution metrics.',
+        },
+        {
+          label: 'B',
+          text: 'Git commit frequency and pull request count.',
+          explanation: 'Those measure developer velocity rather than incident reliability.',
+        },
+        {
+          label: 'C',
+          text: 'Maximum table size and total column count.',
+          explanation: 'Those describe schema scale, not incident response speed.',
+        },
+        {
+          label: 'D',
+          text: 'Mean Time to Detect (how fast monitoring surfaces an outage) and Mean Time to Recover/Mitigate (how fast impact stops).',
+          explanation: 'Observability lowers MTTD, while clear runbooks and atomic rollbacks lower MTTR.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-A (contain downstream syncs and flag catalog stale first), 2-C (blameless postmortems build systemic CI and
+    observability guardrails), 3-B (actionable runbooks pair owners, lineage, diagnostic queries, and safe rollback/backfill steps), 4-D (MTTD tracks detection speed and MTTR tracks recovery speed).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Google SRE Book: Postmortem Culture & Managing Incidents',
+      url: 'https://sre.google/sre-book/postmortem-culture/',
+      note: 'Industry standard guide to blameless postmortems, severity roles, and systemic action items.',
+    },
+    {
+      title: 'PagerDuty Incident Response Documentation',
+      url: 'https://response.pagerduty.com/',
+      note: 'Practical playbooks for triage roles, severity classification, and stakeholder communication.',
+    },
+    {
+      title: 'Apache Iceberg: Table Rollback Procedures',
+      url: 'https://iceberg.apache.org/docs/latest/spark-procedures/#rollback_to_snapshot',
+      note: 'Instant snapshot rollback commands for recovering safely from bad table deployments.',
+    },
+  ]}
+/>

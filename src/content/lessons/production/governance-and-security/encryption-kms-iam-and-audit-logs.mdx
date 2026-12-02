@@ -1,0 +1,328 @@
+---
+title: Encryption KMS IAM and Audit Logs
+description: Apply defense-in-depth with KMS envelope encryption, OIDC short-lived IAM least privilege, immutable WORM audit logs, and automated anomaly detection over query histories.
+track: production
+module: governance-and-security
+moduleNumber: 17
+order: 5
+difficulty: intermediate
+estimatedMinutes: 25
+prerequisites:
+  - row-and-column-level-security
+  - gdpr-erasure-and-right-to-be-forgotten
+tags:
+  - encryption
+  - kms
+  - iam
+  - least-privilege
+  - audit-logs
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+An engineer commits an `AKIA...` AWS access key with `"Action": "s3:*"` and `"Resource": "*"` into a helper script inside a private Git repo so an ingestion job can reach a staging bucket. Months later, a compromised CI plugin reads that static key, exfiltrates 400 GB of Parquet customer records from a completely unrelated production bucket, and tries to delete CloudTrail logs on the way out. Securing a production data platform requires **defense in depth**: **KMS envelope encryption**, **short-lived least-privilege IAM**, and **tamper-evident audit logs** monitored continuously for abnormal access spikes.
+
+## Core idea
+
+Platform security operates across four interlocking layers so no single misconfiguration exposes sensitive datasets:
+
+1. **Encryption in Transit and KMS Envelope Encryption at Rest:**
+   - **In Transit:** Enforce TLS 1.2/1.3 across every hop (`sslmode=verify-full` for Postgres/JDBC, HTTPS-only S3 bucket policies rejecting plaintext `aws:SecureTransport = false` requests).
+   - **At Rest via Envelope Encryption:** KMS does not encrypt 10 TB Parquet files directly over network APIs. Instead, KMS holds a **Customer-Managed Key (CMK / Key Encryption Key)** with annual automatic rotation enabled. For each bucket or object, storage generates a local **Data Encryption Key (DEK)** to encrypt file bytes symmetrically, stores the KMS-encrypted DEK alongside the file header, and calls KMS `Decrypt` only when an authorized IAM role reads the object, giving both high throughput and centralized revocation plus CloudTrail audit logs!
+2. **IAM Least Privilege and Short-Lived Credentials:**
+   - **Ban long-lived static keys:** Replace static IAM access keys in Airflow/GitHub with **OIDC federation** (GitHub Actions assuming a temporary role per workflow run) and **IRSA / Workload Identity** for Kubernetes pods.
+   - **Scope Actions, Prefixes, and Conditions:** Never grant `s3:*` or `Resource: "*"`. Restrict roles strictly to required verbs (`s3:GetObject`, `s3:PutObject`), exact lake prefixes (`arn:aws:s3:::corp-lake/silver/finance/*`), and explicit `Condition` blocks (`kms:ViaService = "s3.us-east-1.amazonaws.com"`, `aws:SourceVpce`).
+3. **Immutable WORM Audit Logs:**
+   - Record both **control-plane/object access** (AWS CloudTrail S3 data events, KMS `Decrypt` calls) and **warehouse query lineage** (`ACCESS_HISTORY` / `QUERY_HISTORY` tracking user, role, SQL text, tables/columns read, and rows scanned).
+   - Ship logs immediately into a separate security AWS account protected with **S3 Object Lock (Compliance/Governance WORM)** so even a compromised production admin role cannot alter or delete forensic trails.
+4. **Automated Access Anomaly Detection:**
+   Query audit histories automatically for off-hours `RESTRICTED` PII reads, sudden 10x spikes in `rows_scanned` per role, or repeated failed authorization probes.
+
+```mermaid
+flowchart LR
+  Job["Pipeline Workload (OIDC / IRSA Short-Lived Role)"] -->|"1. Request DEK Unwrap"| KMS["KMS CMK (Key Policy + Annual Rotation)"]
+  KMS -->|"2. Log Decrypt Event"| Audit["WORM Security Bucket (CloudTrail + Query History)"]
+  Job -->|"3. Read Scoped Prefix (TLS)"| Lake["Encrypted Lakehouse Bucket (SSE-KMS)"]
+  Lake -->|"4. Log S3 Data Event"| Audit
+  Audit --> Detect["Anomaly Detector (Off-Hours PII & Volume Spikes)"]
+```
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:ListBucket"],
+      "Resource": ["arn:aws:s3:::corp-lake", "arn:aws:s3:::corp-lake/silver/finance/*"],
+      "Condition": {
+        "Bool": { "aws:SecureTransport": "true" }
+      }
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["kms:Decrypt"],
+      "Resource": ["arn:aws:kms:us-east-1:123456789012:key/lake-cmk"],
+      "Condition": {
+        "StringEquals": { "kms:ViaService": "s3.us-east-1.amazonaws.com" }
+      }
+    }
+  ]
+}
+```
+
+## Worked example
+
+First, run an automated warehouse audit-log anomaly query in DuckDB over simulated query telemetry paired with `retail_customers` and `retail_orders` table row sizes (`59` and `412` rows). Flag any off-hours `RESTRICTED` PII access (`query_hour_utc < 6`) or volume spike exceeding `1.5x` an actor role's trailing average rows scanned:
+
+```sql
+WITH access_logs(actor_role, table_name, sensitivity_tier, rows_scanned, query_hour_utc) AS (
+  VALUES
+    ('bi_reader', 'mart.country_revenue', 'INTERNAL', 120, 14),
+    ('bi_reader', 'mart.country_revenue', 'INTERNAL', 140, 15),
+    ('bi_reader', 'mart.country_revenue', 'INTERNAL', 135, 16),
+    ('ml_trainer', 'silver.customers_masked', 'CONFIDENTIAL', 59, 11),
+    ('temp_contractor', 'raw.retail_customers', 'RESTRICTED', 59, 3),
+    ('temp_contractor', 'raw.retail_orders', 'CONFIDENTIAL', 412, 3)
+),
+with_baseline AS (
+  SELECT
+    *,
+    ROUND(AVG(rows_scanned) OVER (PARTITION BY actor_role), 2) AS role_avg_rows
+  FROM access_logs
+)
+SELECT
+  actor_role,
+  table_name,
+  sensitivity_tier,
+  rows_scanned,
+  query_hour_utc,
+  CASE
+    WHEN sensitivity_tier = 'RESTRICTED' AND query_hour_utc < 6 THEN 'HIGH_RISK_OFFHOURS_PII'
+    WHEN rows_scanned > role_avg_rows * 1.5 THEN 'VOLUME_SPIKE_ALERT'
+    ELSE 'NORMAL'
+  END AS audit_flag
+FROM with_baseline
+ORDER BY audit_flag, actor_role;
+```
+
+DuckDB output:
+
+```text
+actor_role      | table_name              | sensitivity_tier | rows_scanned | query_hour_utc | audit_flag
+----------------+-------------------------+------------------+--------------+----------------+-----------------------
+temp_contractor | raw.retail_customers    | RESTRICTED       |           59 |              3 | HIGH_RISK_OFFHOURS_PII
+bi_reader       | mart.country_revenue    | INTERNAL         |          120 |             14 | NORMAL
+bi_reader       | mart.country_revenue    | INTERNAL         |          140 |             15 | NORMAL
+bi_reader       | mart.country_revenue    | INTERNAL         |          135 |             16 | NORMAL
+ml_trainer      | silver.customers_masked | CONFIDENTIAL     |           59 |             11 | NORMAL
+temp_contractor | raw.retail_orders       | CONFIDENTIAL     |          412 |              3 | VOLUME_SPIKE_ALERT
+```
+
+Both anomalous `03:00 UTC` queries by `temp_contractor` jump straight to the top (`HIGH_RISK_OFFHOURS_PII` on `raw.retail_customers` and `VOLUME_SPIKE_ALERT` scanning all `412` rows of `raw.retail_orders`), giving security teams clear investigative leads.
+
+Second, implement a static IAM policy compliance scanner in Python (the exact style of CI check run against Terraform `terraform show -json` IAM plans) that catches wildcard actions, wildcard resources, and unrestricted KMS decrypt permissions before infrastructure merges:
+
+```python
+def audit_iam_policies(statements: list[dict[str, object]]) -> list[str]:
+    violations: list[str] = []
+    for idx, stmt in enumerate(statements):
+        actions = stmt.get("Action", [])
+        resources = stmt.get("Resource", [])
+        cond = stmt.get("Condition", {})
+        if isinstance(actions, str):
+            actions = [actions]
+        if isinstance(resources, str):
+            resources = [resources]
+        if any(a == "*" or a.endswith(":*") for a in actions):
+            violations.append(f"stmt[{idx}]: wildcard action {actions}")
+        if "*" in resources:
+            violations.append(f"stmt[{idx}]: wildcard resource *")
+        if any(a.startswith("kms:") for a in actions) and "StringEquals" not in cond:
+            violations.append(f"stmt[{idx}]: kms action missing StringEquals condition")
+    return violations
+
+
+iam_doc = [
+    {"Effect": "Allow", "Action": ["s3:GetObject"], "Resource": ["arn:aws:s3:::corp-lake/silver/*"]},
+    {"Effect": "Allow", "Action": ["s3:*"], "Resource": ["*"]},
+    {"Effect": "Allow", "Action": ["kms:Decrypt"], "Resource": ["arn:aws:kms:us-east-1:123456789012:key/lake-cmk"]},
+]
+
+print("iam_violations:", audit_iam_policies(iam_doc))
+```
+
+Python output:
+
+```text
+iam_violations: ["stmt[1]: wildcard action ['s3:*']", 'stmt[1]: wildcard resource *', 'stmt[2]: kms action missing StringEquals condition']
+```
+
+Notice how `stmt[0]` passes cleanly because it scopes both verb (`s3:GetObject`) and prefix (`silver/*`), whereas `stmt[1]` and `stmt[2]` are rejected before Terraform ever applies them to production cloud accounts.
+
+## Common mistakes
+
+- **Using S3 default SSE-S3 keys instead of Customer-Managed KMS Keys (CMK) for sensitive buckets:** Symptom: anyone granted `s3:GetObject` reads encrypted data transparently without needing a separate KMS key policy check, and teams cannot revoke key access or audit per-key `Decrypt` events cleanly. Fix: enforce SSE-KMS with Customer-Managed Keys, annual rotation, and explicit `kms:ViaService` conditions.
+- **Storing static long-lived `AWS_ACCESS_KEY_ID` secrets inside GitHub Actions or Airflow Variables:** Symptom: leaked credentials remain valid indefinitely across multiple environments until someone manually rotates them. Fix: use short-lived OIDC federation roles and Kubernetes IRSA/Workload Identity tokens.
+- **Writing CloudTrail and query audit logs into the same AWS account and admin role as production data:** Symptom: an attacker or rogue admin who compromises the production data account deletes the audit bucket first. Fix: forward all audit trails cross-account into a dedicated security log archive locked with S3 Object Lock (WORM).
+- **Granting `kms:Decrypt` on `Resource: "*"` or `s3:*` in shared developer roles:** Symptom: a role intended to read one analytics prefix ends up capable of decrypting finance, HR, and customer PII buckets in the same account. Fix: lint every Terraform IAM plan in CI to reject wildcard actions, wildcard resources, and unconditional KMS permissions.
+
+## Practice
+
+Audit query ACLs, verify GDPR erasure trails, and practice Terraform S3/KMS/IAM hardening offline in Lab 07:
+
+- <a href={withBase('/problems/py-64-column-level-acl-query-guard/')}>Column-Level ACL Query Guard</a>: enforce least-privilege projection policies in Python before running queries.
+- <a href={withBase('/problems/sql-144-gdpr-right-to-erasure-audit/')}>GDPR Right to Erasure Audit</a>: verify compliance audit trails and SLA enforcement in DuckDB.
+- <a href={withBase('/labs/07-terraform-s3-iam-plan/')}>Lab 07: Terraform S3 Data Lake and IAM Plan</a>: author KMS-encrypted versioned S3 buckets and least-privilege IAM roles validated offline via
+  Terraform plan JSON.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="governance-encryption-kms-iam-audit"
+  questions={[
+    {
+      id: 'q1-envelope-encryption',
+      prompt: 'How does KMS envelope encryption secure multi-terabyte Parquet lakes efficiently?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Every Parquet row is sent over HTTPS to KMS for encryption.',
+          explanation: 'Sending terabytes over KMS APIs would hit tiny payload limits and huge latency.',
+        },
+        {
+          label: 'B',
+          text: 'Data is encrypted locally with a fast Data Encryption Key (DEK), while KMS encrypts and audits only the small DEK under a Customer-Managed Key (CMK).',
+          explanation: 'Envelope encryption pairs symmetric bulk throughput with centralized KMS key control and CloudTrail auditing.',
+        },
+        {
+          label: 'C',
+          text: 'KMS stores plaintext passwords inside Parquet footers.',
+          explanation: 'Only encrypted DEKs travel with objects; plaintext keys never persist unencrypted.',
+        },
+        {
+          label: 'D',
+          text: 'Envelope encryption disables TLS in transit.',
+          explanation: 'Encryption at rest complements TLS encryption in transit.',
+        },
+      ],
+    },
+    {
+      id: 'q2-oidc-vs-static',
+      prompt: 'Why should CI/CD runners and Airflow pods use OIDC / Workload Identity rather than static IAM access keys?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Static keys cannot read Parquet files.',
+          explanation: 'Static keys work functionally, yet pose severe leakage and rotation risks.',
+        },
+        {
+          label: 'B',
+          text: 'OIDC disables IAM resource policies.',
+          explanation: 'OIDC assumes scoped IAM roles obeying every IAM and KMS policy restriction.',
+        },
+        {
+          label: 'C',
+          text: 'OIDC issues short-lived scoped tokens tied to a specific repo/branch or pod identity, eliminating long-lived secrets that persist if leaked.',
+          explanation: 'Ephemeral federated credentials drastically narrow the blast radius of any leak.',
+        },
+        {
+          label: 'D',
+          text: 'OIDC bypasses CloudTrail logging.',
+          explanation: 'Every assumed-role API call remains logged in CloudTrail.',
+        },
+      ],
+    },
+    {
+      id: 'q3-worm-audit',
+      prompt: 'Why must CloudTrail and warehouse access audit logs be shipped to a cross-account bucket with Object Lock (WORM)?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'So even an attacker or compromised admin in the production data account cannot erase or rewrite forensic evidence of unauthorized queries or downloads.',
+          explanation: 'Cross-account WORM immutability preserves trustworthy forensic audit trails.',
+        },
+        {
+          label: 'B',
+          text: 'Object Lock compresses JSON audit logs 10x.',
+          explanation: 'Object Lock enforces write-once-read-many immutability rather than compression.',
+        },
+        {
+          label: 'C',
+          text: 'Object Lock speeds up SQL JOINs.',
+          explanation: 'Audit log storage does not accelerate analytical queries.',
+        },
+        {
+          label: 'D',
+          text: 'S3 prohibits reading logs inside the same account.',
+          explanation: 'Same-account log reads are allowed, though vulnerable to privilege escalation inside that account.',
+        },
+      ],
+    },
+    {
+      id: 'q4-kms-condition',
+      prompt: 'Why should an S3 reader role’s kms:Decrypt permission include a kms:ViaService condition?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'It allows decrypting RDS and Secrets Manager with the same key.',
+          explanation: 'kms:ViaService restricts usage strictly to the named AWS service.',
+        },
+        {
+          label: 'B',
+          text: 'It turns off annual CMK rotation.',
+          explanation: 'Key rotation operates independently on the CMK resource.',
+        },
+        {
+          label: 'C',
+          text: 'It grants public internet access to S3 objects.',
+          explanation: 'Public access blocks stay strictly enabled.',
+        },
+        {
+          label: 'D',
+          text: 'It guarantees the role can only unwrap DEKs through the authorized S3 service rather than calling kms:Decrypt directly on arbitrary ciphertexts.',
+          explanation: 'Condition keys narrow KMS usage strictly to the intended data service path.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (envelope encryption protects bulk data with local DEKs wrapped by a KMS CMK), 2-C (OIDC eliminates long-lived
+    static credentials), 3-A (cross-account WORM buckets protect forensic logs from tampering), 4-D (kms:ViaService restricts KMS decryption strictly through authorized storage services).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'AWS KMS Best Practices & Envelope Encryption',
+      url: 'https://docs.aws.amazon.com/kms/latest/developerguide/concepts.html#enveloping',
+      note: 'How DEKs, CMKs, key rotation, and kms:ViaService policy conditions work together.',
+    },
+    {
+      title: 'GitHub Actions: Configuring OpenID Connect in Cloud Providers',
+      url: 'https://docs.github.com/en/actions/security-for-github-actions/security-hardening-your-deployments/about-security-hardening-with-openid-connect',
+      note: 'Replacing static AWS/GCP secrets with short-lived federated CI tokens.',
+    },
+    {
+      title: 'AWS S3 Object Lock (WORM Compliance Mode)',
+      url: 'https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock.html',
+      note: 'Protecting audit logs and compliance archives against deletion or modification.',
+    },
+  ]}
+/>

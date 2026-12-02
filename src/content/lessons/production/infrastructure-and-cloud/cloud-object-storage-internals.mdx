@@ -1,0 +1,315 @@
+---
+title: Cloud Object Storage Internals
+description: Master S3 and GCS multipart upload sizing, ETag behavior, KMS Bucket Keys for 99% lower encryption API bills, request-rate prefix scaling, and incomplete upload cleanup.
+track: production
+module: infrastructure-and-cloud
+moduleNumber: 15
+order: 3
+difficulty: intermediate
+estimatedMinutes: 20
+prerequisites:
+  - terraform-iac-for-buckets-and-iam
+tags:
+  - s3
+  - gcs
+  - multipart-upload
+  - kms-bucket-keys
+  - etag
+  - prefix-scaling
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Earlier storage fundamentals introduced object immutability and `ListObjectsV2` 1,000-key pagination. In high-volume production cloud lakes, three subtler internal mechanics quietly drive surprise outages and four-figure monthly bills: forgetting **S3 Bucket Keys** triggers a separate KMS API billing event on every single Parquet object read or write, poorly sized **multipart uploads** hit the 10,000-part limit or fail checksum checks (`ETag != MD5`), and crashed Spark jobs leave terabytes of invisible **incomplete multipart parts** billing indefinitely. Understanding cloud object storage internals prevents both throttling and hidden billing leaks.
+
+## Core idea
+
+Four production internals govern S3, GCS, and Azure Blob throughput and unit cost:
+
+1. **Multipart Upload Protocol & Part Bounds:** Uploading files over ~100 MB uses three RPC phases: `CreateMultipartUpload` -> parallel `UploadPart` streams -> atomic `CompleteMultipartUpload`.
+   - Every part (except the final part) must be at least **5 MiB** and at most **5 GiB**, with a hard cap of **10,000 parts** per object (`max 5 TiB`). Using 8 MiB parts caps an object at ~78 GiB; picking **64 MiB** parts supports 625 GiB cleanly while keeping retry blast radius small.
+   - **Multipart `ETag` Trap:** For single-PUT objects under 5 GB, S3's `ETag` equals the raw MD5 hex digest. For **multipart** uploads, S3 computes the MD5 _of concatenated binary part MD5s_ and appends `-<part_count>` (e.g., `d41d8cd98f00b204e9800998ecf8427e-16`), causing naive MD5 integrity scripts to fail!
+   - **Orphaned Upload Cleanup:** If a writer crashes before `CompleteMultipartUpload`, uploaded parts sit invisible to `aws s3 ls` while billing full monthly storage forever unless a lifecycle rule executes `AbortIncompleteMultipartUpload` after 1 to 7 days.
+2. **SSE-KMS vs S3 Bucket Keys:** When a bucket enforces `aws:kms` encryption without Bucket Keys, every `PUT` and `GET` calls AWS KMS directly (`$0.03` per 10,000 KMS calls plus account KMS rate limits). Enabling `bucket_key_enabled = true` lets S3 cache a short-lived bucket-level key internally, cutting KMS API calls and KMS billing by up to **99%**.
+3. **Request Rate Partitioning & Backoff:** S3 scales dynamically to **3,500 PUT/COPY/POST/DELETE** and **5,500 GET/HEAD requests per second per partitioned prefix**. Hot monotonic timestamps (`logs/2024-01-15/00001.parquet`) written at 20,000 req/s can temporarily hit `503 SlowDown` while S3 auto-splits prefix shards; exponential backoff with jitter (or adding a leading 2-4 hex hash prefix on ultra-high-throughput raw landing drops) resolves contention cleanly.
+4. **GCS & Multi-Region Mechanics:** Google Cloud Storage provides parallel **Composite Uploads** (`COMPOSE` up to 32 source objects per call) alongside standard multipart XML APIs, and trades zero cross-AZ replication latency in Single-Region buckets against geo-redundancy premiums in Dual/Multi-Region buckets.
+
+```mermaid
+sequenceDiagram
+  participant W as Spark / Python Writer
+  participant S3 as Cloud Object Store
+  participant KMS as AWS KMS
+  W->>S3: CreateMultipartUpload (key)
+  S3->>KMS: Fetch 1 Bucket Key (Cached Locally)
+  par Parallel Parts (5 MiB to 5 GiB, max 10,000)
+    W->>S3: UploadPart 1 (64 MiB)
+    W->>S3: UploadPart 2 (64 MiB)
+  end
+  alt Writer Succeeds
+    W->>S3: CompleteMultipartUpload -> Atomic Object Visible (ETag ends -2)
+  else Writer Crashes Before Complete
+    Note over S3: Parts invisible to LIST, accrue storage cost until AbortIncompleteMultipartUpload (7d)
+  end
+```
+
+## Worked example
+
+First, inspect `nyc_yellow_taxi` partition volume distribution across `vendor_id` and daily `pickup_at` prefixes in DuckDB to see how prefix granularity affects S3 request counts and small-file skew:
+
+```sql
+SELECT
+  vendor_id,
+  COUNT(*) AS rows_in_partition,
+  ROUND(100.0 * COUNT(*) / SUM(COUNT(*)) OVER (), 2) AS pct_share,
+  COUNT(DISTINCT CAST(pickup_at AS DATE)) AS distinct_day_prefixes,
+  ROUND(COUNT(*) * 1.0 / COUNT(DISTINCT CAST(pickup_at AS DATE)), 1) AS avg_rows_per_day_prefix
+FROM nyc_yellow_taxi
+GROUP BY vendor_id
+ORDER BY rows_in_partition DESC;
+```
+
+DuckDB output:
+
+```text
+vendor_id | rows_in_partition | pct_share | distinct_day_prefixes | avg_rows_per_day_prefix
+----------+-------------------+-----------+-----------------------+------------------------
+        2 |             29659 |     75.13 |                    31 |                   956.7
+        1 |              9812 |     24.85 |                    31 |                   316.5
+        6 |                 7 |      0.02 |                     6 |                     1.2
+```
+
+Partitioning by `(dt, vendor_id)` forces `vendor_id = 6` to create `6` separate S3 prefixes averaging only `1.2` rows per object (`~1 KB` each), multiplying S3 `PUT`, `GET`, `LIST`, and KMS overhead for `0.02%` of the dataset.
+
+Second, build a pure-Python **S3 Multipart Upload, Orphan Leak & Bucket-Key Cost Calculator** comparing monthly spend with and without `bucket_key_enabled = true` and `AbortIncompleteMultipartUpload`:
+
+```python
+import math
+
+
+def s3_monthly_cost(
+    completed_gb: float,
+    aborted_orphan_gb: float,
+    put_requests: int,
+    get_requests: int,
+    bucket_key_enabled: bool,
+    abort_rule_enabled: bool,
+) -> dict[str, float]:
+    storage_rate_per_gb = 0.023
+    effective_orphan_gb = 0.0 if abort_rule_enabled else aborted_orphan_gb
+    storage_usd = (completed_gb + effective_orphan_gb) * storage_rate_per_gb
+
+    s3_put_usd = (put_requests / 1000.0) * 0.005
+    s3_get_usd = (get_requests / 1000.0) * 0.0004
+
+    total_api_calls = put_requests + get_requests
+    kms_calls = math.ceil(total_api_calls * 0.01) if bucket_key_enabled else total_api_calls
+    kms_usd = (kms_calls / 10000.0) * 0.03
+
+    total_usd = round(storage_usd + s3_put_usd + s3_get_usd + kms_usd, 2)
+    return {
+        "storage_usd": round(storage_usd, 2),
+        "s3_api_usd": round(s3_put_usd + s3_get_usd, 2),
+        "kms_usd": round(kms_usd, 2),
+        "total_usd": total_usd,
+    }
+
+
+unoptimized = s3_monthly_cost(
+    completed_gb=10_000,
+    aborted_orphan_gb=4_500,
+    put_requests=5_000_000,
+    get_requests=20_000_000,
+    bucket_key_enabled=False,
+    abort_rule_enabled=False,
+)
+optimized = s3_monthly_cost(
+    completed_gb=10_000,
+    aborted_orphan_gb=4_500,
+    put_requests=5_000_000,
+    get_requests=20_000_000,
+    bucket_key_enabled=True,
+    abort_rule_enabled=True,
+)
+
+print("Unoptimized S3+KMS bill:", unoptimized)
+print("Optimized S3+KMS bill:  ", optimized)
+print("Monthly savings USD:    ", round(unoptimized["total_usd"] - optimized["total_usd"], 2))
+```
+
+Python output:
+
+```text
+Unoptimized S3+KMS bill: {'storage_usd': 333.5, 's3_api_usd': 33.0, 'kms_usd': 75.0, 'total_usd': 441.5}
+Optimized S3+KMS bill:   {'storage_usd': 230.0, 's3_api_usd': 33.0, 'kms_usd': 0.75, 'total_usd': 263.75}
+Monthly savings USD:     177.75
+```
+
+Notice how just two Terraform boolean/lifecycle settings (`bucket_key_enabled = true` and `abort_incomplete_multipart_upload`) cut the bill by **`$177.75/month` (40.3%)** on a 10 TB bucket without altering a single application line!
+
+## Common mistakes
+
+- **Enabling `aws:kms` default encryption without `bucket_key_enabled = true`:** Symptom: migrating from SSE-S3 to SSE-KMS silently adds tens of dollars in KMS API charges and causes `KMS.ThrottlingException` during massive Spark/DuckDB parallel reads. Fix: always set `bucket_key_enabled = true` on `aws_s3_bucket_server_side_encryption_configuration`.
+- **Using raw file MD5 equality against S3 `ETag` to verify multipart uploads:** Symptom: files over 100 MB fail checksum verification after upload because multipart `ETag` ends with `-<parts>` rather than matching `md5sum`. Fix: verify integrity via S3 **additional checksums** (`ChecksumSHA256` / `CRC32C`) supported natively on `PutObject` and `UploadPart`.
+- **Setting part size too small (5 MiB) on 100+ GB objects or too large (2 GiB) on flaky links:** Symptom: 5 MiB parts risk hitting the 10,000-part ceiling on huge objects (and inflate `UploadPart` PUT bills), while 2 GiB parts force huge RAM buffers and long retries on transient TCP resets. Fix: default multipart chunk sizes to **32 MiB to 64 MiB**.
+- **Assuming `aws s3 ls` shows incomplete multipart uploads:** Symptom: engineers inspect `aws s3 ls` and see only 10 TB while finance sees 15 TB billed on AWS Cost Explorer! Fix: inspect `aws s3api list-multipart-uploads` and enforce `AbortIncompleteMultipartUpload` lifecycle rules on every bucket.
+
+## Practice
+
+Model multipart upload storage and API costs in Python, inspect Terraform lifecycle definitions, and measure partition-pruning byte savings in SQL:
+
+- <a href={withBase('/problems/py-59-s3-multipart-storage-cost-calculator/')}>Calculate S3 Multipart and Storage Tier Costs</a>: compute storage, API, KMS, and orphan multipart upload charges
+  accurately.
+- <a href={withBase('/problems/sql-136-parquet-partition-pruning-byte-savings/')}>Quantify Parquet Partition Pruning Byte Savings</a>: measure scanned byte reductions across partitioned object
+  prefixes.
+- <a href={withBase('/labs/07-terraform-s3-iam-plan/')}>Lab 07: Terraform S3 Data Lake and IAM Plan</a>: configure `bucket_key_enabled` and `abort_incomplete_multipart_upload` cleanly in HCL.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="infra-cloud-object-storage"
+  questions={[
+    {
+      id: 'q1-bucket-keys',
+      prompt: 'How does enabling S3 Bucket Keys (bucket_key_enabled = true) reduce KMS costs and throttling on a busy data lake?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'It disables encryption completely on Parquet files.',
+          explanation: 'Objects stay encrypted at rest under SSE-KMS using your CMK.',
+        },
+        {
+          label: 'B',
+          text: 'S3 derives short-lived bucket-level data keys internally from KMS instead of calling KMS over the network for every single object PUT and GET.',
+          explanation: 'Caching the bucket key cuts KMS API requests and fees by up to 99%.',
+        },
+        {
+          label: 'C',
+          text: 'It combines all Parquet files into one giant ZIP archive.',
+          explanation: 'Objects remain independent Parquet files.',
+        },
+        {
+          label: 'D',
+          text: 'It moves objects from S3 Standard to Glacier automatically.',
+          explanation: 'Bucket Keys affect KMS cryptography calls, not storage class lifecycle tiering.',
+        },
+      ],
+    },
+    {
+      id: 'q2-multipart-etag',
+      prompt: 'Why does comparing md5sum(local_file) directly against the S3 ETag header fail for a 500 MB Parquet file uploaded via Multipart Upload?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'S3 corrupts files over 100 MB.',
+          explanation: 'S3 stores uploaded bytes identically.',
+        },
+        {
+          label: 'B',
+          text: 'Parquet files do not have MD5 sums.',
+          explanation: 'Any byte stream has an MD5 checksum; the mismatch stems from how S3 constructs multipart ETags.',
+        },
+        {
+          label: 'C',
+          text: 'A multipart ETag equals the MD5 of concatenated binary part MD5s followed by a dash and part count (e.g. -8), not the whole-file MD5.',
+          explanation: 'Use native SHA256 or CRC32C additional checksums on PutObject/UploadPart rather than comparing multipart ETags to file MD5.',
+        },
+        {
+          label: 'D',
+          text: 'ETag returns the KMS key ID for multipart files.',
+          explanation: 'ETag encodes the composite part hash and part count.',
+        },
+      ],
+    },
+    {
+      id: 'q3-multipart-limits',
+      prompt: 'What happens if an ingestion job sets S3 multipart chunk size to 5 MiB and tries to upload a 100 GiB single object?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: '100 GiB / 5 MiB = 20,480 parts, which exceeds S3 hard limit of 10,000 parts per multipart upload and fails.',
+          explanation: 'Picking 32-64 MiB parts keeps part counts far below 10,000 even for multi-hundred-gigabyte objects.',
+        },
+        {
+          label: 'B',
+          text: 'S3 shrinks the file automatically to 50 GiB.',
+          explanation: 'S3 never truncates uploads silently.',
+        },
+        {
+          label: 'C',
+          text: 'S3 rejects 5 MiB parts because the minimum is 100 MiB.',
+          explanation: 'The minimum S3 multipart part size (except the final part) is 5 MiB.',
+        },
+        {
+          label: 'D',
+          text: 'The upload converts to Glacier Deep Archive automatically.',
+          explanation: 'Storage class stays as specified on CreateMultipartUpload.',
+        },
+      ],
+    },
+    {
+      id: 'q4-orphan-invisible',
+      prompt: 'Why can aborted or crashed multipart uploads surprise teams on monthly cloud storage bills?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'S3 charges a 10x penalty per crashed TCP socket.',
+          explanation: 'S3 charges standard per-GB monthly storage rates for retained parts.',
+        },
+        {
+          label: 'B',
+          text: 'Incomplete parts show up as empty 0-byte objects in aws s3 ls.',
+          explanation: 'Incomplete uploads are completely hidden from standard ListObjectsV2 / aws s3 ls listings.',
+        },
+        {
+          label: 'C',
+          text: 'IAM blocks deleting incomplete uploads forever.',
+          explanation: 'Lifecycle AbortIncompleteMultipartUpload rules clean them automatically.',
+        },
+        {
+          label: 'D',
+          text: 'Uploaded parts stay hidden from standard bucket listings while accruing full monthly storage charges until expired by an AbortIncompleteMultipartUpload rule.',
+          explanation: 'Always declare a 1-to-7-day AbortIncompleteMultipartUpload lifecycle rule on every bucket.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (S3 Bucket Keys cut KMS API calls by ~99%), 2-C (multipart ETags reflect part-hash composites with -N suffix, not
+    raw MD5), 3-A (100 GiB at 5 MiB exceeds the 10,000-part limit), 4-D (orphaned multipart parts accrue invisible storage costs until AbortIncompleteMultipartUpload runs).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Amazon S3 User Guide: Reducing Encryption Costs with S3 Bucket Keys',
+      url: 'https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucket-key.html',
+      note: 'How bucket-level KMS key derivation eliminates up to 99% of KMS request costs and throttling.',
+    },
+    {
+      title: 'Amazon S3 User Guide: Multipart Upload Overview & Limits',
+      url: 'https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpuoverview.html',
+      note: 'Official bounds (5 MiB min, 5 GiB max, 10,000 parts) and checksum validation guidance.',
+    },
+    {
+      title: 'Google Cloud Storage: Multipart & Composite Object Uploads',
+      url: 'https://cloud.google.com/storage/docs/uploads-downloads',
+      note: 'Comparing GCS parallel composite uploads against S3 multipart semantics.',
+    },
+  ]}
+/>

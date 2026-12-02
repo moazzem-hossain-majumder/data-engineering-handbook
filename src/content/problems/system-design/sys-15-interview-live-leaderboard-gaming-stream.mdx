@@ -1,0 +1,55 @@
+---
+id: sys-15-interview-live-leaderboard-gaming-stream
+title: Real-Time Global Gaming Tournament Leaderboard System
+type: system-design
+difficulty: intermediate
+module: interview-prep
+tags:
+  - interview-prep
+  - streaming
+  - leaderboard
+  - redis
+  - hot-key
+prompt: "Design a real-time gaming leaderboard system for a tournament with 50 million active players generating 200,000 score updates/sec and 100,000 rank-lookup reads/sec, returning exact Top-100 global/regional rankings and a player's own rank within 50ms p99."
+starterCode: |
+  1. Back-of-envelope sizing (score updates/sec, 50M player Redis Sorted Set RAM, read QPS):
+     - ...
+  2. Ingestion deduplication & hot-key / tournament shard mitigation:
+     - ...
+  3. Top-K + surrounding-rank serving architecture (<50ms p99):
+     - ...
+  4. Persistence, anti-cheat quarantine & Iceberg tournament audit replay:
+     - ...
+hints:
+  - 'A single Redis Sorted Set (ZSET) with 50M members takes ~4.5 GB RAM and handles ~80k-100k ops/sec on 1 CPU thread, which bottlenecks at 200k writes/sec + 100k reads/sec! Shard by score-bucket range or scatter-gather top-K across N shards.'
+  - 'Cache Top-100 results for 1 second in edge/API memory so 100,000 players opening the leaderboard simultaneously do not hit Redis ZREVRANGE 100k times/sec.'
+  - 'Use composite tie-breaking scores (score * 10^10 + (MAX_TS - achieved_at_ms)) encoded in double/int64 or secondary lookup so earlier achievers rank higher deterministically.'
+solution: |
+  1. Back-of-Envelope Sizing:
+     - Write Rate: 200,000 match-score updates/sec peak (~150 B Protobuf = 30 MB/sec).
+     - Read Rate: 100,000 leaderboard queries/sec (80% Top-100 views, 20% "my current rank + 5 neighbors above/below").
+     - Memory Sizing: 50M players in Redis Sorted Set (~90 bytes per ZSET entry including skiplist + dict pointers) = ~4.5 GB primary state (~13.5 GB with 2 read replicas).
+     - Single-Node Bottleneck: One Redis shard maxes out at ~100k ZSET ops/sec, so 300k combined ops/sec requires horizontal sharding or write-coalescing + read replicas.
+
+  2. Ingestion, Write-Coalescing & Anti-Cheat Gate:
+     - Match servers emit signed `MatchCompleted` events (`match_id`, `player_id`, `score_delta`, `occurred_at`) to Kafka `game.scores.v1` (64 partitions keyed by `player_id`, 7-day retention).
+     - Apache Flink deduplicates retries by `match_id` (1-hour RocksDB state ~15 GB), checks lightweight anti-cheat velocity bounds (quarantining impossible score spikes to `game.scores.review` before they pollute the live Top-100), and coalesces rapid per-player updates in 500ms micro-windows before writing to Redis.
+
+  3. Sharded Sorted Set + Serving (<50ms p99):
+     - Write-sharding vs Score-Range Sharding: Shard the 50M-player ZSET into 16 hash-partitioned Redis Cluster shards (`lb:shard:{0..15}`) for writes (each handles only 12.5k writes/sec -> <1ms p99) OR maintain 16 score-range buckets (e.g., 0-1000, 1001-2000...) where a player's exact global rank equals `local_rank + sum(ZCARD of higher score buckets)`.
+     - With score-range sharding + count caching: Top-100 lives entirely in the highest populated score bucket (cached in local API memory for 500ms, cutting Top-100 Redis read QPS from 80k/sec to 32 ops/sec!).
+     - "My Rank" queries hit the single shard holding the player's score bucket (`ZREVRANK` in O(log N) ~1ms) plus cached `ZCARD` prefix sums across the 16 buckets (<15ms p99 end-to-end).
+
+  4. Durability, Recovery & Tournament Audit:
+     - Every score event also appends to `iceberg.tournament_scores` (partitioned by `tournament_id`, `day(occurred_at)`) as the immutable source of truth.
+     - If a Redis shard fails without replica promotion or if a banned cheater must be purged retroactively, a Spark/Flink rebuild job replays `iceberg.tournament_scores` (excluding banned `player_id`s) into fresh Redis shards and swaps the active tournament pointer in <3 minutes.
+tradeoffs:
+  - 'Score-range bucketing keeps exact O(log N) ZREVRANK lookups via cached higher-bucket ZCARD sums, though bucket boundaries must be pre-tuned or dynamically split if 80% of players cluster around a single median score.'
+  - 'Caching Top-100 responses for 500ms inside API servers eliminates 80% of Redis read pressure at the cost of half-second staleness on the global podium.'
+  - 'Coalescing per-player score updates in 500ms Flink windows and gating obvious cheat anomalies protects Redis CPU and leaderboard integrity while adding <1s update lag.'
+explanation: 'A single Redis Sorted Set holds 50M players easily in RAM (~4.5 GB) but fails on single-thread CPU throughput at 300k ops/sec. Combining Flink match deduplication, score-range sharded Redis ZSETs with cached Top-100 podiums, and an Iceberg immutable event log achieves <50ms p99 reads alongside cheat-resistant rebuilds.'
+---
+
+In a system design interview, you are asked to build the live global leaderboard for an online multiplayer game tournament with 50 million active players. Match servers emit 200,000 score updates/sec at peak, while players query the leaderboard 100,000 times/sec for both the global Top-100 and their own exact rank.
+
+Design the streaming ingestion, sharded ranking store, serving cache, and durability architecture to deliver under-50ms p99 lookups while surviving single-node Redis limits and retroactive anti-cheat bans.

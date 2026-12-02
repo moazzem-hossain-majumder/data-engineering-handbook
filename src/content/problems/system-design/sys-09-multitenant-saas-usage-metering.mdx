@@ -1,0 +1,58 @@
+---
+id: sys-09-multitenant-saas-usage-metering
+title: Multi-Tenant SaaS Usage Metering and Idempotent Billing Pipeline
+type: system-design
+difficulty: intermediate
+module: data-engineering-system-design
+tags:
+  - saas
+  - metering
+  - billing
+  - idempotency
+  - watermark
+prompt: 'Design a usage-based billing metering pipeline for a B2B cloud/AI SaaS platform ingesting 80,000 usage events/sec (API tokens, compute-seconds, storage GB-hours) across 20,000 tenants, enforcing idempotent deduplication, real-time quota throttling (<10s), and exact Stripe/invoicing rollups with late-event adjustments.'
+starterCode: |
+  1. Back-of-envelope sizing (events/sec, monthly invoice rows, dedup state):
+     - ...
+  2. Idempotent ingestion & high-watermark late-event policy:
+     - ...
+  3. Real-time quota enforcement vs immutable billing aggregation:
+     - ...
+  4. Auditability, tenant skew & invoice replay strategy:
+     - ...
+hints:
+  - 'Require every producer to attach a deterministic idempotency_key (e.g., request_uuid + event_type) and billable_at timestamp so retries never double-charge customers.'
+  - 'Close hourly/daily billing windows with a bounded grace period (e.g., 4 hours) for late SDK events; any event arriving after an invoice period closes must emit a transparent credit/debit adjustment record rather than silently mutating past invoices.'
+  - 'Salt or split whale-tenant Kafka keys (tenant_id + "_" + hash(idempotency_key) % 8) during ingestion so one Enterprise customer running a load test does not stall metering for 19,999 other tenants.'
+solution: |
+  1. Back-of-Envelope Sizing:
+     - Ingestion Rate: 80,000 usage events/sec sustained, 200,000/sec burst (~300 B JSON/Protobuf = 24 MB/sec avg, ~2.07 TB/day raw, ~350 GB/day ZSTD Iceberg).
+     - Tenant Skew: 20,000 tenants where top 20 Enterprise tenants produce 55% of events (~44k/sec).
+     - Kafka Sizing: 64 partitions in `billing.usage.raw.v1` keyed by `tenant_id + "_" + (hash(idempotency_key) % 8)` so whale tenants spread across up to 8 partitions without blocking small tenants, 7-day retention (~1.8 TB compressed broker disk).
+
+  2. Idempotent Ingestion & Late-Arrival Policy:
+     - API gateways and compute workers emit signed metering records (`idempotency_key`, `tenant_id`, `metric_name`, `quantity`, `occurred_at`) to regional collectors -> Kafka.
+     - Tier 1 (Quota & Spend Alerts, <10s SLA): Flink deduplicates over a 1-hour RocksDB state keyed by `idempotency_key` (~290M keys/hr * 24 B = ~7 GB state), aggregates 10-second windows by `(tenant_id, metric_name)`, and increments Redis spend counters to trigger rate-limit/overage webhooks within 5s p99.
+
+  3. Exact Billing Aggregation & Invoice Close Semantics:
+     - Raw events land in `iceberg.bronze_usage_events` partitioned by `(day(occurred_at), bucket(16, tenant_id))`.
+     - Hourly Spark jobs deduplicate strictly across a 24-hour lookback by `idempotency_key` and write immutable hourly usage buckets (`silver_billable_usage_hourly`), tagging each row with `billing_cycle_month`.
+     - At month-end close (`close_cutoff = month_end + 4 hours`), an immutable `gold_invoice_line_items` snapshot is frozen and pushed to Stripe/ERP via idempotent invoice keys (`tenant_id:month:version`). Events arriving after `close_cutoff` route to `gold_usage_adjustments` in the next billing cycle instead of mutating closed invoices.
+
+  4. Auditability, Replay & Cost Controls:
+     - Customers querying their usage dashboard read pre-aggregated `silver_billable_usage_hourly` in ClickHouse/Postgres (~50M rows/month total -> <50ms p99), while raw granular event logs remain inspectable in Iceberg for 13 months to resolve billing disputes.
+     - Reprocessing bug fixes runs against `bronze_usage_events` into a staging snapshot and generates explicit delta credit/debit memos rather than re-running live charges.
+tradeoffs:
+  - 'Salting Kafka partition keys with tenant_id + hash(idempotency_key) % 8 breaks strict per-tenant ordering at ingestion but prevents whale enterprise traffic spikes from starving 19,999 smaller tenants.'
+  - 'Freezing monthly invoices 4 hours after month-end and booking ultra-late events into next-month adjustments avoids silent financial restatements, while requiring a dedicated adjustments line on customer bills.'
+  - 'Running a 1-hour RocksDB dedup window for real-time quota alerts and a full 24-hour Spark dedup for invoicing keeps streaming memory under 10 GB while maintaining penny-accurate billing.'
+explanation: 'Usage-based billing demands exactness under retries, extreme tenant skew, and late arrivals. Salting whale tenant keys, deduplicating on deterministic idempotency keys, and handling post-close late events via explicit adjustment memos protects both real-time quota enforcement and auditable monthly invoicing.'
+---
+
+A cloud AI platform meters API tokens, GPU compute-seconds, and vector storage GB-hours at 80,000 events/sec across 20,000 tenants. The top 20 enterprise customers generate 55% of all traffic, and edge SDKs occasionally retry events hours after a network blip.
+
+Design a metering and billing pipeline that:
+
+- Enforces real-time tenant spending limits and quota alerts within 10 seconds.
+- Guarantees zero double-billing from network retries and prevents whale tenants from delaying smaller customers.
+- Produces auditable monthly invoices with an explicit policy for late-arriving usage events.

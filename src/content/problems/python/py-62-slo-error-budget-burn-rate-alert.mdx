@@ -1,0 +1,118 @@
+---
+id: py-62-slo-error-budget-burn-rate-alert
+title: SLO Error Budget Burn Rate Alert
+type: python
+difficulty: intermediate
+module: dataops
+tags:
+  - slo
+  - error-budget
+  - alerting
+  - observability
+prompt: Implement evaluate_burn_rate_alerts(slo_target, windows) to calculate multi-window error-budget burn rates across 5m, 1h, 6h, and 3d windows and route PAGE, TICKET, or OK alerts.
+starterCode: |
+  def evaluate_burn_rate_alerts(
+      slo_target: float,
+      windows: dict[str, dict[str, int]],
+  ) -> dict[str, object]:
+      # Compute burn_rate = (bad / total) / (1 - slo_target) per window and apply SRE multi-window rules
+      raise NotImplementedError
+hints:
+  - 'Validate 0.0 < slo_target < 1.0 and non-negative counts with bad <= total for every window.'
+  - 'For each window in ("5m", "1h", "6h", "3d"), compute burn_rate = (bad / total) / (1.0 - slo_target) when total > 0, else 0.0.'
+  - 'Return PAGE if (1h >= 14.4 and 5m >= 14.4) or (6h >= 6.0 and 1h >= 6.0); else TICKET if (3d >= 1.0 and 6h >= 1.0); else OK.'
+solution: |
+  _WINDOWS = ("5m", "1h", "6h", "3d")
+
+
+  def evaluate_burn_rate_alerts(
+      slo_target: float,
+      windows: dict[str, dict[str, int]],
+  ) -> dict[str, object]:
+      if not (0.0 < slo_target < 1.0):
+          raise ValueError(f"slo_target must be strictly between 0 and 1, got {slo_target}")
+
+      error_budget = 1.0 - slo_target
+      burn_rates: dict[str, float] = {}
+
+      for w in _WINDOWS:
+          stats = windows.get(w, {"total": 0, "bad": 0})
+          total = int(stats.get("total", 0))
+          bad = int(stats.get("bad", 0))
+          if total < 0 or bad < 0 or bad > total:
+              raise ValueError(f"Invalid counts for window {w}: total={total}, bad={bad}")
+          rate = (bad / total) / error_budget if total > 0 else 0.0
+          burn_rates[w] = round(rate, 4)
+
+      if burn_rates["1h"] >= 14.4 and burn_rates["5m"] >= 14.4:
+          severity = "PAGE"
+          rule: str | None = "fast_burn_1h_5m"
+      elif burn_rates["6h"] >= 6.0 and burn_rates["1h"] >= 6.0:
+          severity = "PAGE"
+          rule = "sustained_burn_6h_1h"
+      elif burn_rates["3d"] >= 1.0 and burn_rates["6h"] >= 1.0:
+          severity = "TICKET"
+          rule = "slow_burn_3d_6h"
+      else:
+          severity = "OK"
+          rule = None
+
+      return {
+          "severity": severity,
+          "error_budget": round(error_budget, 6),
+          "burn_rates": burn_rates,
+          "triggered_rule": rule,
+      }
+tests: |
+  def test_triggers_page_ticket_and_ignores_transient_5m_spike():
+      # Transient 5m spike alone (1h recovered) should not page
+      transient = {
+          "5m": {"total": 100, "bad": 5},     # 5% -> 50x burn on 99.9% SLO
+          "1h": {"total": 1200, "bad": 5},    # 0.416% -> 4.17x < 14.4
+          "6h": {"total": 7200, "bad": 5},    # 0.69x
+          "3d": {"total": 86400, "bad": 10},  # 0.12x
+      }
+      assert evaluate_burn_rate_alerts(0.999, transient)["severity"] == "OK"
+
+      # Sustained 1h + 5m fast burn pages immediately
+      fast_burn = {
+          "5m": {"total": 100, "bad": 3},     # 30x
+          "1h": {"total": 1200, "bad": 24},   # 20x
+          "6h": {"total": 7200, "bad": 24},
+          "3d": {"total": 86400, "bad": 24},
+      }
+      res_page = evaluate_burn_rate_alerts(0.999, fast_burn)
+      assert res_page["severity"] == "PAGE"
+      assert res_page["triggered_rule"] == "fast_burn_1h_5m"
+
+      # Slow multi-day burn files a TICKET
+      slow_burn = {
+          "5m": {"total": 100, "bad": 0},
+          "1h": {"total": 1200, "bad": 2},
+          "6h": {"total": 7200, "bad": 10},   # 1.39x
+          "3d": {"total": 86400, "bad": 100}, # 1.16x
+      }
+      res_ticket = evaluate_burn_rate_alerts(0.999, slow_burn)
+      assert res_ticket["severity"] == "TICKET"
+      assert res_ticket["triggered_rule"] == "slow_burn_3d_6h"
+
+
+  def test_rejects_invalid_slo_or_negative_counts():
+      for bad_slo, win in [(1.0, {}), (0.99, {"5m": {"total": 10, "bad": 12}})]:
+          raised = False
+          try:
+              evaluate_burn_rate_alerts(bad_slo, win)
+          except ValueError:
+              raised = True
+          assert raised
+explanation: Multi-window burn-rate alerts require both a long and short window to breach simultaneously, eliminating noisy pages on brief blips while escalating fast or sustained SLO consumption.
+---
+
+Implement `evaluate_burn_rate_alerts(slo_target: float, windows: dict[str, dict[str, int]]) -> dict[str, object]`.
+
+Requirements:
+
+- Validate `0.0 < slo_target < 1.0` and `0 <= bad <= total` across windows `"5m"`, `"1h"`, `"6h"`, and `"3d"`.
+- Compute `burn_rate = (bad / total) / (1.0 - slo_target)` (`0.0` if `total == 0`), rounded to 4 decimals.
+- Escalate `"PAGE"` with `"fast_burn_1h_5m"` if `1h >= 14.4` and `5m >= 14.4`, or `"PAGE"` with `"sustained_burn_6h_1h"` if `6h >= 6.0` and `1h >= 6.0`; otherwise `"TICKET"` with `"slow_burn_3d_6h"` if `3d >= 1.0` and `6h >= 1.0`; otherwise `"OK"` (`triggered_rule: None`).
+- Return `{"severity": str, "error_budget": round(1 - slo_target, 6), "burn_rates": dict, "triggered_rule": str | None}`.

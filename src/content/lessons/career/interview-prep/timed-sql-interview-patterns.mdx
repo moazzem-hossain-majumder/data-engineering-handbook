@@ -1,0 +1,312 @@
+---
+title: Timed SQL Interview Patterns
+description: Recognize and execute the six high-frequency SQL interview patterns under a 30-minute timer, including tie-aware Top-N ranking, conversion lags, percentiles, and gap-and-island sessions.
+track: career
+module: interview-prep
+moduleNumber: 20
+order: 1
+difficulty: intermediate
+estimatedMinutes: 25
+prerequisites:
+  - window-functions-and-framing
+  - analytical-sql-patterns
+tags:
+  - interview-prep
+  - sql
+  - window-functions
+  - percentiles
+  - top-n
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Live SQL technical screens rarely test obscure syntax. Instead, interviewers hand you two or three realistic tables and a 25-to-35-minute clock to see whether you clarify edge cases before typing, separate grain-preserving joins from aggregations, and write readable CTEs on the first pass. Candidates who freeze or debug row multiplication for 15 minutes usually run out of time before reaching the follow-up question on query performance or data quality. Recognizing the six core analytical SQL patterns upfront turns an open-ended prompt into a repeatable four-step workflow: confirm grain, filter early, compute window metrics in isolated CTEs, and verify ties and nulls at the end.
+
+## Core idea
+
+Almost every data engineering SQL interview question reduces to one or a combination of six canonical shapes:
+
+1. **Tie-aware Top-N per group:** Compute an aggregate per `(group, entity)` inside one CTE, apply `RANK()` or `DENSE_RANK()` in a second CTE, and filter outside for ranks up to `N` (for example `WHERE rnk IN (1, 2)`). Clarify whether ties at rank `N` should all be kept (`RANK` / `DENSE_RANK`) or deterministically broken (`ROW_NUMBER` with a tie-breaker column).
+2. **Conversion lag and Nth event:** Sequence events per entity with `ROW_NUMBER() OVER (PARTITION BY entity_id ORDER BY event_ts ASC, id ASC)`, then pivot or self-join `seq = 1` and `seq = 2` (or use `LEAD`) to measure time deltas without scanning the table multiple times.
+3. **Rolling windows and cumulative metrics:** Use `SUM(metric) OVER (PARTITION BY key ORDER BY dt RANGE BETWEEN INTERVAL '6 days' PRECEDING AND CURRENT ROW)` when calendar days can be missing, rather than `ROWS BETWEEN 6 PRECEDING` which silently counts row count instead of time span.
+4. **Ordered-set percentiles and tail ratios:** Use `PERCENTILE_CONT(0.50)` and `PERCENTILE_CONT(0.95)` instead of `AVG` whenever distributions are skewed (trip fares, latencies, order values), and divide unrounded expressions before applying `ROUND(..., 2)`.
+5. **Gaps and islands (sessionization and streaks):** Subtract `ROW_NUMBER()` from a dense date (`dt - INTERVAL '1 day' * rn`) for consecutive active streaks, or mark session boundaries with `LAG(event_ts)` and take a running `SUM(is_new_session)` to assign deterministic session IDs.
+6. **Fan-out-safe multi-table reconciliation:** Pre-aggregate many-to-one child tables (such as `order_items`) to the parent key (`order_id`) before joining to sibling child tables (such as `payments` or `shipments`), avoiding Cartesian row multiplication.
+
+```mermaid
+flowchart LR
+  Prompt["1. Clarify Grain & Ties (2 min)"] --> Filter["2. Filter & Pre-Aggregate CTE (8 min)"]
+  Filter --> Window["3. Window Rank / Lag / Percentiles (10 min)"]
+  Window --> Verify["4. Check Nulls, Zero Div & Order (5 min)"]
+```
+
+**Disciplined pacing on the clock:** Spend the first two minutes asking three surgical questions: what is the output grain, how should ties or zero-activity entities behave, and should canceled or negative rows be excluded before aggregating. Narrate each CTE by the exact question it answers rather than writing deeply nested subqueries that are painful to debug under time pressure.
+
+## Worked example
+
+The two queries below illustrate Pattern 1 (tie-aware Top-N per group) and Pattern 2 paired with Pattern 4 (repeat purchase lag summarized by mean vs median) against the Chinook retail tables in DuckDB.
+
+First, rank the top-2 revenue-generating tracks per genre across three genres using `RANK()` so tied tracks at rank 2 are preserved cleanly:
+
+```sql
+WITH track_sales AS (
+  SELECT
+    t.genre_name,
+    t.track_id,
+    t.track_name,
+    ROUND(SUM(oi.unit_price * oi.quantity), 2) AS track_revenue
+  FROM retail_order_items oi
+  JOIN retail_tracks t
+    ON t.track_id = oi.track_id
+  WHERE t.genre_name IN ('Comedy', 'Hip Hop/Rap', 'Reggae')
+  GROUP BY 1, 2, 3
+),
+ranked AS (
+  SELECT
+    genre_name,
+    track_id,
+    track_name,
+    track_revenue,
+    RANK() OVER (PARTITION BY genre_name ORDER BY track_revenue DESC) AS rev_rank
+  FROM track_sales
+)
+SELECT
+  genre_name,
+  track_id,
+  track_name,
+  track_revenue,
+  rev_rank
+FROM ranked
+WHERE rev_rank IN (1, 2)
+ORDER BY genre_name ASC, rev_rank ASC, track_id ASC
+LIMIT 8;
+```
+
+DuckDB output:
+
+```text
+genre_name | track_id | track_name                        | track_revenue | rev_rank
+-----------+----------+-----------------------------------+---------------+---------
+Comedy     |     3214 | Phyllis's Wedding                 |          3.98 |        1
+Comedy     |     3208 | The Convict                       |          1.99 |        2
+Comedy     |     3209 | A Benihana Christmas, Pts. 1 & 2  |          1.99 |        2
+Comedy     |     3210 | Back from Vacation                |          1.99 |        2
+Comedy     |     3212 | Producer's Cut: The Return        |          1.99 |        2
+Comedy     |     3218 | Safety Training                   |          1.99 |        2
+Comedy     |     3222 | The Job                           |          1.99 |        2
+Comedy     |     3428 | Branch Closing                    |          1.99 |        2
+```
+
+Notice how `RANK()` surfaces all tracks tied at `1.99` in rank 2, whereas `ROW_NUMBER()` would silently discard valid co-winners unless the prompt explicitly asked for a tie-breaker on `track_id`.
+
+Second, measure each repeat customer's first-to-second order lag in `retail_orders`, breaking same-timestamp ties deterministically with `invoice_id ASC`:
+
+```sql
+WITH sequenced_orders AS (
+  SELECT
+    customer_id,
+    invoice_at,
+    ROW_NUMBER() OVER (
+      PARTITION BY customer_id
+      ORDER BY invoice_at ASC, invoice_id ASC
+    ) AS order_seq
+  FROM retail_orders
+),
+first_two AS (
+  SELECT
+    customer_id,
+    MAX(CASE WHEN order_seq = 1 THEN invoice_at END) AS first_at,
+    MAX(CASE WHEN order_seq = 2 THEN invoice_at END) AS second_at
+  FROM sequenced_orders
+  WHERE order_seq IN (1, 2)
+  GROUP BY customer_id
+  HAVING COUNT(*) = 2
+)
+SELECT
+  COUNT(*) AS repeat_customers,
+  ROUND(AVG(DATE_DIFF('day', first_at, second_at)), 1) AS avg_days_to_second,
+  ROUND(
+    PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY DATE_DIFF('day', first_at, second_at)),
+    1
+  ) AS median_days
+FROM first_two;
+```
+
+DuckDB output:
+
+```text
+repeat_customers | avg_days_to_second | median_days
+-----------------+--------------------+------------
+              59 |              206.8 |        94.0
+```
+
+All 59 customers have at least two orders, and the median lag (`94.0` days) is less than half the mean (`206.8` days), illustrating why pairing percentiles with averages immediately adds analytical clarity in an interview debrief.
+
+## Common mistakes
+
+- **Using `ROW_NUMBER()` when ties are meaningful:** Symptom: two tracks with identical revenue get arbitrarily ranked 2 and 3, dropping a legitimate co-winner. Fix: confirm tie policy upfront and default to `RANK()` or `DENSE_RANK()` when ranking by metric ties.
+- **Filtering window functions inside `WHERE` instead of an outer CTE:** Symptom: database raises a syntax error because `WHERE` executes before `SELECT` window evaluation. Fix: compute the window column inside a CTE and filter in the subsequent `SELECT` (or `QUALIFY` in dialects like DuckDB and Snowflake).
+- **Joining two one-to-many child tables before aggregating:** Symptom: order revenue doubles or triples because each line item joins to multiple payment rows. Fix: aggregate each child table to `order_id` grain in separate CTEs before joining.
+- **Using `ROWS BETWEEN 6 PRECEDING` on sparse daily data:** Symptom: a 7-day rolling average silently spans three weeks when days have zero events. Fix: spine-join a calendar dimension or use `RANGE BETWEEN INTERVAL '6 days' PRECEDING AND CURRENT ROW`.
+
+## Practice
+
+Drill all three timed SQL interview problems on real datasets in the interactive DuckDB runner:
+
+- <a href={withBase('/problems/sql-151-interview-median-and-p95-taxi-fare/')}>Median and P95 Taxi Fare Tail Ratio by Service Zone</a>: compute `PERCENTILE_CONT` medians, 95th percentiles, and
+  unrounded tail ratios across NYC pickup zones.
+- <a href={withBase('/problems/sql-152-interview-top-2-tracks-per-genre-ties/')}>Top-2 Tracks per Genre with Tie-Aware RANK</a>: aggregate Chinook line-item revenue and apply competition ranking per
+  genre.
+- <a href={withBase('/problems/sql-153-interview-customer-second-order-lag/')}>Customer First-to-Second Purchase Conversion Lag</a>: sequence customer invoices deterministically and measure spend
+  deltas between order 1 and order 2.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="interview-timed-sql-patterns"
+  questions={[
+    {
+      id: 'q1-rows-vs-range',
+      prompt: 'A daily revenue table omits dates with zero orders. Which window frame computes a true 7-day rolling sum?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'ROWS BETWEEN 6 PRECEDING AND CURRENT ROW.',
+          explanation: 'ROWS counts physical table rows, so missing dates stretch the window across more than 7 calendar days.',
+        },
+        {
+          label: 'B',
+          text: 'Spine-join a continuous calendar date table first, or use RANGE BETWEEN INTERVAL 6 DAYS PRECEDING AND CURRENT ROW on a date/timestamp column.',
+          explanation: 'A date spine or interval RANGE frame ensures missing days count as zero without distorting the 7-day calendar span.',
+        },
+        {
+          label: 'C',
+          text: 'UNBOUNDED PRECEDING AND CURRENT ROW.',
+          explanation: 'UNBOUNDED PRECEDING produces a running total since the beginning of history, not a 7-day rolling window.',
+        },
+        {
+          label: 'D',
+          text: 'DENSE_RANK() OVER (ORDER BY order_date).',
+          explanation: 'DENSE_RANK assigns integer ranks rather than summing revenue over a calendar window.',
+        },
+      ],
+    },
+    {
+      id: 'q2-tie-ranking',
+      prompt: 'An interviewer asks for the top-2 products per category including all ties for second place, while skipping rank 3 if two products tie at rank 1. Which function matches?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'RANK() OVER (PARTITION BY category ORDER BY revenue DESC) with WHERE rnk <= 2.',
+          explanation: 'RANK leaves gaps after ties (1, 1, 3), returning both tied rank-1 items and excluding rank 3.',
+        },
+        {
+          label: 'B',
+          text: 'DENSE_RANK() OVER (PARTITION BY category ORDER BY revenue DESC) with WHERE rnk <= 2.',
+          explanation: 'DENSE_RANK assigns rank 2 after two rank-1 ties (1, 1, 2), which would include a third product.',
+        },
+        {
+          label: 'C',
+          text: 'ROW_NUMBER() OVER (PARTITION BY category ORDER BY revenue DESC).',
+          explanation: 'ROW_NUMBER breaks ties arbitrarily and fails to include all tied winners.',
+        },
+        {
+          label: 'D',
+          text: 'NTILE(2) OVER (PARTITION BY category ORDER BY revenue DESC).',
+          explanation: 'NTILE splits rows into two equal-sized buckets rather than ranking top-2 revenue values.',
+        },
+      ],
+    },
+    {
+      id: 'q3-fanout-join',
+      prompt: 'Joining orders to order_items and order_payments in a single SELECT inflates SUM(oi.unit_price * oi.quantity). How do you fix it?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Wrap the sum in DISTINCT SUM(...).',
+          explanation: 'SUM(DISTINCT ...) corrupts legitimate identical line-item prices across different items.',
+        },
+        {
+          label: 'B',
+          text: 'Switch the INNER JOIN to a LEFT JOIN.',
+          explanation: 'LEFT JOIN preserves unmatched parent rows and still multiplies matched child rows.',
+        },
+        {
+          label: 'C',
+          text: 'Pre-aggregate order_items and order_payments to order_id grain in separate CTEs before joining to orders.',
+          explanation: 'Collapsing each 1-to-N child table to 1-to-1 order_id grain eliminates cross-child Cartesian fan-out.',
+        },
+        {
+          label: 'D',
+          text: 'Add GROUP BY order_id without changing the joins.',
+          explanation: 'Grouping after the fan-out join still sums duplicated rows inside each order_id group.',
+        },
+      ],
+    },
+    {
+      id: 'q4-percentile-rounding',
+      prompt: 'When computing p95_to_median_ratio in SQL, why should you divide the unrounded PERCENTILE_CONT expressions before rounding?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'PERCENTILE_CONT fails inside ROUND().',
+          explanation: 'ROUND accepts any numeric expression, including PERCENTILE_CONT.',
+        },
+        {
+          label: 'B',
+          text: 'SQL prohibits dividing two rounded floats.',
+          explanation: 'Dividing rounded floats is valid syntax but loses intermediate precision.',
+        },
+        {
+          label: 'C',
+          text: 'Rounding before division automatically casts integers to booleans.',
+          explanation: 'ROUND preserves numeric types and never casts to boolean.',
+        },
+        {
+          label: 'D',
+          text: 'Dividing pre-rounded medians amplifies rounding error in the ratio, whereas dividing full-precision floats and rounding once preserves accuracy.',
+          explanation: 'Avoiding intermediate rounding error prevents off-by-0.01 discrepancies against reference test suites.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (date spine or interval RANGE frame for sparse dates), 2-A (RANK skips rank 2 when two tie at 1), 3-C (pre-aggregate
+    child tables to parent grain before joining), 4-D (divide full-precision percentiles before rounding).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'DuckDB Window Functions Reference',
+      url: 'https://duckdb.org/docs/sql/functions/window_functions.html',
+      note: 'Detailed syntax and frame semantics for RANK, DENSE_RANK, ROW_NUMBER, RANGE intervals, and QUALIFY.',
+    },
+    {
+      title: 'PostgreSQL Ordered-Set Aggregate Functions',
+      url: 'https://www.postgresql.org/docs/current/functions-aggregate.html#FUNCTIONS-ORDEREDSET-TABLE',
+      note: 'Specification for PERCENTILE_CONT and PERCENTILE_DISC across analytical SQL engines.',
+    },
+    {
+      title: 'Use The Index, Luke: Top-N Queries',
+      url: 'https://use-the-index-luke.com/sql/partial-results/top-n-queries',
+      note: 'Why window ranking and execution-plan limits behave differently across OLAP and OLTP databases.',
+    },
+  ]}
+/>

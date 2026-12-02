@@ -1,0 +1,302 @@
+---
+title: GDPR Erasure and Right to Be Forgotten
+description: Implement GDPR Article 17 and CCPA erasure workflows across immutable Parquet lakes using Iceberg deletes with snapshot expiration, crypto-shredding, and resurrection-proof erasure ledgers.
+track: production
+module: governance-and-security
+moduleNumber: 17
+order: 4
+difficulty: advanced
+estimatedMinutes: 25
+prerequisites:
+  - masking-hashing-and-tokenization
+  - row-and-column-level-security
+tags:
+  - gdpr
+  - ccpa
+  - right-to-erasure
+  - crypto-shredding
+  - iceberg
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+A European customer invokes GDPR Article 17 ("Right to Erasure"), requiring your company to purge their personal data within 30 days. Your transactional Postgres app deletes the user row in 5 milliseconds, yet their name, email, and address still sit inside 900 immutable Bronze Parquet files on S3, three Kafka compacted partitions, 30 days of Iceberg time-travel snapshots, and last month's warehouse backups. Even worse, two weeks later an engineer backfills January's raw S3 dump and accidentally resurrects the erased customer! Engineering compliant deletion on append-only analytical lakes demands deliberate architecture.
+
+## Core idea
+
+Immutable columnar files conflict directly with single-row deletions (`O(N)` full-file rewrites for one deleted subject). Production platforms reconcile analytical scale with privacy laws using four complementary mechanisms:
+
+1. **Lakehouse Row Deletes + Snapshot Expiration (`VACUUM`):**
+   Modern table formats (Apache Iceberg, Delta Lake, Hudi) support SQL `DELETE FROM` or `MERGE` using positional/equality delete files or copy-on-write compaction. Crucially, executing `DELETE` only writes a _new_ snapshot while retaining old snapshots for time travel! You must schedule **snapshot expiration** (`expire_snapshots`) and **orphan file cleanup (`VACUUM`)** strictly inside your compliance SLA window (for example, 7 to 14 days rather than 90 days) so deleted records become physically unreachable via `VERSION AS OF`.
+2. **Crypto-Shredding (Per-Subject Key Destruction):**
+   When rewriting thousands of historical Parquet files or immutable backups is infeasible, encrypt each customer's PII fields using a unique **per-subject Data Encryption Key (DEK)** stored in an isolated keystore (`subject_id -> key_bytes`). On receiving a valid erasure request, simply delete that user's DEK from the keystore! Every immutable Parquet file, Kafka log segment, and cold snapshot containing that ciphertext becomes mathematically unrecoverable instantly with zero file rewrites.
+3. **Decoupling PII Dimensions from Financial Fact Tables:**
+   Keep accounting facts (`retail_orders`, `total`, `invoice_at`) free of cleartext PII (`first_name`, `last_name`, `email`), referencing only a pseudonymous surrogate key (`customer_id`). On erasure, nullify or overwrite PII attributes in `dim_customers` (`NULL` / `'ERASED'`) so statutory financial totals (`SUM(total)`) remain auditable and accurate without retaining personal identities.
+4. **Resurrection-Proof Erasure Ledger + Audit Verification:**
+   Maintain an append-only `erasure_ledger` recording `(erased_subject_token, requested_at, erased_at)` using a one-way token (never cleartext PII!). Every historical backfill job and CDC replay filters incoming rows against `erasure_ledger` before writing to Silver/Gold, preventing deleted customers from reappearing from archived raw drops. Finally, run an automated **post-erasure audit query** confirming zero residual cleartext rows remain and every request completed within the 30-day statutory window.
+
+```mermaid
+flowchart LR
+  Req["GDPR Erasure Request (30-Day SLA)"] --> Ledger["Append to Erasure Ledger (Tokenized ID)"]
+  Ledger -->|"Block Backfill Resurrection"| Backfill["Backfill / CDC Replay Filter"]
+  Req --> Dim["Nullify Dim PII (Preserve Fact Totals)"]
+  Dim --> Expire["Expire Snapshots & VACUUM (Purge Time Travel)"]
+  Req --> Shred["Delete Per-Subject DEK (Crypto-Shredding)"]
+  Expire --> Audit["Post-Erasure Compliance Audit"]
+  Shred --> Audit
+```
+
+## Worked example
+
+First, simulate a GDPR Article 17 erasure and compliance audit in DuckDB over `retail_customers` and `retail_orders`. Suppose customers `2` and `12` requested erasure within 8 days of request: we scrub `first_name`, `last_name`, and `city` in `post_erasure_customers`, preserve exact `retail_orders` revenue totals (`2328.60`), and verify SLA compliance:
+
+```sql
+WITH erasure_requests(customer_id, requested_at, erased_at) AS (
+  VALUES
+    (2, DATE '2025-11-01', DATE '2025-11-05'),
+    (12, DATE '2025-11-10', DATE '2025-11-18')
+),
+post_erasure_customers AS (
+  SELECT
+    c.customer_id,
+    CASE WHEN er.customer_id IS NOT NULL THEN NULL ELSE c.first_name END AS first_name,
+    CASE WHEN er.customer_id IS NOT NULL THEN NULL ELSE c.last_name END AS last_name,
+    CASE WHEN er.customer_id IS NOT NULL THEN 'ERASED' ELSE c.city END AS city,
+    c.country
+  FROM retail_customers c
+  LEFT JOIN erasure_requests er USING (customer_id)
+)
+SELECT
+  COUNT(*) AS total_dim_rows,
+  COUNT(*) FILTER (WHERE first_name IS NULL AND city = 'ERASED') AS erased_dim_rows,
+  (SELECT ROUND(SUM(total), 2) FROM retail_orders) AS preserved_total_revenue,
+  (SELECT COUNT(*) FROM erasure_requests WHERE DATE_DIFF('day', requested_at, erased_at) <= 30) AS requests_within_30d_sla
+FROM post_erasure_customers;
+```
+
+DuckDB output:
+
+```text
+total_dim_rows | erased_dim_rows | preserved_total_revenue | requests_within_30d_sla
+---------------+-----------------+-------------------------+------------------------
+            59 |               2 |                 2328.60 |                       2
+```
+
+All `59` customer dimension keys stay structurally intact for joins while `2` erased rows hold zero personal names or cities, global revenue remains `2328.60` for accounting audits, and both requests finished within the `30`-day SLA.
+
+Second, demonstrate **crypto-shredding** and **backfill resurrection prevention** in Python using per-subject encryption keys and an `erased_ids` ledger filter:
+
+```python
+import base64
+import hashlib
+
+MASTER_KEY = b"erasure-demo-master"
+
+
+def xor_cipher(data: bytes, key: bytes) -> bytes:
+    stream = hashlib.sha256(key).digest()
+    return bytes(b ^ stream[i % len(stream)] for i, b in enumerate(data))
+
+
+keystore = {
+    "cust_2": hashlib.sha256(MASTER_KEY + b":cust_2:v1").digest(),
+    "cust_12": hashlib.sha256(MASTER_KEY + b":cust_12:v1").digest(),
+}
+lake_records = {
+    "cust_2": base64.b64encode(xor_cipher(b"Leonie Kohler", keystore["cust_2"])).decode(),
+    "cust_12": base64.b64encode(xor_cipher(b"Roberto Almeida", keystore["cust_12"])).decode(),
+}
+
+# Execute GDPR erasure for cust_2 by shredding its dedicated DEK and recording in ledger
+erased_ids = {"cust_2"}
+keystore.pop("cust_2", None)
+
+for cid, ct in lake_records.items():
+    if cid not in keystore:
+        print(cid, "-> <CRYPTO_SHREDDED>")
+    else:
+        pt = xor_cipher(base64.b64decode(ct), keystore[cid]).decode()
+        print(cid, "->", pt)
+
+backfill_batch = [
+    {"customer_id": "cust_2", "name": "Leonie Kohler"},
+    {"customer_id": "cust_12", "name": "Roberto Almeida"},
+]
+safe_backfill = [r for r in backfill_batch if r["customer_id"] not in erased_ids]
+print("backfill_after_erasure_ledger:", safe_backfill)
+```
+
+Python output:
+
+```text
+cust_2 -> <CRYPTO_SHREDDED>
+cust_12 -> Roberto Almeida
+backfill_after_erasure_ledger: [{'customer_id': 'cust_12', 'name': 'Roberto Almeida'}]
+```
+
+Notice how deleting `cust_2` from `keystore` renders the encrypted `lake_records["cust_2"]` ciphertext permanently unreadable without rewriting `lake_records`, while `safe_backfill` drops `cust_2` automatically when replaying historical raw archives. (In production, use authenticated symmetric encryption like AES-GCM from `cryptography` rather than a stream demonstration.)
+
+## Common mistakes
+
+- **Running `DELETE FROM table WHERE customer_id = ...` in Iceberg/Delta while keeping 90-day time-travel retention:** Symptom: current `SELECT` shows the user gone, yet querying `TIMESTAMP AS OF 45 DAYS AGO` returns full cleartext PII past the 30-day GDPR deadline. Fix: align `expire_snapshots` and `VACUUM` retention strictly below your legal erasure SLA (e.g., 7 days) and verify expired snapshots cannot recover erased subjects.
+- **Replaying raw S3 Bronze archives or CDC topics during a backfill without checking an erasure ledger:** Symptom: customer `cust_2` is legally deleted in January, an engineer backfills 2024 Bronze logs in March, and `cust_2` reappears in production dashboards. Fix: maintain an immutable tokenized `erasure_ledger` and anti-join every backfill and CDC compaction pipeline against it.
+- **Storing cleartext `email` inside the GDPR erasure audit log itself:** Symptom: to prove compliance, engineers log `erased_email = "alice@example.com"` in `erasure_audit_log`, violating the very erasure request! Fix: record only a one-way cryptographic receipt (`HMAC` digest or internal UUID) plus timestamp metadata.
+- **Deleting financial order facts blindly instead of scrubbing customer PII attributes:** Symptom: deleting rows from `retail_orders` corrupts historical quarterly revenue ledgers required for tax and financial audits. Fix: separate PII dimensions from financial facts and scrub/nullify personal attributes while retaining anonymized accounting totals.
+
+## Practice
+
+Audit GDPR erasure compliance in DuckDB and verify deterministic pseudonymization across scrubbed schemas:
+
+- <a href={withBase('/problems/sql-144-gdpr-right-to-erasure-audit/')}>GDPR Right to Erasure Audit</a>: verify zero residual cleartext PII rows and check 30-day SLA compliance across erasure requests.
+- <a href={withBase('/problems/sql-142-deterministic-sha256-pii-masking/')}>Deterministic SHA-256 PII Masking</a>: decouple joinable tokens from cleartext attributes cleanly.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="governance-gdpr-erasure"
+  questions={[
+    {
+      id: 'q1-time-travel-trap',
+      prompt: 'Why is running DELETE FROM silver.customers WHERE customer_id = 42 insufficient by itself for GDPR erasure in Iceberg or Delta Lake?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Iceberg does not support WHERE clauses on DELETE.',
+          explanation: 'Iceberg and Delta execute filtered DELETE statements cleanly, yet retain prior snapshots.',
+        },
+        {
+          label: 'B',
+          text: 'Immutable old Parquet files and historical snapshots still retain the deleted PII until expire_snapshots and VACUUM physically purge them.',
+          explanation: 'Time-travel snapshots must expire within the erasure SLA so deleted records cannot be read via historical versions.',
+        },
+        {
+          label: 'C',
+          text: 'DELETE converts Parquet into CSV.',
+          explanation: 'Deletes write new metadata snapshots or delete files in Parquet/ORC.',
+        },
+        {
+          label: 'D',
+          text: 'DELETE removes the column definition from the catalog.',
+          explanation: 'DELETE removes rows while keeping table schema unchanged.',
+        },
+      ],
+    },
+    {
+      id: 'q2-crypto-shredding',
+      prompt: 'How does crypto-shredding avoid rewriting thousands of immutable Bronze files and cold backups during an erasure request?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'It compresses old files with Zstandard.',
+          explanation: 'Compression reduces size without destroying recoverability.',
+        },
+        {
+          label: 'B',
+          text: 'It replaces SQL tables with NoSQL.',
+          explanation: 'Crypto-shredding works on any storage engine.',
+        },
+        {
+          label: 'C',
+          text: 'Each subject’s PII is encrypted with a dedicated per-subject Data Encryption Key (DEK); deleting that key renders all existing copies unreadable instantly.',
+          explanation: 'Key destruction eliminates cleartext recoverability across immutable archives without file rewrites.',
+        },
+        {
+          label: 'D',
+          text: 'It blocks all SELECT queries for 30 days.',
+          explanation: 'Only the shredded subject’s key is removed; other customers remain readable normally.',
+        },
+      ],
+    },
+    {
+      id: 'q3-resurrection-bug',
+      prompt: 'How can a previously erased customer reappear in a Gold mart months after GDPR deletion?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'A historical backfill or CDC compaction replays older raw archives without anti-joining against an erasure ledger.',
+          explanation: 'Always filter backfills and CDC pipelines against a tokenized erasure ledger before landing rows.',
+        },
+        {
+          label: 'B',
+          text: 'Running COUNT(*) restores deleted rows.',
+          explanation: 'Read queries never restore deleted rows.',
+        },
+        {
+          label: 'C',
+          text: 'Rotating KMS keys decrypts shredded rows.',
+          explanation: 'Rotating remaining keys does not recreate a deleted per-subject key.',
+        },
+        {
+          label: 'D',
+          text: 'Switching from batch to streaming resets schemas.',
+          explanation: 'Execution mode changes do not invent deleted personal rows.',
+        },
+      ],
+    },
+    {
+      id: 'q4-financial-integrity',
+      prompt: 'How do teams fulfill GDPR erasure while preserving legally required historical revenue totals in financial fact tables?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Delete the entire monthly revenue partition.',
+          explanation: 'Deleting financial aggregates breaks statutory accounting records.',
+        },
+        {
+          label: 'B',
+          text: 'Keep cleartext emails in retail_orders forever.',
+          explanation: 'Retaining unnecessary cleartext PII violates GDPR data minimization.',
+        },
+        {
+          label: 'C',
+          text: 'Disable GDPR logging for finance tables.',
+          explanation: 'Compliance requires auditable privacy controls across all systems.',
+        },
+        {
+          label: 'D',
+          text: 'Store only pseudonymous surrogate keys on fact tables and scrub/nullify personal attributes on the customer dimension.',
+          explanation: 'Decoupling PII dimensions from immutable facts protects privacy and accounting accuracy simultaneously.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (expire_snapshots and VACUUM must purge historical time-travel copies), 2-C (crypto-shredding destroys per-subject
+    DEKs), 3-A (erasure ledgers prevent historical backfills from resurrecting deleted subjects), 4-D (scrubbing PII dimensions preserves pseudonymous financial fact totals).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Apache Iceberg: Snapshot Expiration & Delete Maintenance',
+      url: 'https://iceberg.apache.org/docs/latest/maintenance/',
+      note: 'Procedures for expiring old snapshots and removing orphan data files safely.',
+    },
+    {
+      title: 'GDPR Article 17: Right to Erasure Official Text',
+      url: 'https://gdpr-info.eu/art-17-gdpr/',
+      note: 'Legal requirements, statutory exceptions (accounting obligations), and response timelines.',
+    },
+    {
+      title: 'Martin Fowler / Thoughtworks: Crypto-Shredding Pattern for Event Logs',
+      url: 'https://www.confluent.io/blog/handling-gdpr-with-apache-kafka-and-crypto-shredding/',
+      note: 'Applying per-subject DEKs cleanly across immutable Kafka logs and lakehouse files.',
+    },
+  ]}
+/>

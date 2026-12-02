@@ -1,0 +1,121 @@
+---
+id: sql-137-wikimedia-hot-vs-cold-tier-bytes
+title: Hot vs Cold Cloud Storage Tier Sizing and Cost
+type: sql
+difficulty: intermediate
+module: infrastructure-and-cloud
+tags:
+  - cloud-storage
+  - lifecycle-tiers
+  - cost-control
+  - wikimedia
+datasets:
+  - wikimedia_pageviews
+prompt: "Model cloud object-storage tiering across wikimedia_pageviews by classifying each row's views into storage_tier: '01_hot' (views >= 1000, $0.023 per GB), '02_warm' (views BETWEEN 200 AND 999, $0.0125 per GB), or '03_cold' (views < 200, $0.004 per GB). Because legacy response_bytes is zero in the dump, estimate served cache footprint per row as views * 65536.0 bytes (64 KB per view). Aggregate by project and storage_tier returning project, storage_tier, page_count (COUNT(*)), total_views (SUM(views)), modeled_gb (ROUND(SUM(views * 65536.0) / (1024.0 * 1024.0 * 1024.0), 2)), view_share_pct (ROUND(100.0 * SUM(views) / SUM(SUM(views)) OVER (PARTITION BY project), 2)), and monthly_storage_cost_usd (ROUND((SUM(views * 65536.0) / (1024.0 * 1024.0 * 1024.0)) * tier_rate, 2)), ordered by project ASC, storage_tier ASC."
+starterCode: |
+  WITH tiered AS (
+    SELECT
+      project,
+      views,
+      CASE
+        WHEN views >= 1000 THEN '01_hot'
+        WHEN views >= 200 THEN '02_warm'
+        ELSE '03_cold'
+      END AS storage_tier,
+      CASE
+        WHEN views >= 1000 THEN 0.023
+        WHEN views >= 200 THEN 0.0125
+        ELSE 0.004
+      END AS tier_rate
+    FROM wikimedia_pageviews
+  )
+  SELECT
+    project,
+    storage_tier,
+    COUNT(*) AS page_count,
+    SUM(views) AS total_views
+  FROM tiered
+  -- Add modeled_gb, view_share_pct, and monthly_storage_cost_usd
+  GROUP BY project, storage_tier
+  ORDER BY project ASC, storage_tier ASC;
+hints:
+  - 'Convert modeled bytes to gigabytes using SUM(views * 65536.0) / (1024.0 * 1024.0 * 1024.0).'
+  - 'Compute view_share_pct within each project via SUM(SUM(views)) OVER (PARTITION BY project).'
+  - 'Multiply the unrounded GB total by MAX(tier_rate) before ROUND(..., 2) for monthly_storage_cost_usd.'
+expectedQuery: |
+  WITH tiered AS (
+    SELECT
+      project,
+      views,
+      CASE
+        WHEN views >= 1000 THEN '01_hot'
+        WHEN views >= 200 THEN '02_warm'
+        ELSE '03_cold'
+      END AS storage_tier,
+      CASE
+        WHEN views >= 1000 THEN 0.023
+        WHEN views >= 200 THEN 0.0125
+        ELSE 0.004
+      END AS tier_rate
+    FROM wikimedia_pageviews
+  )
+  SELECT
+    project,
+    storage_tier,
+    COUNT(*) AS page_count,
+    SUM(views) AS total_views,
+    ROUND(SUM(views * 65536.0) / (1024.0 * 1024.0 * 1024.0), 2) AS modeled_gb,
+    ROUND(100.0 * SUM(views) / SUM(SUM(views)) OVER (PARTITION BY project), 2) AS view_share_pct,
+    ROUND(
+      (SUM(views * 65536.0) / (1024.0 * 1024.0 * 1024.0)) * MAX(tier_rate),
+      2
+    ) AS monthly_storage_cost_usd
+  FROM tiered
+  GROUP BY project, storage_tier
+  ORDER BY project ASC, storage_tier ASC;
+orderByMatters: true
+solution: |
+  WITH tiered AS (
+    SELECT
+      project,
+      views,
+      CASE
+        WHEN views >= 1000 THEN '01_hot'
+        WHEN views >= 200 THEN '02_warm'
+        ELSE '03_cold'
+      END AS storage_tier,
+      CASE
+        WHEN views >= 1000 THEN 0.023
+        WHEN views >= 200 THEN 0.0125
+        ELSE 0.004
+      END AS tier_rate
+    FROM wikimedia_pageviews
+  )
+  SELECT
+    project,
+    storage_tier,
+    COUNT(*) AS page_count,
+    SUM(views) AS total_views,
+    ROUND(SUM(views * 65536.0) / (1024.0 * 1024.0 * 1024.0), 2) AS modeled_gb,
+    ROUND(100.0 * SUM(views) / SUM(SUM(views)) OVER (PARTITION BY project), 2) AS view_share_pct,
+    ROUND(
+      (SUM(views * 65536.0) / (1024.0 * 1024.0 * 1024.0)) * MAX(tier_rate),
+      2
+    ) AS monthly_storage_cost_usd
+  FROM tiered
+  GROUP BY project, storage_tier
+  ORDER BY project ASC, storage_tier ASC;
+explanation: Routing 86%+ of infrequently read pages to low-cost cold storage ($0.004/GB) while keeping only the top 1% hot tier in Standard storage ($0.023/GB) cuts long-tail storage bills dramatically.
+---
+
+Cloud object stores (S3 Standard vs Standard-IA vs Glacier Instant Retrieval) offer steep discounts for cold data. Modeling access tiers before writing S3 Lifecycle rules shows how much footprint sits in the long tail.
+
+Classify `wikimedia_pageviews` into `storage_tier`:
+
+- `'01_hot'` (`views >= 1000`, `0.023` USD/GB)
+- `'02_warm'` (`views BETWEEN 200 AND 999`, `0.0125` USD/GB)
+- `'03_cold'` (`views < 200`, `0.004` USD/GB)
+
+Using `views * 65536.0` modeled bytes per row, group by `(project, storage_tier)` and return `project`, `storage_tier`, `page_count`, `total_views`, `modeled_gb`, `view_share_pct` (within each `project`), and `monthly_storage_cost_usd`.
+
+Order by `project ASC, storage_tier ASC`.

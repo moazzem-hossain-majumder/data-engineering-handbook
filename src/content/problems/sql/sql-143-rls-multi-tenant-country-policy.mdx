@@ -1,0 +1,115 @@
+---
+id: sql-143-rls-multi-tenant-country-policy
+title: Multi-Tenant Row-Level Security Entitlement Policy
+type: sql
+difficulty: intermediate
+module: governance-and-security
+tags:
+  - governance
+  - row-level-security
+  - multi-tenant
+  - retail
+datasets:
+  - retail_orders
+  - retail_customers
+prompt: "Implement a multi-tenant Row-Level Security (RLS) policy join mapping regional tenant roles to authorized countries across retail_customers and retail_orders. Define an entitlement CTE tenant_policy(tenant_id, allowed_country) with rows ('amer_north', 'USA'), ('amer_north', 'Canada'), ('amer_latam', 'Brazil'), ('amer_latam', 'Argentina'), ('amer_latam', 'Chile'), ('emea_west', 'France'), ('emea_west', 'Germany'), ('emea_west', 'United Kingdom'), ('emea_west', 'Portugal'), ('apac_south', 'India'), and ('apac_south', 'Australia'). Inner-join tenant_policy p to retail_customers c ON c.country = p.allowed_country and left-join retail_orders o ON o.customer_id = c.customer_id. Aggregate by p.tenant_id, p.allowed_country returning tenant_id, allowed_country, authorized_customers (COUNT(DISTINCT c.customer_id)), authorized_reps (COUNT(DISTINCT c.support_rep_id)), authorized_orders (COUNT(o.invoice_id)), and authorized_revenue (ROUND(COALESCE(SUM(o.total), 0.0), 2)), ordered by tenant_id ASC, authorized_revenue DESC, allowed_country ASC."
+starterCode: |
+  WITH tenant_policy(tenant_id, allowed_country) AS (
+    VALUES
+      ('amer_north', 'USA'),
+      ('amer_north', 'Canada'),
+      ('amer_latam', 'Brazil'),
+      ('amer_latam', 'Argentina'),
+      ('amer_latam', 'Chile'),
+      ('emea_west', 'France'),
+      ('emea_west', 'Germany'),
+      ('emea_west', 'United Kingdom'),
+      ('emea_west', 'Portugal'),
+      ('apac_south', 'India'),
+      ('apac_south', 'Australia')
+  )
+  SELECT
+    p.tenant_id,
+    p.allowed_country,
+    COUNT(DISTINCT c.customer_id) AS authorized_customers
+  FROM tenant_policy p
+  JOIN retail_customers c
+    ON c.country = p.allowed_country
+  -- LEFT JOIN retail_orders and compute authorized_reps, authorized_orders, and authorized_revenue
+  GROUP BY p.tenant_id, p.allowed_country
+  ORDER BY p.tenant_id ASC, p.allowed_country ASC;
+hints:
+  - 'Join retail_customers c on c.country = p.allowed_country, then LEFT JOIN retail_orders o on o.customer_id = c.customer_id.'
+  - 'Use COUNT(DISTINCT c.customer_id) and COUNT(DISTINCT c.support_rep_id) because joining retail_orders fans out each customer across multiple invoices.'
+  - 'Compute ROUND(COALESCE(SUM(o.total), 0.0), 2) AS authorized_revenue and order by p.tenant_id ASC, authorized_revenue DESC, p.allowed_country ASC.'
+expectedQuery: |
+  WITH tenant_policy(tenant_id, allowed_country) AS (
+    VALUES
+      ('amer_north', 'USA'),
+      ('amer_north', 'Canada'),
+      ('amer_latam', 'Brazil'),
+      ('amer_latam', 'Argentina'),
+      ('amer_latam', 'Chile'),
+      ('emea_west', 'France'),
+      ('emea_west', 'Germany'),
+      ('emea_west', 'United Kingdom'),
+      ('emea_west', 'Portugal'),
+      ('apac_south', 'India'),
+      ('apac_south', 'Australia')
+  )
+  SELECT
+    p.tenant_id,
+    p.allowed_country,
+    COUNT(DISTINCT c.customer_id) AS authorized_customers,
+    COUNT(DISTINCT c.support_rep_id) AS authorized_reps,
+    COUNT(o.invoice_id) AS authorized_orders,
+    ROUND(COALESCE(SUM(o.total), 0.0), 2) AS authorized_revenue
+  FROM tenant_policy p
+  JOIN retail_customers c
+    ON c.country = p.allowed_country
+  LEFT JOIN retail_orders o
+    ON o.customer_id = c.customer_id
+  GROUP BY p.tenant_id, p.allowed_country
+  ORDER BY p.tenant_id ASC, authorized_revenue DESC, p.allowed_country ASC;
+orderByMatters: true
+solution: |
+  WITH tenant_policy(tenant_id, allowed_country) AS (
+    VALUES
+      ('amer_north', 'USA'),
+      ('amer_north', 'Canada'),
+      ('amer_latam', 'Brazil'),
+      ('amer_latam', 'Argentina'),
+      ('amer_latam', 'Chile'),
+      ('emea_west', 'France'),
+      ('emea_west', 'Germany'),
+      ('emea_west', 'United Kingdom'),
+      ('emea_west', 'Portugal'),
+      ('apac_south', 'India'),
+      ('apac_south', 'Australia')
+  )
+  SELECT
+    p.tenant_id,
+    p.allowed_country,
+    COUNT(DISTINCT c.customer_id) AS authorized_customers,
+    COUNT(DISTINCT c.support_rep_id) AS authorized_reps,
+    COUNT(o.invoice_id) AS authorized_orders,
+    ROUND(COALESCE(SUM(o.total), 0.0), 2) AS authorized_revenue
+  FROM tenant_policy p
+  JOIN retail_customers c
+    ON c.country = p.allowed_country
+  LEFT JOIN retail_orders o
+    ON o.customer_id = c.customer_id
+  GROUP BY p.tenant_id, p.allowed_country
+  ORDER BY p.tenant_id ASC, authorized_revenue DESC, p.allowed_country ASC;
+explanation: Driving Row-Level Security from an explicit entitlement mapping table decouples tenant access rules from SQL view definitions and cleanly isolates regional customer and order metrics.
+---
+
+Warehouse **Row-Level Security (RLS)** enforces multi-tenant isolation by joining fact and dimension tables against an explicit entitlement mapping table rather than hard-coding role names inside application queries.
+
+Using the `tenant_policy(tenant_id, allowed_country)` mapping across `'amer_north'`, `'amer_latam'`, `'emea_west'`, and `'apac_south'`:
+
+1. Join `tenant_policy p` to `retail_customers c` on `c.country = p.allowed_country`.
+2. `LEFT JOIN retail_orders o` on `o.customer_id = c.customer_id`.
+3. Aggregate by `(tenant_id, allowed_country)` returning `tenant_id`, `allowed_country`, `authorized_customers`, `authorized_reps`, `authorized_orders`, and `authorized_revenue`.
+
+Order by `tenant_id ASC, authorized_revenue DESC, allowed_country ASC`.

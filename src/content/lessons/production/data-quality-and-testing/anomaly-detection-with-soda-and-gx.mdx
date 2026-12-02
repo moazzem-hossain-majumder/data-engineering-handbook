@@ -1,0 +1,328 @@
+---
+title: Anomaly Detection with Soda and Great Expectations
+description: Catch silent volume drops, statistical Z-score outliers, and feature distribution drift using SodaCL anomaly rules, Great Expectations checkpoints, and PSI monitors.
+track: production
+module: data-quality-and-testing
+moduleNumber: 14
+order: 4
+difficulty: intermediate
+estimatedMinutes: 25
+prerequisites:
+  - warehouse-testing-with-dbt-and-sql
+tags:
+  - soda
+  - great-expectations
+  - anomaly-detection
+  - z-score
+  - psi
+  - drift
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Static threshold checks (`row_count > 0`, `fare_amount IS NOT NULL`) cannot detect silent operational drift. Suppose a partner webhook silently drops European traffic so daily rows fall from 120,000 to 42,000, or a sensor calibration bug inflates precipitation readings 10x, or an ML churn feature shifts distribution after an app redesign. Every row has valid types and zero `NULL`s, so static SQL tests pass green while model accuracy collapses. **Automated anomaly detection** and **distribution drift checks** compare live pipeline metrics against rolling baselines before poisoned batches reach analytics or ML scoring.
+
+## Core idea
+
+Two specialized open-source frameworks sit alongside dbt for runtime profiling and anomaly checks:
+
+1. **Soda Core / SodaCL:** Expresses checks in human-readable YAML (`checks.yml`) and pushes SQL aggregations directly into DuckDB, Snowflake, BigQuery, or Spark. Soda tracks historical check snapshots so `anomaly detection` rules flag sudden shifts in `row_count`, `missing_percent`, or `avg` against learned baselines without hand-tuning hard thresholds on every table.
+2. **Great Expectations (GX):** Organizes validation into reusable **Expectation Suites** (such as `expect_column_values_to_be_between` and `expect_column_kl_divergence_to_be_less_than`), executes them via **Checkpoints** against Pandas/Spark/SQL backends, and renders browsable HTML **Data Docs** auditing every batch result.
+
+```yaml
+checks for open_meteo_weather:
+  - row_count > 1400
+  - missing_count(precip_mm) = 0
+  - anomaly score for avg(precip_mm) < 3:
+      warn: when > 2.5
+      fail: when > 4.0
+```
+
+Two complementary statistical engines power warehouse and Python anomaly monitors:
+
+- **Rolling Z-Score (and MAD):** Measures how many standard deviations (`sigma`) an observation `x` sits from its trailing window mean `mu` using `z = (x - mu) / sigma`. Values with `abs(z) >= 3.0` warrant review. When extreme historical spikes pollute `sigma`, substitute **Median Absolute Deviation (MAD)** (`1.4826 * median(|x - median(x)|)`) so one past storm cannot mask future anomalies.
+- **Population Stability Index (PSI):** Compares a categorical or binned numeric distribution between an expected baseline `E` and current batch `A`: `PSI = sum((A_i - E_i) * ln(A_i / E_i))`. Standard production cutoffs classify `PSI < 0.10` as stable, `0.10 <= PSI < 0.25` as moderate shift (warn), and `PSI >= 0.25` as severe distribution drift (halt or retrain).
+
+```mermaid
+flowchart LR
+  Batch["New Data Batch (SQL / DataFrame)"] -->|"Pushdown Aggregations"| Soda["SodaCL / GX Checkpoint"]
+  History["Rolling Historical Metrics (14-30d)"] -->|"Compute mu, sigma, or Baseline Bins"| Score{"Score: |z| or PSI?"}
+  Soda --> Score
+  Score -->|"|z| < 3 and PSI < 0.10"| Pass["PASS (Publish Batch)"]
+  Score -->|"Moderate Shift"| Warn["WARN (Log to Data Docs + Slack)"]
+  Score -->|"Extreme Outlier / PSI >= 0.25"| Alert["FAIL (Trigger Alert / Halt Downstream)"]
+```
+
+**Picking Between SodaCL and Great Expectations in Production:** Both tools cover statistical profiling and metric alerts, yet fit slightly different team workflows. SodaCL shines when analytics engineers want concise, Git-reviewed YAML files co-located beside dbt models that push aggregations (`AVG`, `PERCENTILE`, `missing_count`, freshness checks) down to DuckDB or cloud warehouses without writing boilerplate Python. Great Expectations excels when Python data platforms need programmatic DataFrame assertions in Spark/Pandas ETL stages, custom multi-column domain rules, and static HTML Data Docs artifacts archived in S3 for compliance audits. In practice, teams run lightweight freshness and Z-score anomaly gates on every hourly partition via Soda/SQL, and trigger weekly or model-training PSI drift checkpoints before publishing ML feature tables.
+
+## Worked example
+
+First, detect extreme precipitation anomalies per city across the 2024 `open_meteo_weather` series in DuckDB using window-based Z-scores (`z >= 6.0` isolates the sharpest 2024 storm spikes):
+
+```sql
+WITH city_stats AS (
+  SELECT
+    city,
+    obs_date,
+    precip_mm,
+    AVG(precip_mm) OVER (PARTITION BY city) AS mean_precip,
+    STDDEV_SAMP(precip_mm) OVER (PARTITION BY city) AS sd_precip
+  FROM open_meteo_weather
+)
+SELECT
+  city,
+  obs_date,
+  ROUND(precip_mm, 1) AS precip_mm,
+  ROUND(mean_precip, 2) AS mean_precip,
+  ROUND((precip_mm - mean_precip) / NULLIF(sd_precip, 0), 2) AS z_score
+FROM city_stats
+WHERE (precip_mm - mean_precip) / NULLIF(sd_precip, 0) >= 6.0
+ORDER BY z_score DESC;
+```
+
+DuckDB output:
+
+```text
+city          | obs_date   | precip_mm | mean_precip | z_score
+--------------+------------+-----------+-------------+--------
+London        | 2024-09-23 |      51.6 |        2.44 |   10.26
+New York      | 2024-03-23 |      63.6 |        3.51 |    7.43
+San Francisco | 2024-12-14 |      46.7 |        2.18 |    7.04
+San Francisco | 2024-02-01 |      44.2 |        2.18 |    6.64
+San Francisco | 2024-11-22 |      41.7 |        2.18 |    6.25
+Tokyo         | 2024-06-18 |      68.7 |        4.70 |    6.10
+```
+
+London's `51.6 mm` rainfall on `2024-09-23` registers `z_score = 10.26` against its `2.44 mm` daily baseline, whereas `68.7 mm` in Tokyo scores `6.10` because Tokyo has a wetter baseline (`4.70 mm`) and higher variance. Partitioning baselines per `city` prevents wet climates from masking anomalies in dry climates.
+
+Second, implement a pure-Python **Population Stability Index (PSI)** drift detector comparing early-January (`days 1-15`) vs late-January (`days 16-31`) fare buckets from `nyc_yellow_taxi.parquet`, plus a synthetic corrupted batch simulating a 100x currency unit shift:
+
+```python
+import math
+import os
+import duckdb
+
+
+def compute_psi(expected_counts: dict[str, int], actual_counts: dict[str, int], eps: float = 1e-6) -> float:
+    exp_total = sum(expected_counts.values())
+    act_total = sum(actual_counts.values())
+    psi = 0.0
+    for bucket in expected_counts:
+        e_pct = max(expected_counts[bucket] / exp_total, eps)
+        a_pct = max(actual_counts.get(bucket, 0) / act_total, eps)
+        psi += (a_pct - e_pct) * math.log(a_pct / e_pct)
+    return round(psi, 4)
+
+
+def classify_psi(psi: float) -> str:
+    if psi >= 0.25:
+        return "SEVERE_DRIFT"
+    if psi >= 0.10:
+        return "MODERATE_SHIFT"
+    return "STABLE"
+
+
+data_dir = os.environ.get("DATA_DIR", "public/data")
+con = duckdb.connect()
+rows = con.execute(
+    f"""
+    SELECT
+      CASE WHEN EXTRACT(DAY FROM pickup_at) <= 15 THEN 'baseline' ELSE 'current' END AS period,
+      CASE
+        WHEN fare_amount < 10 THEN 'under_10'
+        WHEN fare_amount < 25 THEN '10_to_25'
+        WHEN fare_amount < 50 THEN '25_to_50'
+        ELSE '50_plus'
+      END AS bucket,
+      COUNT(*) AS cnt
+    FROM read_parquet('{data_dir}/nyc_yellow_taxi.parquet')
+    GROUP BY 1, 2
+    """
+).fetchall()
+con.close()
+
+baseline = {b: c for p, b, c in rows if p == "baseline"}
+current = {b: c for p, b, c in rows if p == "current"}
+drifted_currency_bug = {"under_10": 50, "10_to_25": 200, "25_to_50": 1500, "50_plus": 20000}
+
+psi_natural = compute_psi(baseline, current)
+psi_broken = compute_psi(baseline, drifted_currency_bug)
+print(f"Jan early vs late PSI={psi_natural} status={classify_psi(psi_natural)}")
+print(f"Currency unit bug PSI={psi_broken} status={classify_psi(psi_broken)}")
+```
+
+Python output:
+
+```text
+Jan early vs late PSI=0.0035 status=STABLE
+Currency unit bug PSI=5.6186 status=SEVERE_DRIFT
+```
+
+Normal late-January fare splits match early January cleanly (`PSI = 0.0035`, `STABLE`), whereas the currency unit bug produces `PSI = 5.6186` (`SEVERE_DRIFT`), immediately halting downstream ML scoring or financial reporting. Notice why bucketing continuous variables into explicit business ranges (or historical deciles) before calculating PSI works cleanly across warehouses and Python: it exposes shifts across specific tails (`50_plus` exploding) that simple mean comparisons often hide when high and low outliers cancel out.
+
+## Common mistakes
+
+- **Computing a global Z-score across mixed entities or seasons instead of grouping by key:** Symptom: combining Tokyo and London rainfall (or Monday vs Sunday web traffic) into one global mean flags normal Mondays as outliers while missing catastrophic Sunday drops. Fix: partition baselines by entity (`PARTITION BY city`) and day-of-week seasonality.
+- **Using raw sample standard deviation when past outages exist in the trailing 30-day window:** Symptom: a single `100x` spike from two weeks ago inflates `sigma` so heavily that subsequent `10x` errors score `z = 1.8` and slip past alerts undetected! Fix: compute outlier-resistant rolling bounds with **median and MAD** or exclude known incident dates from baseline windows.
+- **Dividing by zero inside PSI when a bin has 0 observations in the current slice:** Symptom: `math.log(0.0 / e_pct)` throws `ValueError` or `ZeroDivisionError` in Python. Fix: clamp empty bin proportions with a small smoothing constant (`eps = 1e-6`).
+- **Deploying Great Expectations Data Docs without automated CI/orchestrator Checkpoints:** Symptom: profiling reports look pretty during initial setup, yet nobody opens the static HTML and alerts never fire on nightly failures. Fix: wire SodaCL or GX checkpoints directly into Airflow/Dagster failure gates and Slack/PagerDuty hooks.
+
+## Practice
+
+Build Z-score outlier detectors in SQL, compute PSI distribution drift in Python, and calibrate volume spike alerts:
+
+- <a href={withBase('/problems/sql-132-weather-zscore-outlier-detection/')}>Detect Weather Z-Score Outliers per City in DuckDB</a>: flag extreme daily weather readings relative to each city baseline.
+- <a href={withBase('/problems/py-58-distribution-psi-drift-detector/')}>Measure Distribution Drift with Population Stability Index (PSI)</a>: implement smoothed PSI computation and drift severity
+  classification in Python.
+- <a href={withBase('/problems/sql-135-wikimedia-volume-spike-threshold/')}>Flag Wikimedia Pageview Volume Spikes Above Thresholds</a>: isolate anomalous traffic bursts across `wikimedia_pageviews`.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="dq-anomaly-detection-soda-gx"
+  questions={[
+    {
+      id: 'q1-why-anomaly-checks',
+      prompt: 'Why are statistical anomaly checks needed alongside deterministic schema and not_null tests?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Deterministic not_null checks cannot run in DuckDB.',
+          explanation: 'Standard SQL executes not_null checks quickly, yet cannot spot silent volume or value distribution shifts.',
+        },
+        {
+          label: 'B',
+          text: 'Silent volume drops, 100x currency scaling bugs, and ML feature drift satisfy column types and non-null constraints while still breaking downstream decisions.',
+          explanation: 'Anomaly checks detect unexpected deviations relative to historical behavior even when schemas look clean.',
+        },
+        {
+          label: 'C',
+          text: 'Anomaly checks replace primary key uniqueness.',
+          explanation: 'Deterministic uniqueness constraints remain mandatory on primary keys.',
+        },
+        {
+          label: 'D',
+          text: 'Soda and GX delete corrupt rows automatically.',
+          explanation: 'Both tools inspect and alert or fail gates rather than silently editing source tables.',
+        },
+      ],
+    },
+    {
+      id: 'q2-psi-thresholds',
+      prompt: 'How do data engineering and ML teams typically interpret a Population Stability Index (PSI) score of 0.38 between training baseline and today batch?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Negligible noise; ignore it.',
+          explanation: 'Scores below 0.10 represent negligible noise.',
+        },
+        {
+          label: 'B',
+          text: 'Exact identical distribution.',
+          explanation: 'Identical distributions yield PSI = 0.0.',
+        },
+        {
+          label: 'C',
+          text: 'Severe distribution drift (PSI >= 0.25), warranting pipeline investigation, alerting, or model retraining.',
+          explanation: 'Standard PSI thresholds treat <0.10 as stable, 0.10-0.25 as moderate shift, and >=0.25 as severe drift.',
+        },
+        {
+          label: 'D',
+          text: '38% of columns are NULL.',
+          explanation: 'PSI measures relative bin-proportion divergence, not NULL percentage.',
+        },
+      ],
+    },
+    {
+      id: 'q3-mad-vs-stddev',
+      prompt: 'Why is Median Absolute Deviation (MAD) often preferred over standard deviation (sigma) when computing rolling anomaly baselines?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'A single extreme historical spike inflates standard deviation massively and masks future anomalies, whereas median and MAD stay resistant to past outliers.',
+          explanation: 'Using outlier-resistant location and scale metrics prevents historical incidents from blinding future alerts.',
+        },
+        {
+          label: 'B',
+          text: 'Standard deviation cannot handle floating-point numbers.',
+          explanation: 'Standard deviation handles floats naturally; sensitivity to outliers is the statistical drawback.',
+        },
+        {
+          label: 'C',
+          text: 'MAD requires zero historical observations.',
+          explanation: 'Both MAD and standard deviation require a trailing baseline window.',
+        },
+        {
+          label: 'D',
+          text: 'MAD only works on categorical strings.',
+          explanation: 'MAD operates strictly on numeric distributions.',
+        },
+      ],
+    },
+    {
+      id: 'q4-soda-vs-gx',
+      prompt: 'What operational strength distinguishes SodaCL YAML checks from Great Expectations (GX)?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Soda runs exclusively in web browsers.',
+          explanation: 'Soda executes SQL checks against warehouse engines and DuckDB/Spark.',
+        },
+        {
+          label: 'B',
+          text: 'Great Expectations forbids Python dataframes.',
+          explanation: 'GX supports Pandas, Spark, and SQL backends natively.',
+        },
+        {
+          label: 'C',
+          text: 'Soda removes the need for SQL databases.',
+          explanation: 'Soda relies on SQL pushdown to compute metrics inside your warehouse or query engine.',
+        },
+        {
+          label: 'D',
+          text: 'Soda emphasizes concise YAML-first SQL pushdown checks with built-in historical anomaly scoring, whereas GX offers Pythonic Expectation Suites and rich HTML Data Docs.',
+          explanation: 'Teams pick Soda for lightweight SQL-first YAML alerts and GX for rich Python suite governance and Data Docs.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (anomaly checks catch valid-schema volume and drift failures), 2-C (PSI >= 0.25 signals severe drift), 3-A (MAD
+    resists historical outlier inflation), 4-D (Soda offers concise YAML SQL-pushdown checks while GX provides Python suites and Data Docs).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Soda Core & SodaCL Documentation',
+      url: 'https://docs.soda.io/soda-cl/soda-cl-overview.html',
+      note: 'Declarative YAML syntax for threshold, freshness, reconciliation, and anomaly detection checks.',
+    },
+    {
+      title: 'Great Expectations Documentation: Checkpoints & Data Docs',
+      url: 'https://docs.greatexpectations.io/docs/core/introduction/gx_overview/',
+      note: 'Reference guide to Expectation Suites, validation Checkpoints, and generated HTML Data Docs.',
+    },
+    {
+      title: 'NIST Engineering Statistics Handbook: Detection of Outliers (MAD / Modified Z-Score)',
+      url: 'https://www.itl.nist.gov/div898/handbook/eda/section3/eda35h.htm',
+      note: 'Statistical formulation showing why median-based modified Z-scores resist outlier masking.',
+    },
+  ]}
+/>

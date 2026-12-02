@@ -1,0 +1,60 @@
+---
+id: sys-07-financial-ledger-reconciliation-platform
+title: Multi-Processor Financial Ledger and Settlement Reconciliation Platform
+type: system-design
+difficulty: advanced
+module: data-engineering-system-design
+tags:
+  - fintech
+  - reconciliation
+  - ledger
+  - idempotency
+  - auditability
+prompt: 'Design an automated financial reconciliation platform comparing 25,000 internal payment ledger events/sec against asynchronous Stripe, Adyen, and ACH bank settlement files (T+1 to T+3) to flag uncollected cash, duplicate charges, or fee mismatches within 15 minutes of file arrival.'
+starterCode: |
+  1. Back-of-envelope sizing (internal ledger TPS, T+1/T+3 state horizon, storage):
+     - ...
+  2. Canonical event ingestion & bank file normalization:
+     - ...
+  3. Stateful N-way matching engine & grace-window aging:
+     - ...
+  4. Exception triage workflow, audit trail & SOX compliance controls:
+     - ...
+hints:
+  - 'Internal authorizations arrive in real time while bank settlements arrive T+1 to T+3 in messy CSV/ISO-20022/BAI2 formats; normalize every external feed into one canonical external_settlement_events schema.'
+  - 'Use an explicit matching state machine (PENDING_SETTLEMENT -> MATCHED -> PARTIAL_FEE_VARIANCE -> UNMATCHED_AGED_EXCEPTION) so T+1 timing gaps do not trigger false alarms before the processor SLA expires.'
+  - 'Store all match evidence and human overrides in an append-only Iceberg audit log keyed by idempotency_key and settlement_run_id to satisfy external financial audits.'
+solution: |
+  1. Back-of-Envelope Sizing:
+     - Internal Ledger Stream: 25,000 ledger postings/sec peak (~8,000 avg = ~690M postings/day; ~450 B Avro = ~310 GB/day raw, ~55 GB/day ZSTD Iceberg).
+     - External Settlement Files: ~300M settled rows/day across Stripe, Adyen, Visa/MC EPX, and bank BAI2/NACHA files (~150 GB/day raw files).
+     - Active Unmatched Window: 5 days of unsettled transactions = ~3.5B open keys (~180 GB indexed state in Iceberg / CockroachDB / Spark broadcast-partitioned tables).
+
+  2. Ingestion & Canonical Normalization:
+     - Internal core ledger emits immutable double-entry postings (`transaction_id`, `processor_ref_id`, `amount_cents`, `currency`, `event_ts`) via transactional outbox + Debezium into Kafka `ledger.postings.v1` (32 partitions, keyed by `transaction_id`).
+     - External SFTP/S3/Webhook drops trigger an ingestion DAG (Airflow/Dagster + Rust/Python parsers) that validates PGP signatures and SHA-256 checksums (rejecting duplicate file deliveries), parses CSV/JSON/ISO-20022 into `bronze_external_settlements`, and normalizes FX rounding and processor fee fields into integer minor units (`amount_cents`, `fee_cents`).
+
+  3. Matching Engine & Grace-Window Aging (<15m post-file SLA):
+     - On each settlement file landing, a Spark/Trino Iceberg incremental matching job (partitioned by `bucket(64, processor_ref_id)`) runs a 3-pass deterministic matcher against `silver_open_reconciliations`:
+       * Pass 1 (Exact): `processor_ref_id` + `amount_cents` + `currency` -> transitions state to `MATCHED` and drops from the active open pool.
+       * Pass 2 (Split/Batch): aggregates partial captures, refunds, and chargebacks sharing `parent_auth_id` to detect net-sum matches or FX fee variance within 2 cents.
+       * Pass 3 (Fuzzy/Fallback): matches bank wire descriptions/timestamps + exact cents for ACH payouts lacking `processor_ref_id`.
+     - Aging SLA: Rows remain `PENDING_SETTLEMENT` silently until `processor_expected_sla` (T+1 for cards, T+3 for ACH); only rows crossing SLA without a match escalate to `EXCEPTION_UNMATCHED`.
+
+  4. Triage, Replay & SOX Auditability:
+     - Exceptions stream into an operations queue (Postgres + UI) where finance analysts attach adjusting journal entries (`ADJUSTMENT_POSTED`); zero records are ever deleted or overwritten in Iceberg.
+     - Every reconciliation run records `recon_run_id`, Iceberg snapshot IDs for both sides, and exact byte-level lineage so external auditors can reproduce any historical month-end close deterministically via Iceberg time travel.
+tradeoffs:
+  - 'Separating PENDING_SETTLEMENT within processor T+1/T+3 SLAs from true aged exceptions eliminates 99% of false-positive finance alerts without delaying detection of genuine duplicate charges.'
+  - 'Pre-bucketing both internal open transactions and external settlement tables by processor_ref_id keeps 15-minute incremental Spark joins fast without scanning 30 days of already-matched history.'
+  - 'Using an immutable transactional outbox on the core ledger guarantees zero missed internal events during application crashes, adding a single DB write per transaction.'
+explanation: 'Financial reconciliation fails when timing lags look like missing money or when pipelines mutate historical match records. Normalizing messy bank formats into integer cents, isolating an active T+5 open matching pool, and logging every match transition in immutable Iceberg snapshots delivers fast exception detection alongside audit-ready lineage.'
+---
+
+A global payments platform processes up to 25,000 internal ledger postings/second across cards, Stripe, Adyen, and ACH rails. External processor settlement reports arrive asynchronously between T+1 and T+3 days in heterogeneous CSV, JSON, and ISO-20022 bank formats, often containing batched payouts, partial refunds, and processor fee deductions.
+
+Design a reconciliation platform that:
+
+- Matches internal ledger events against external settlements within 15 minutes of bank file arrival.
+- Suppresses noise from normal T+1/T+3 settlement delays while catching missing cash, duplicate captures, and fee discrepancies immediately after SLA expiry.
+- Maintains an immutable, SOX-auditable history across every close cycle.

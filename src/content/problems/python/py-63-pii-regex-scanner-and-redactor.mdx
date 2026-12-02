@@ -1,0 +1,129 @@
+---
+id: py-63-pii-regex-scanner-and-redactor
+title: PII Regex Scanner and Redactor
+type: python
+difficulty: intermediate
+module: governance-and-security
+tags:
+  - pii
+  - regex
+  - luhn
+  - redaction
+prompt: Implement scan_and_redact_pii(records, fields_to_scan=None) to detect and mask email addresses, US SSNs, and Luhn-validated payment card numbers without mutating input records.
+starterCode: |
+  import re
+
+
+  def scan_and_redact_pii(
+      records: list[dict[str, object]],
+      fields_to_scan: list[str] | None = None,
+  ) -> dict[str, object]:
+      # Scan string values for EMAIL, SSN, and Luhn-valid CREDIT_CARD patterns and redact safely
+      raise NotImplementedError
+hints:
+  - 'Validate candidate credit card digit sequences (13 to 19 digits) using the Luhn checksum before counting or masking them.'
+  - 'Mask emails as <first_char>***@<domain>, SSNs as ***-**-<last4>, and valid cards as ****-****-****-<last4>.'
+  - 'Copy each input dictionary before redacting so the caller list and dicts remain unmutated.'
+solution: |
+  import re
+
+  _EMAIL_RE = re.compile(r"\b([A-Za-z0-9._%+-])([A-Za-z0-9._%+-]*)@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
+  _SSN_RE = re.compile(r"\b\d{3}-\d{2}-(\d{4})\b")
+  _CARD_RE = re.compile(r"\b(?:\d[ -]?){12,18}\d\b")
+
+
+  def _luhn_valid(digits: str) -> bool:
+      if not (13 <= len(digits) <= 19):
+          return False
+      total = 0
+      reverse_digits = digits[::-1]
+      for idx, ch in enumerate(reverse_digits):
+          val = int(ch)
+          if idx % 2 == 1:
+              val *= 2
+              if val > 9:
+                  val -= 9
+          total += val
+      return total % 10 == 0
+
+
+  def scan_and_redact_pii(
+      records: list[dict[str, object]],
+      fields_to_scan: list[str] | None = None,
+  ) -> dict[str, object]:
+      counts = {"EMAIL": 0, "SSN": 0, "CREDIT_CARD": 0}
+      redacted_records: list[dict[str, object]] = []
+
+      for row in records:
+          out = dict(row)
+          target_keys = fields_to_scan if fields_to_scan is not None else list(out.keys())
+          for key in target_keys:
+              val = out.get(key)
+              if not isinstance(val, str):
+                  continue
+
+              def _sub_email(m: re.Match[str]) -> str:
+                  counts["EMAIL"] += 1
+                  return f"{m.group(1)}***@{m.group(3)}"
+
+              def _sub_ssn(m: re.Match[str]) -> str:
+                  counts["SSN"] += 1
+                  return f"***-**-{m.group(1)}"
+
+              def _sub_card(m: re.Match[str]) -> str:
+                  raw = m.group(0)
+                  digits = re.sub(r"\D", "", raw)
+                  if not _luhn_valid(digits):
+                      return raw
+                  counts["CREDIT_CARD"] += 1
+                  return f"****-****-****-{digits[-4:]}"
+
+              text = _EMAIL_RE.sub(_sub_email, val)
+              text = _SSN_RE.sub(_sub_ssn, text)
+              text = _CARD_RE.sub(_sub_card, text)
+              out[key] = text
+
+          redacted_records.append(out)
+
+      return {
+          "redacted_records": redacted_records,
+          "findings_by_type": counts,
+          "total_findings": sum(counts.values()),
+      }
+tests: |
+  def test_redacts_pii_and_ignores_non_luhn_ids():
+      rows = [
+          {
+              "id": 1,
+              "note": "Contact alice.smith@example.com or SSN 123-45-6789",
+              "card": "4111 1111 1111 1111",
+              "tracking": "1234567890123456",  # fails Luhn check
+          }
+      ]
+      res = scan_and_redact_pii(rows)
+      assert rows[0]["card"] == "4111 1111 1111 1111"  # unmutated
+      assert res["findings_by_type"] == {"EMAIL": 1, "SSN": 1, "CREDIT_CARD": 1}
+      assert res["total_findings"] == 3
+      out = res["redacted_records"][0]
+      assert out["note"] == "Contact a***@example.com or SSN ***-**-6789"
+      assert out["card"] == "****-****-****-1111"
+      assert out["tracking"] == "1234567890123456"
+
+
+  def test_respects_fields_to_scan_filter():
+      rows = [{"public_id": "bob@corp.io", "comment": "bob@corp.io"}]
+      res = scan_and_redact_pii(rows, fields_to_scan=["comment"])
+      assert res["redacted_records"][0]["public_id"] == "bob@corp.io"
+      assert res["redacted_records"][0]["comment"] == "b***@corp.io"
+      assert res["total_findings"] == 1
+explanation: Pairing regex extraction with Luhn checksum validation eliminates false positives on long numeric order IDs while masking emails, SSNs, and payment cards before staging tables persist.
+---
+
+Implement `scan_and_redact_pii(records: list[dict[str, object]], fields_to_scan: list[str] | None = None) -> dict[str, object]`.
+
+Requirements:
+
+- Scan string fields (all keys if `fields_to_scan is None`, otherwise only the listed keys) without mutating input dictionaries.
+- Detect and redact `EMAIL` (`a***@domain`), `SSN` (`***-**-XXXX`), and `CREDIT_CARD` (`****-****-****-XXXX`).
+- Only classify and redact 13-to-19-digit card candidates that pass the Luhn checksum.
+- Return `{"redacted_records": list[dict], "findings_by_type": {"EMAIL": int, "SSN": int, "CREDIT_CARD": int}, "total_findings": int}`.

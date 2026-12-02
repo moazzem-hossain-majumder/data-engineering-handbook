@@ -1,0 +1,315 @@
+---
+title: BI Performance Extracts and Pre-Aggregates
+description: Cut dashboard latency from minutes to milliseconds using BI extracts, incremental rollups, OLAP cubes via GROUPING SETS, and warehouse materialized views.
+track: career
+module: serving-and-analytics-engineering
+moduleNumber: 18
+order: 2
+difficulty: intermediate
+estimatedMinutes: 25
+prerequisites:
+  - semantic-layers-and-governed-metrics
+  - aggregations-case-and-grouping-sets
+tags:
+  - bi-performance
+  - pre-aggregation
+  - olap-cube
+  - grouping-sets
+  - materialized-views
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+An executive opens the company revenue dashboard at 09:00 AM Monday. Twenty analysts click filters simultaneously, firing twenty live `JOIN` and `GROUP BY` queries across a 4-billion-row raw event table. Dashboard tiles spin for 38 seconds, warehouse concurrency queues spike, and compute costs triple by noon. Interactive BI requires sub-second response times (`< 500 ms` p95), not minute-long scans. Understanding when to use **live direct-query**, **BI in-memory extracts**, and **pre-aggregated OLAP rollups** separates snappy data products from expensive bottlenecks.
+
+## Core idea
+
+Fast BI serving balances three competing forces: **query latency**, **data freshness**, and **compute cost**. Trying to scan petabytes of atomic rows on every filter click fails both latency and cost targets. Instead, serving engineers choose from three primary acceleration patterns:
+
+1. **Direct Query + Warehouse Pre-Aggregates (Rollup Marts):**
+   Summarize high-volume facts down to the exact grain dashboards query (for example, `daily_country_genre_sales` or `hourly_zone_trips` instead of raw click/order lines). A `1,000x` row reduction turns a 25-second full scan into a 20-millisecond query while preserving fresh warehouse governance and row-level security.
+2. **OLAP Cubes with `GROUPING SETS`, `ROLLUP`, and `CUBE`:**
+   Pivot tables constantly switch between detail cells (`(country, genre)`), row subtotals (`(country)`), column subtotals (`(genre)`), and grand totals (`()`). Issuing four separate SQL queries multiplies table scans by 4x. Using `GROUP BY CUBE(...)` or `GROUP BY GROUPING SETS(...)` computes every hierarchical subtotal in a single table scan, tagging aggregated dimensions with the `GROUPING()` bitmask (`1` for subtotaled, `0` for grouped).
+3. **BI Extracts & In-Memory Caches (Hyper / VertiPaq / Arrow):**
+   Tools like Tableau Hyper, Power BI Import mode, or DuckDB/Arrow caches pull a compressed columnar snapshot into local RAM near the BI renderer. Extracts deliver instant cross-filtering with zero per-click warehouse cost, at the trade-off of scheduled refresh lag (15 minutes to 24 hours) and memory limits on very high-cardinality columns.
+
+```mermaid
+flowchart TD
+  Fact["Atomic Fact Table (Billions of Rows)"] -->|"Rollup Pipeline / MV"| Agg["Pre-Aggregated Mart (Daily / Cube Grain)"]
+  Agg -->|"Low Latency + Freshness Needed"| Live["Direct Query (Warehouse / DuckDB)"]
+  Agg -->|"High Concurrency + Fixed Refresh SLA"| Extract["In-Memory BI Extract (Columnar Snapshot)"]
+  Fact -->|"Ad-Hoc Drill-Through Only"| Detail["Detail View (Partition-Filtered)"]
+```
+
+**Choosing the right tier:** Keep atomic detail tables partitioned by event date for drill-through audits, serve 90% of executive widgets from incremental pre-aggregated rollups or materialized views, and add BI extracts only when high dashboard concurrency makes repeated warehouse queries cost-prohibitive. Remember to store **additive measures** (`sum_revenue`, `order_count`, `unit_count`) inside pre-aggregates rather than non-additive `AVG` or `COUNT(DISTINCT)` unless you use sketches such as HyperLogLog (`APPROX_COUNT_DISTINCT`).
+
+## Worked example
+
+First, generate an OLAP BI cube across `retail_orders`, `retail_order_items`, and `retail_tracks` in DuckDB using `GROUP BY CUBE(...)` and `GROUPING(...)` so a pivot widget receives all detail cells, country subtotals, genre subtotals, and the grand total in one pass:
+
+```sql
+SELECT
+  COALESCE(o.billing_country, 'ALL_COUNTRIES') AS billing_country,
+  COALESCE(t.genre_name, 'ALL_GENRES') AS genre_name,
+  GROUPING(o.billing_country) AS is_country_total,
+  GROUPING(t.genre_name) AS is_genre_total,
+  COUNT(DISTINCT o.invoice_id) AS orders_count,
+  SUM(oi.quantity) AS units_sold,
+  ROUND(SUM(oi.unit_price * oi.quantity), 2) AS gross_revenue
+FROM retail_orders o
+JOIN retail_order_items oi
+  ON oi.invoice_id = o.invoice_id
+JOIN retail_tracks t
+  ON t.track_id = oi.track_id
+WHERE o.billing_country IN ('USA', 'Canada', 'France')
+  AND t.genre_name IN ('Rock', 'Latin', 'Metal', 'Alternative & Punk')
+GROUP BY CUBE(o.billing_country, t.genre_name)
+ORDER BY is_country_total ASC, is_genre_total ASC, gross_revenue DESC, billing_country ASC, genre_name ASC;
+```
+
+DuckDB output (first 6 rows and final grand total):
+
+```text
+billing_country | genre_name         | is_country_total | is_genre_total | orders_count | units_sold | gross_revenue
+----------------+--------------------+------------------+----------------+--------------+------------+--------------
+USA             | Rock               |                0 |              0 |           39 |        157 |        155.43
+Canada          | Rock               |                0 |              0 |           28 |        107 |        105.93
+USA             | Latin              |                0 |              0 |           32 |         91 |         90.09
+France          | Rock               |                0 |              0 |           19 |         65 |         64.35
+USA             | Metal              |                0 |              0 |           20 |         64 |         63.36
+...
+ALL_COUNTRIES   | ALL_GENRES         |                1 |              1 |          154 |        747 |        739.53
+```
+
+One query produces all 20 cells (`3 * 4` detail cells + `3` country subtotals + `4` genre subtotals + `1` grand total) without re-scanning the join four times. Notice how `GROUPING(o.billing_country)` safely separates real `NULL` values from cube-generated subtotal rows before `COALESCE` attaches readable labels.
+
+Second, measure the exact cardinality compression achieved by pre-aggregating `nyc_yellow_taxi` trips into an hourly pickup-zone extract using Python and DuckDB:
+
+```python
+import os
+from pathlib import Path
+import duckdb
+
+data_dir = Path(os.environ.get("DATA_DIR", "public/data"))
+con = duckdb.connect()
+taxi_path = (data_dir / "nyc_yellow_taxi.parquet").as_posix()
+
+raw_rows = con.execute(f"SELECT COUNT(*) FROM read_parquet('{taxi_path}')").fetchone()[0]
+agg_rows = con.execute(
+    f"""
+    SELECT COUNT(*) FROM (
+      SELECT
+        DATE_TRUNC('hour', pickup_at) AS pickup_hour,
+        pu_location_id,
+        payment_type,
+        COUNT(*) AS trip_count,
+        SUM(fare_amount) AS sum_fare,
+        SUM(tip_amount) AS sum_tip,
+        SUM(total_amount) AS sum_total
+      FROM read_parquet('{taxi_path}')
+      GROUP BY 1, 2, 3
+    )
+    """
+).fetchone()[0]
+
+hourly_check = con.execute(
+    f"""
+    SELECT
+      ROUND(SUM(sum_total), 2) AS rollup_total_usd,
+      SUM(trip_count) AS rollup_trips
+    FROM (
+      SELECT
+        DATE_TRUNC('hour', pickup_at) AS pickup_hour,
+        pu_location_id,
+        payment_type,
+        COUNT(*) AS trip_count,
+        SUM(total_amount) AS sum_total
+      FROM read_parquet('{taxi_path}')
+      GROUP BY 1, 2, 3
+    )
+    """
+).fetchone()
+
+print(f"Raw rows: {raw_rows}")
+print(f"Pre-aggregated rows: {agg_rows}")
+print(f"Compression ratio: {raw_rows / agg_rows:.2f}x fewer rows")
+print(f"Rollup reconciliation -> trips={hourly_check[1]}, total={hourly_check[0]}")
+```
+
+Python output:
+
+```text
+Raw rows: 39478
+Pre-aggregated rows: 23638
+Compression ratio: 1.67x fewer rows
+Rollup reconciliation -> trips=39478, total=1085488.48
+```
+
+On this 39,478-row sample, hourly-by-zone-by-payment cuts row count roughly in half; on full monthly NYC taxi datasets (3 to 4 million rows across 265 zones and 744 hours), the same pre-aggregate shrinks rows by over `30x` while reconciling exact trip counts and revenue totals.
+
+## Common mistakes
+
+- **Putting `COUNT(DISTINCT user_id)` inside a daily rollup and summing it to get weekly active users:** Symptom: summing daily distinct users double-counts anyone active on multiple days, inflating WAU and MAU by 3x or more. Fix: retain user-grain bitmaps/HyperLogLog sketches in pre-aggregates or compute exact `COUNT(DISTINCT)` against an intermediate user-day table.
+- **Confusing source `NULL` dimensions with `CUBE`/`ROLLUP` subtotal rows:** Symptom: rows with genuine missing `billing_country` merge into the `ALL_COUNTRIES` grand total row. Fix: check `GROUPING(col) = 1` explicitly before replacing `NULL` with `'ALL_...'` labels.
+- **Building BI extracts over raw unaggregated tables with high-cardinality UUIDs:** Symptom: extract refreshes take 90 minutes, blow past BI server RAM limits, and fail right before morning standup. Fix: pre-aggregate and drop high-cardinality columns (like `request_id` or raw timestamps) in the warehouse before creating the BI extract.
+- **Forgetting incremental refresh on materialized views:** Symptom: a full-refresh rollup re-scans 3 years of historical data every 15 minutes just to update today's KPIs. Fix: partition rollups by `event_date` and incrementally merge only open lookback partitions.
+
+## Practice
+
+Build executive cohort rollups and multi-dimensional OLAP cubes in DuckDB:
+
+- <a href={withBase('/problems/sql-148-executive-mart-cohort-revenue-rollup/')}>Executive Cohort Retention and Cumulative LTV Mart</a>: materialize a cohort-grain serving table joining `retail_orders`
+  and `retail_customers`.
+- <a href={withBase('/problems/sql-150-bi-cube-rollup-grouping-sets/')}>OLAP BI Cube Across Country and Genre Dimensions</a>: compute all 20 detail, marginal subtotal, and grand-total cells in a
+  single pass with `GROUP BY CUBE`.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="serving-bi-preaggregates"
+  questions={[
+    {
+      id: 'q1-grouping-flag',
+      prompt: 'Why should queries using GROUP BY CUBE or ROLLUP inspect GROUPING(col) before coalescing NULLs into summary labels?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'GROUPING(col) sorts strings alphabetically.',
+          explanation: 'GROUPING() returns 0 or 1 indicating aggregation level, not sort order.',
+        },
+        {
+          label: 'B',
+          text: 'COALESCE fails on VARCHAR columns without GROUPING().',
+          explanation: 'COALESCE works on VARCHAR anytime, but cannot tell a source NULL from a subtotal NULL.',
+        },
+        {
+          label: 'C',
+          text: 'GROUPING(col) returns 1 for subtotal/super-aggregate rows and 0 for genuine NULL values in the source data, preventing them from colliding.',
+          explanation: 'Using the bitmask cleanly separates missing dimension attributes from rollup totals.',
+        },
+        {
+          label: 'D',
+          text: 'DuckDB requires GROUPING() to enable Parquet predicate pushdown.',
+          explanation: 'Parquet pushdown depends on WHERE filters, not GROUPING().',
+        },
+      ],
+    },
+    {
+      id: 'q2-non-additive',
+      prompt: 'Which metric CANNOT simply be summed from a daily pre-aggregated table to produce an exact monthly total?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Daily distinct active users (COUNT(DISTINCT user_id)).',
+          explanation: 'Distinct counts are non-additive across overlapping time windows unless HyperLogLog sketches or user-level keys are kept.',
+        },
+        {
+          label: 'B',
+          text: 'Daily gross revenue (SUM(total_amount)).',
+          explanation: 'Sums are fully additive across non-overlapping day partitions.',
+        },
+        {
+          label: 'C',
+          text: 'Daily completed orders (COUNT(order_id)).',
+          explanation: 'Counts of disjoint daily events add cleanly to monthly totals.',
+        },
+        {
+          label: 'D',
+          text: 'Daily units sold (SUM(quantity)).',
+          explanation: 'Quantities sum accurately across time rollups.',
+        },
+      ],
+    },
+    {
+      id: 'q3-extract-vs-direct',
+      prompt: 'When is an in-memory BI extract preferable to live Direct Query against the cloud data warehouse?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'When executives require sub-second reflection of rows committed 10 seconds ago.',
+          explanation: 'Extracts lag behind their refresh schedule; live direct query or streaming OLAP serves real-time freshness.',
+        },
+        {
+          label: 'B',
+          text: 'When hundreds of concurrent viewers slice a relatively stable daily dataset and warehouse per-query compute costs or concurrency queues become excessive.',
+          explanation: 'Extracts absorb heavy interactive filtering in RAM on fixed refresh intervals.',
+        },
+        {
+          label: 'C',
+          text: 'When the table contains 5 billion unique high-cardinality transaction IDs needed on every chart.',
+          explanation: 'High-cardinality billions-of-rows datasets exceed typical BI extract memory limits.',
+        },
+        {
+          label: 'D',
+          text: 'When strict column-level warehouse audit logging is required on every single filter click.',
+          explanation: 'Direct query enforces warehouse query auditing on each interaction.',
+        },
+      ],
+    },
+    {
+      id: 'q4-cube-benefit',
+      prompt: 'What performance advantage does GROUP BY GROUPING SETS / CUBE provide for BI pivot tables?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'It converts Parquet files into CSV.',
+          explanation: 'Output format does not change storage formats.',
+        },
+        {
+          label: 'B',
+          text: 'It eliminates the need for WHERE filters.',
+          explanation: 'WHERE filters still prune partitions before aggregation.',
+        },
+        {
+          label: 'C',
+          text: 'It stores rows on disk permanently.',
+          explanation: 'CUBE is a query operator unless wrapped in CREATE TABLE or MATERIALIZED VIEW.',
+        },
+        {
+          label: 'D',
+          text: 'It computes detail rows, marginal subtotals, and grand totals in a single scan instead of issuing separate queries per aggregation level.',
+          explanation: 'Single-pass multi-level aggregation cuts I/O and ensures consistent snapshot totals.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-C (GROUPING distinguishes subtotal NULLs from source NULLs), 2-A (COUNT(DISTINCT) is non-additive across days), 3-B
+    (extracts shine for high concurrency on scheduled refresh SLAs), 4-D (CUBE computes all levels in one scan).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'DuckDB GROUPING SETS, CUBE, and ROLLUP',
+      url: 'https://duckdb.org/docs/sql/query_syntax/grouping_sets.html',
+      note: 'SQL reference for multi-dimensional cubes, GROUPING() bitmasks, and single-pass subtotals.',
+    },
+    {
+      title: 'Apache Druid & StarRocks Pre-Aggregation Patterns',
+      url: 'https://docs.starrocks.io/docs/using_starrocks/Materialized_view-single_table/',
+      note: 'Guide to asynchronous materialized views and automatic query rewrite for sub-second BI.',
+    },
+    {
+      title: 'Tableau Hyper In-Memory Data Engine',
+      url: 'https://tableau.github.io/hyper-db/docs/',
+      note: 'Technical overview of columnar in-memory BI extracts and fast analytical scans.',
+    },
+  ]}
+/>

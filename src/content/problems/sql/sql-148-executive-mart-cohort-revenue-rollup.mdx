@@ -1,0 +1,134 @@
+---
+id: sql-148-executive-mart-cohort-revenue-rollup
+title: Executive Cohort Retention and Cumulative LTV Mart
+type: sql
+difficulty: intermediate
+module: serving-and-analytics-engineering
+tags:
+  - analytics-engineering
+  - cohort-analysis
+  - executive-mart
+  - retail
+datasets:
+  - retail_orders
+  - retail_customers
+prompt: 'Build an executive cohort retention and revenue mart joining retail_orders and retail_customers. Assign each customer their acquisition cohort_year = CAST(EXTRACT(YEAR FROM MIN(invoice_at)) AS INTEGER) from retail_orders, compute cohort_size (COUNT(*) per cohort_year), and join retail_orders o and retail_customers c ON c.customer_id = o.customer_id. Group by cohort_year and order_year = CAST(EXTRACT(YEAR FROM o.invoice_at) AS INTEGER) returning cohort_year, order_year, cohort_age_years (order_year - cohort_year), cohort_size, active_customers (COUNT(DISTINCT o.customer_id)), retention_pct (ROUND(100.0 * COUNT(DISTINCT o.customer_id) / cohort_size, 2)), distinct_countries (COUNT(DISTINCT c.country)), cohort_revenue (ROUND(SUM(o.total), 2)), and cumulative_cohort_revenue (ROUND(SUM(SUM(o.total)) OVER (PARTITION BY cohort_year ORDER BY order_year ASC), 2)), ordered by cohort_year ASC, order_year ASC.'
+starterCode: |
+  WITH customer_cohorts AS (
+    SELECT
+      customer_id,
+      CAST(EXTRACT(YEAR FROM MIN(invoice_at)) AS INTEGER) AS cohort_year
+    FROM retail_orders
+    GROUP BY customer_id
+  ),
+  cohort_sizes AS (
+    SELECT
+      cohort_year,
+      COUNT(*) AS cohort_size
+    FROM customer_cohorts
+    GROUP BY cohort_year
+  )
+  SELECT
+    cc.cohort_year,
+    CAST(EXTRACT(YEAR FROM o.invoice_at) AS INTEGER) AS order_year,
+    COUNT(DISTINCT o.customer_id) AS active_customers,
+    ROUND(SUM(o.total), 2) AS cohort_revenue
+  FROM retail_orders o
+  JOIN customer_cohorts cc
+    ON cc.customer_id = o.customer_id
+  JOIN cohort_sizes cs
+    ON cs.cohort_year = cc.cohort_year
+  JOIN retail_customers c
+    ON c.customer_id = o.customer_id
+  -- Add cohort_age_years, cohort_size, retention_pct, distinct_countries, and cumulative_cohort_revenue
+  GROUP BY cc.cohort_year, order_year, cs.cohort_size
+  ORDER BY cc.cohort_year ASC, order_year ASC;
+hints:
+  - 'Include cs.cohort_size in GROUP BY (or wrap with MAX(cs.cohort_size)) so active_customers / cs.cohort_size evaluates cleanly.'
+  - 'Compute distinct_countries = COUNT(DISTINCT c.country) from the joined retail_customers dimension.'
+  - 'Compute cumulative_cohort_revenue = ROUND(SUM(SUM(o.total)) OVER (PARTITION BY cc.cohort_year ORDER BY order_year ASC), 2) and order by cc.cohort_year ASC, order_year ASC.'
+expectedQuery: |
+  WITH customer_cohorts AS (
+    SELECT
+      customer_id,
+      CAST(EXTRACT(YEAR FROM MIN(invoice_at)) AS INTEGER) AS cohort_year
+    FROM retail_orders
+    GROUP BY customer_id
+  ),
+  cohort_sizes AS (
+    SELECT
+      cohort_year,
+      COUNT(*) AS cohort_size
+    FROM customer_cohorts
+    GROUP BY cohort_year
+  )
+  SELECT
+    cc.cohort_year,
+    CAST(EXTRACT(YEAR FROM o.invoice_at) AS INTEGER) AS order_year,
+    CAST(EXTRACT(YEAR FROM o.invoice_at) AS INTEGER) - cc.cohort_year AS cohort_age_years,
+    cs.cohort_size,
+    COUNT(DISTINCT o.customer_id) AS active_customers,
+    ROUND(100.0 * COUNT(DISTINCT o.customer_id) / cs.cohort_size, 2) AS retention_pct,
+    COUNT(DISTINCT c.country) AS distinct_countries,
+    ROUND(SUM(o.total), 2) AS cohort_revenue,
+    ROUND(
+      SUM(SUM(o.total)) OVER (PARTITION BY cc.cohort_year ORDER BY CAST(EXTRACT(YEAR FROM o.invoice_at) AS INTEGER) ASC),
+      2
+    ) AS cumulative_cohort_revenue
+  FROM retail_orders o
+  JOIN customer_cohorts cc
+    ON cc.customer_id = o.customer_id
+  JOIN cohort_sizes cs
+    ON cs.cohort_year = cc.cohort_year
+  JOIN retail_customers c
+    ON c.customer_id = o.customer_id
+  GROUP BY cc.cohort_year, order_year, cs.cohort_size
+  ORDER BY cc.cohort_year ASC, order_year ASC;
+orderByMatters: true
+solution: |
+  WITH customer_cohorts AS (
+    SELECT
+      customer_id,
+      CAST(EXTRACT(YEAR FROM MIN(invoice_at)) AS INTEGER) AS cohort_year
+    FROM retail_orders
+    GROUP BY customer_id
+  ),
+  cohort_sizes AS (
+    SELECT
+      cohort_year,
+      COUNT(*) AS cohort_size
+    FROM customer_cohorts
+    GROUP BY cohort_year
+  )
+  SELECT
+    cc.cohort_year,
+    CAST(EXTRACT(YEAR FROM o.invoice_at) AS INTEGER) AS order_year,
+    CAST(EXTRACT(YEAR FROM o.invoice_at) AS INTEGER) - cc.cohort_year AS cohort_age_years,
+    cs.cohort_size,
+    COUNT(DISTINCT o.customer_id) AS active_customers,
+    ROUND(100.0 * COUNT(DISTINCT o.customer_id) / cs.cohort_size, 2) AS retention_pct,
+    COUNT(DISTINCT c.country) AS distinct_countries,
+    ROUND(SUM(o.total), 2) AS cohort_revenue,
+    ROUND(
+      SUM(SUM(o.total)) OVER (PARTITION BY cc.cohort_year ORDER BY CAST(EXTRACT(YEAR FROM o.invoice_at) AS INTEGER) ASC),
+      2
+    ) AS cumulative_cohort_revenue
+  FROM retail_orders o
+  JOIN customer_cohorts cc
+    ON cc.customer_id = o.customer_id
+  JOIN cohort_sizes cs
+    ON cs.cohort_year = cc.cohort_year
+  JOIN retail_customers c
+    ON c.customer_id = o.customer_id
+  GROUP BY cc.cohort_year, order_year, cs.cohort_size
+  ORDER BY cc.cohort_year ASC, order_year ASC;
+explanation: Executive cohort marts pair fixed acquisition denominators with rolling cumulative revenue per cohort so leadership can track multi-year payback and retention curves accurately.
+---
+
+Executive reporting marts organize customer retention and cumulative lifetime revenue by **acquisition cohort** (`cohort_year` = year of a customer's first invoice).
+
+1. Derive `cohort_year` per `customer_id` from `retail_orders` and calculate `cohort_size` per `cohort_year`.
+2. Join `retail_orders`, `customer_cohorts`, `cohort_sizes`, and `retail_customers`, grouping by `(cohort_year, order_year, cohort_size)`.
+3. Return `cohort_year`, `order_year`, `cohort_age_years`, `cohort_size`, `active_customers`, `retention_pct`, `distinct_countries`, `cohort_revenue`, and `cumulative_cohort_revenue` (running sum of `cohort_revenue` per `cohort_year`).
+
+Order by `cohort_year ASC, order_year ASC`.

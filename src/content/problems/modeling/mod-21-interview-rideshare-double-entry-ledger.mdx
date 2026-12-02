@@ -1,0 +1,136 @@
+---
+id: mod-21-interview-rideshare-double-entry-ledger
+title: Rideshare Double-Entry Financial Ledger Schema
+type: modeling
+difficulty: advanced
+module: interview-prep
+tags:
+  - interview-prep
+  - double-entry
+  - fintech
+  - ledger
+  - immutability
+prompt: 'Design an immutable double-entry ledger schema for a rideshare platform handling rider fares, driver payouts, platform commissions, promo subsidies, and post-trip refunds, with SQL verification proving every journal entry balances to zero.'
+starterCode: |
+  -- 1. Chart of accounts (assets, liabilities, revenue, promo expense):
+  CREATE TABLE ledger_accounts (
+    ...
+  );
+
+  -- 2. Immutable journal entry headers (1 row per financial event):
+  CREATE TABLE ledger_journal_entries (
+    ...
+  );
+
+  -- 3. Immutable debit/credit posting lines (2+ rows per journal entry):
+  CREATE TABLE ledger_postings (
+    ...
+  );
+
+  -- 4. Verification queries: unbalanced entry check, driver payable balance, net take rate:
+hints:
+  - 'Never UPDATE or DELETE historical financial rows; model refunds, fare adjustments, and chargebacks as new journal entries with a reference to original_journal_entry_id.'
+  - 'Store signed_amount_cents (positive for debits, negative for credits, or explicit direction + positive amount_cents) and enforce SUM(debit) = SUM(credit) per journal_entry_id.'
+  - 'Use distinct ledger accounts per role and entity (rider_receivable, driver_payable:<driver_id>, platform_commission_revenue, promo_contra_revenue) so trial balances tie out automatically.'
+solution: |
+  -- Chart of Accounts: tracks account category and entity ownership
+  CREATE TABLE ledger_accounts (
+    account_id VARCHAR(64) PRIMARY KEY,
+    account_code VARCHAR(32) NOT NULL,
+    account_type VARCHAR(24) NOT NULL CHECK (
+      account_type IN ('ASSET', 'LIABILITY', 'REVENUE', 'EXPENSE', 'CONTRA_REVENUE')
+    ),
+    owner_entity_type VARCHAR(24) NOT NULL CHECK (
+      owner_entity_type IN ('PLATFORM', 'DRIVER', 'RIDER', 'PROCESSOR')
+    ),
+    owner_entity_id VARCHAR(64),
+    currency CHAR(3) NOT NULL DEFAULT 'USD',
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
+
+  -- Immutable Journal Entry Header (Grain: 1 row per atomic financial event such as trip_settlement or refund)
+  CREATE TABLE ledger_journal_entries (
+    journal_entry_id VARCHAR(64) PRIMARY KEY,
+    idempotency_key VARCHAR(128) NOT NULL UNIQUE,
+    trip_id VARCHAR(64) NOT NULL,
+    event_type VARCHAR(32) NOT NULL CHECK (
+      event_type IN ('TRIP_SETTLEMENT', 'PROMO_SUBSIDY', 'PARTIAL_REFUND', 'DRIVER_PAYOUT', 'CHARGEBACK')
+    ),
+    reverses_journal_entry_id VARCHAR(64) REFERENCES ledger_journal_entries(journal_entry_id),
+    occurred_at TIMESTAMP NOT NULL,
+    posted_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
+
+  -- Immutable Posting Lines (Grain: 1 row per debit or credit leg within a journal entry)
+  -- Convention: positive amount_cents with direction IN ('DEBIT', 'CREDIT')
+  CREATE TABLE ledger_postings (
+    posting_id VARCHAR(64) PRIMARY KEY,
+    journal_entry_id VARCHAR(64) NOT NULL REFERENCES ledger_journal_entries(journal_entry_id),
+    account_id VARCHAR(64) NOT NULL REFERENCES ledger_accounts(account_id),
+    direction VARCHAR(6) NOT NULL CHECK (direction IN ('DEBIT', 'CREDIT')),
+    amount_cents BIGINT NOT NULL CHECK (amount_cents > 0),
+    currency CHAR(3) NOT NULL DEFAULT 'USD',
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
+
+  -- Example atomic trip settlement (USD 25.00 fare, USD 5.00 promo, USD 18.00 driver pay, USD 2.00 net platform fee):
+  --   DEBIT  processor_clearing     2000 cents  (cash collected from rider card)
+  --   DEBIT  promo_contra_revenue    500 cents  (platform-funded promo discount)
+  --   CREDIT driver_payable:drv_42  1800 cents  (liability owed to driver)
+  --   CREDIT platform_commission     700 cents  (gross platform take)
+  --   Total Debits = 2500, Total Credits = 2500 -> Net = 0.
+
+  -- Verification Query 1: Zero-Sum Double-Entry Invariant (must always return 0 rows)
+  SELECT
+    p.journal_entry_id,
+    p.currency,
+    SUM(CASE WHEN p.direction = 'DEBIT' THEN p.amount_cents ELSE 0 END) AS total_debits_cents,
+    SUM(CASE WHEN p.direction = 'CREDIT' THEN p.amount_cents ELSE 0 END) AS total_credits_cents
+  FROM ledger_postings p
+  GROUP BY p.journal_entry_id, p.currency
+  HAVING SUM(CASE WHEN p.direction = 'DEBIT' THEN p.amount_cents ELSE 0 END)
+      <> SUM(CASE WHEN p.direction = 'CREDIT' THEN p.amount_cents ELSE 0 END);
+
+  -- Verification Query 2: Real-Time Driver Payable Balance (LIABILITY normal balance = CREDIT - DEBIT)
+  SELECT
+    a.owner_entity_id AS driver_id,
+    p.currency,
+    SUM(CASE WHEN p.direction = 'CREDIT' THEN p.amount_cents ELSE -p.amount_cents END) AS payable_balance_cents
+  FROM ledger_postings p
+  JOIN ledger_accounts a
+    ON p.account_id = a.account_id
+  WHERE a.account_code = 'DRIVER_PAYABLE'
+  GROUP BY a.owner_entity_id, p.currency
+  HAVING SUM(CASE WHEN p.direction = 'CREDIT' THEN p.amount_cents ELSE -p.amount_cents END) <> 0;
+
+  -- Verification Query 3: Daily Net Platform Revenue (Commission minus Promo Contra-Revenue)
+  SELECT
+    DATE(je.occurred_at) AS settlement_date,
+    SUM(
+      CASE
+        WHEN a.account_type = 'REVENUE' AND p.direction = 'CREDIT' THEN p.amount_cents
+        WHEN a.account_type = 'REVENUE' AND p.direction = 'DEBIT' THEN -p.amount_cents
+        WHEN a.account_type = 'CONTRA_REVENUE' AND p.direction = 'DEBIT' THEN -p.amount_cents
+        WHEN a.account_type = 'CONTRA_REVENUE' AND p.direction = 'CREDIT' THEN p.amount_cents
+        ELSE 0
+      END
+    ) / 100.0 AS net_platform_revenue_usd
+  FROM ledger_postings p
+  JOIN ledger_journal_entries je
+    ON p.journal_entry_id = je.journal_entry_id
+  JOIN ledger_accounts a
+    ON p.account_id = a.account_id
+  WHERE a.account_type IN ('REVENUE', 'CONTRA_REVENUE')
+  GROUP BY DATE(je.occurred_at)
+  ORDER BY settlement_date DESC;
+rubric:
+  - 'Models a three-table double-entry core (ledger_accounts, ledger_journal_entries, ledger_postings) using integer minor units (amount_cents) rather than floating-point numbers.'
+  - 'Enforces append-only immutability with idempotency_key and reverses_journal_entry_id so refunds and adjustments create compensating entries instead of mutating history.'
+  - 'Includes an explicit SQL invariant check verifying SUM(debits) = SUM(credits) per journal_entry_id and currency.'
+  - 'Demonstrates how to derive driver payable balances and net platform revenue (commission minus promo contra-revenue) directly from postings.'
+explanation: 'A single trips table with mutable fare and payout columns breaks auditability the moment partial refunds, promo subsidies, or driver bonuses happen days later. Double-entry accounting stores every money movement as balanced debit and credit legs in integer cents, guaranteeing exact trial balances and full audit lineage.'
+---
+
+In a senior data engineering interview, you are asked to replace a mutable `trips_financials` table that overwrites `driver_payout` and `platform_fee` whenever a rider applies a retroactive promo code or wins a partial refund. Finance cannot reconcile cash payouts to bank deposits because historical rows keep shifting.
+
+Design an immutable double-entry ledger schema with accounts, journal entries, and posting lines in integer cents, and write SQL verification queries for the zero-sum invariant, live driver payable balances, and net platform revenue.

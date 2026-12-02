@@ -1,0 +1,102 @@
+---
+id: py-69-interview-token-bucket-api-rate-limiter
+title: Simulate Token-Bucket API Rate Limiter for Ingestion
+type: python
+difficulty: intermediate
+module: interview-prep
+tags:
+  - interview-prep
+  - rate-limiter
+  - token-bucket
+  - ingestion
+prompt: Implement simulate_rate_limiter(requests, capacity, refill_rate_per_sec) to track token refills and burst capacity across API ingestion requests, returning allow/reject decisions without consuming tokens on rejected calls.
+starterCode: |
+  def simulate_rate_limiter(
+      requests: list[tuple[float, int]],
+      capacity: float,
+      refill_rate_per_sec: float,
+  ) -> list[dict[str, object]]:
+      # Start full at capacity, refill elapsed * refill_rate_per_sec capped at capacity, and deduct cost if allowed
+      raise NotImplementedError
+hints:
+  - 'Validate capacity > 0, refill_rate_per_sec >= 0, non-decreasing request timestamps, and cost >= 1.'
+  - 'Initialize tokens = float(capacity) and last_ts = requests[0][0] (returning [] if requests is empty).'
+  - 'On each (ts, cost), compute tokens = min(capacity, tokens + (ts - last_ts) * refill_rate_per_sec); allow and deduct cost only when tokens >= cost.'
+solution: |
+  def simulate_rate_limiter(
+      requests: list[tuple[float, int]],
+      capacity: float,
+      refill_rate_per_sec: float,
+  ) -> list[dict[str, object]]:
+      if capacity <= 0 or refill_rate_per_sec < 0:
+          raise ValueError("capacity must be > 0 and refill_rate_per_sec >= 0")
+      if not requests:
+          return []
+
+      tokens = float(capacity)
+      last_ts = float(requests[0][0])
+      results: list[dict[str, object]] = []
+
+      for raw_ts, cost in requests:
+          ts = float(raw_ts)
+          if ts < last_ts:
+              raise ValueError(f"Timestamps must be non-decreasing: {ts} < {last_ts}")
+          if cost < 1:
+              raise ValueError(f"Request cost must be >= 1, got {cost}")
+
+          tokens = min(float(capacity), tokens + (ts - last_ts) * float(refill_rate_per_sec))
+          last_ts = ts
+
+          if tokens >= cost:
+              tokens -= cost
+              allowed = True
+          else:
+              allowed = False
+
+          results.append(
+              {
+                  "ts": raw_ts,
+                  "allowed": allowed,
+                  "remaining_tokens": round(tokens, 4),
+              }
+          )
+
+      return results
+tests: |
+  def test_burst_depletion_rejection_and_refill():
+      reqs = [
+          (0.0, 6),   # 10 -> 4
+          (0.5, 5),   # +1.0 = 5.0 -> allowed, 0.0 left
+          (1.0, 2),   # +1.0 = 1.0 < 2 -> rejected, still 1.0 left
+          (3.0, 4),   # +4.0 = 5.0 >= 4 -> allowed, 1.0 left
+      ]
+      res = simulate_rate_limiter(reqs, capacity=10.0, refill_rate_per_sec=2.0)
+      assert res == [
+          {"ts": 0.0, "allowed": True, "remaining_tokens": 4.0},
+          {"ts": 0.5, "allowed": True, "remaining_tokens": 0.0},
+          {"ts": 1.0, "allowed": False, "remaining_tokens": 1.0},
+          {"ts": 3.0, "allowed": True, "remaining_tokens": 1.0},
+      ]
+
+
+  def test_caps_refill_at_capacity_and_rejects_out_of_order_ts():
+      res = simulate_rate_limiter([(0.0, 5), (100.0, 3)], capacity=10.0, refill_rate_per_sec=5.0)
+      assert res[-1]["remaining_tokens"] == 7.0
+
+      raised = False
+      try:
+          simulate_rate_limiter([(5.0, 1), (4.0, 1)], capacity=5.0, refill_rate_per_sec=1.0)
+      except ValueError:
+          raised = True
+      assert raised
+explanation: Client-side token buckets protect upstream REST extractors from HTTP 429 bans by capping bursts while pacing sustained ingestion throughput cleanly.
+---
+
+Implement `simulate_rate_limiter(requests: list[tuple[float, int]], capacity: float, refill_rate_per_sec: float) -> list[dict[str, object]]`.
+
+Requirements:
+
+- Validate `capacity > 0`, `refill_rate_per_sec >= 0`, monotonic non-decreasing timestamps, and `cost >= 1` (`ValueError` otherwise).
+- Start with a full bucket (`tokens = capacity`) at the first request timestamp.
+- Refill `min(capacity, tokens + elapsed * refill_rate_per_sec)` before evaluating each `(ts, cost)`; only deduct `cost` if `tokens >= cost`.
+- Return `[{"ts": ts, "allowed": bool, "remaining_tokens": round(tokens, 4)}]`.

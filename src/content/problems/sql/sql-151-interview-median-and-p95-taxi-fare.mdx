@@ -1,0 +1,91 @@
+---
+id: sql-151-interview-median-and-p95-taxi-fare
+title: Median and P95 Taxi Fare Tail Ratio by Service Zone
+type: sql
+difficulty: intermediate
+module: interview-prep
+tags:
+  - interview-prep
+  - percentiles
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+  - nyc_taxi_zones
+prompt: "Compute fare distribution percentiles across NYC pickup boroughs and service zones by joining nyc_yellow_taxi and nyc_taxi_zones (ON t.pu_location_id = z.location_id). Keep valid metered trips (WHERE t.fare_amount > 0 AND t.trip_distance > 0) and exclude unknown zones (WHERE z.borough NOT IN ('Unknown', 'N/A')). Group by z.borough and z.service_zone returning borough, service_zone, trip_count (COUNT(*)), avg_fare (ROUND(AVG(t.fare_amount), 2)), median_fare (ROUND(PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY t.fare_amount), 2)), p95_fare (ROUND(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY t.fare_amount), 2)), and p95_to_median_ratio (ROUND(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY t.fare_amount) / PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY t.fare_amount), 2)), ordered by p95_fare DESC, z.borough ASC, z.service_zone ASC."
+starterCode: |
+  SELECT
+    z.borough,
+    z.service_zone,
+    COUNT(*) AS trip_count,
+    ROUND(AVG(t.fare_amount), 2) AS avg_fare
+  FROM nyc_yellow_taxi t
+  JOIN nyc_taxi_zones z
+    ON t.pu_location_id = z.location_id
+  WHERE t.fare_amount > 0
+    AND t.trip_distance > 0
+    AND z.borough NOT IN ('Unknown', 'N/A')
+  -- Add median_fare, p95_fare, and p95_to_median_ratio using PERCENTILE_CONT
+  GROUP BY z.borough, z.service_zone
+  ORDER BY z.borough ASC, z.service_zone ASC;
+hints:
+  - 'Use PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY t.fare_amount) for the median and PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY t.fare_amount) for p95.'
+  - 'Divide unrounded PERCENTILE_CONT(0.95) by PERCENTILE_CONT(0.50) before wrapping in ROUND(..., 2) for p95_to_median_ratio.'
+  - 'Order by p95_fare DESC, z.borough ASC, z.service_zone ASC.'
+expectedQuery: |
+  SELECT
+    z.borough,
+    z.service_zone,
+    COUNT(*) AS trip_count,
+    ROUND(AVG(t.fare_amount), 2) AS avg_fare,
+    ROUND(PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY t.fare_amount), 2) AS median_fare,
+    ROUND(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY t.fare_amount), 2) AS p95_fare,
+    ROUND(
+      PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY t.fare_amount)
+        / PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY t.fare_amount),
+      2
+    ) AS p95_to_median_ratio
+  FROM nyc_yellow_taxi t
+  JOIN nyc_taxi_zones z
+    ON t.pu_location_id = z.location_id
+  WHERE t.fare_amount > 0
+    AND t.trip_distance > 0
+    AND z.borough NOT IN ('Unknown', 'N/A')
+  GROUP BY z.borough, z.service_zone
+  ORDER BY p95_fare DESC, z.borough ASC, z.service_zone ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    z.borough,
+    z.service_zone,
+    COUNT(*) AS trip_count,
+    ROUND(AVG(t.fare_amount), 2) AS avg_fare,
+    ROUND(PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY t.fare_amount), 2) AS median_fare,
+    ROUND(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY t.fare_amount), 2) AS p95_fare,
+    ROUND(
+      PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY t.fare_amount)
+        / PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY t.fare_amount),
+      2
+    ) AS p95_to_median_ratio
+  FROM nyc_yellow_taxi t
+  JOIN nyc_taxi_zones z
+    ON t.pu_location_id = z.location_id
+  WHERE t.fare_amount > 0
+    AND t.trip_distance > 0
+    AND z.borough NOT IN ('Unknown', 'N/A')
+  GROUP BY z.borough, z.service_zone
+  ORDER BY p95_fare DESC, z.borough ASC, z.service_zone ASC;
+explanation: Pairing median and 95th-percentile fares via PERCENTILE_CONT quantifies skew across service zones, showing flat-rate airport trips have tight p95-to-median ratios while Manhattan Boro Zones exhibit long-tail airport trips.
+---
+
+SQL interviews frequently test exact **ordered-set percentile aggregates** (`PERCENTILE_CONT`) rather than misleading arithmetic averages on skewed price distributions.
+
+Join `nyc_yellow_taxi t` (`t.fare_amount > 0 AND t.trip_distance > 0`) with `nyc_taxi_zones z` (`z.borough NOT IN ('Unknown', 'N/A')`), group by `(z.borough, z.service_zone)`, and return:
+
+- `borough`, `service_zone`
+- `trip_count`
+- `avg_fare`: `ROUND(AVG(t.fare_amount), 2)`
+- `median_fare`: `ROUND(PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY t.fare_amount), 2)`
+- `p95_fare`: `ROUND(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY t.fare_amount), 2)`
+- `p95_to_median_ratio`: `ROUND(p95 / median, 2)`
+
+Order by `p95_fare DESC, borough ASC, service_zone ASC`.

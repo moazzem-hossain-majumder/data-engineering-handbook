@@ -1,0 +1,62 @@
+---
+id: sys-03-ecommerce-order-inventory-lakehouse
+title: E-Commerce Order, Inventory, and Real-Time Fulfillment Lakehouse
+type: system-design
+difficulty: intermediate
+module: data-engineering-system-design
+tags:
+  - lakehouse
+  - cdc
+  - iceberg
+  - ecommerce
+  - data-quality
+datasets:
+  - retail_orders
+  - retail_order_items
+prompt: 'Design a hybrid OLTP-to-Lakehouse architecture for an e-commerce platform handling 20,000 orders/min peak (plus 120,000 inventory updates/min) to prevent overselling in live checkout while maintaining an ACID-consistent Iceberg lakehouse for finance and fulfillment analytics.'
+starterCode: |
+  1. Back-of-envelope sizing (orders/min, inventory mutations, daily Iceberg growth):
+     - ...
+  2. Transactional checkout vs streaming CDC split:
+     - ...
+  3. Lakehouse bronze/silver/gold ACID MERGE & late-update handling:
+     - ...
+  4. Data quality reconciliation & replay strategy:
+     - ...
+hints:
+  - 'Never route live checkout inventory locking through the data lakehouse; keep strong ACID reservations in PostgreSQL/CockroachDB or Redis Lua scripts and stream changes asynchronously via Debezium CDC.'
+  - 'Separate immutable order_events from mutable order_fulfillment_state in Iceberg using MERGE INTO keyed by order_id so cancellations, partial shipments, and returns update cleanly.'
+  - 'Run hourly reconciliation checks comparing OLTP order totals against Iceberg gold_orders to catch silent Debezium schema drift or missed CDC offsets.'
+solution: |
+  1. Back-of-Envelope Sizing:
+     - Peak Order Rate: 20,000 orders/min (~333 orders/sec), averaging 3.5 line items/order = ~1,165 order_item events/sec.
+     - Inventory Mutations: 120,000 stock updates/min = 2,000 events/sec; ~600 B/event CDC envelope = ~1.9 MB/sec combined (~165 GB/day raw CDC JSON, ~32 GB/day ZSTD Iceberg Parquet, ~11.7 TB/year).
+     - Kafka Sizing: 16 partitions for `cdc.orders.v1` and 32 partitions for `cdc.inventory.v1` (keyed by `order_id` and `sku_warehouse_id`, 7-day retention = ~1.2 TB broker disk).
+
+  2. OLTP Isolation & CDC Ingestion:
+     - Checkout services execute atomic `UPDATE inventory SET available = available - qty WHERE sku = ? AND available >= qty` inside sharded PostgreSQL OLTP databases (<15ms p99), completely decoupled from analytics.
+     - Debezium PostgreSQL connectors read the WAL replication slot (`pgoutput`), wrap before/after images in Avro via Schema Registry, and emit to Kafka without adding query load to OLTP read replicas.
+     - Out-of-order warehouse scan events (WMS) arrive on `wms.shipments.v1` keyed by `order_id`.
+
+  3. Lakehouse Processing & ACID Upserts:
+     - Flink Iceberg Sink appends immutable CDC changelogs into `bronze_orders_cdc` and `bronze_inventory_cdc` every 2 minutes (no updates, full audit trail).
+     - Every 10 minutes, Spark/Flink executes Iceberg `MERGE INTO silver_orders` (merge-on-read for fast writes, daily rewrite-data-files compaction) keyed by `order_id`, ordering by `(source_ts_ms, lsn)` to apply the latest fulfillment status (`PLACED -> PAID -> PICKED -> SHIPPED -> RETURNED`) idempotently.
+     - Real-time low-stock alert consumer on `cdc.inventory.v1` pushes SKU stockout alerts (<10s p99) to merchandising ops when `available_qty < safety_threshold`.
+
+  4. Quality, Reconciliation & Cost Controls:
+     - Hourly automated reconciliation compares `COUNT(*)` and `SUM(order_total_cents)` over the trailing 24 hours between the OLTP read replica and `gold_orders`; discrepancies >0.01% trigger a PagerDuty alert and incremental snapshot backfill via Debezium incremental signaling.
+     - Bronze raw CDC logs expire after 30 days via Iceberg `expire_snapshots` + orphan-file cleanup, retaining 7-year compliance history only in compacted Silver/Gold tables (~70% S3 cost reduction).
+tradeoffs:
+  - 'Using WAL-based Debezium CDC avoids polling queries against OLTP databases and captures hard deletes, though long-running PostgreSQL transactions or unmonitored replication slots can bloat WAL disk if Debezium stalls.'
+  - 'Iceberg merge-on-read (positional/equality deletes) keeps 10-minute Silver order updates fast during flash sales, requiring scheduled compaction jobs so analytical read latency stays under 2 seconds.'
+  - 'Keeping transactional inventory locks strictly inside OLTP/Redis rather than querying the lakehouse prevents multi-second analytical latency from causing checkout oversells.'
+explanation: 'E-commerce data platforms must protect live checkout latency while keeping financial and fulfillment analytics consistent across partial shipments and returns. WAL-based CDC decouples OLTP mutations from downstream processing, while two-tier append-only Bronze plus Iceberg MERGE Silver tables deliver full auditability and clean current-state reporting.'
+---
+
+An online retailer processes up to 20,000 orders/minute (with an average of 3.5 line items per order) and 120,000 SKU-warehouse inventory mutations/minute during peak flash sales. Orders frequently transition across `PLACED`, `PAID`, `PARTIALLY_SHIPPED`, `DELIVERED`, and `RETURNED`.
+
+Design an architecture based on `retail_orders` and `retail_order_items` patterns that:
+
+- Protects live checkout latency and prevents inventory overselling.
+- Streams order and inventory mutations into an ACID Iceberg lakehouse within 10 minutes.
+- Guarantees financial parity between the OLTP checkout database and warehouse revenue tables.

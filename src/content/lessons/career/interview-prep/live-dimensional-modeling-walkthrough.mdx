@@ -1,0 +1,246 @@
+---
+title: Live Dimensional Modeling Walkthrough
+description: Structure a 35-minute data modeling whiteboard round from business requirements to declared grain, fact tables, SCD dimensions, double-entry ledgers, and SQL validation queries.
+track: career
+module: interview-prep
+moduleNumber: 20
+order: 3
+difficulty: intermediate
+estimatedMinutes: 25
+prerequisites:
+  - dimensional-modeling-and-star-schemas
+  - slowly-changing-dimensions
+  - fact-table-patterns
+tags:
+  - interview-prep
+  - dimensional-modeling
+  - star-schema
+  - double-entry
+  - grain
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+In a data modeling interview, jumping straight into drawing `CREATE TABLE` boxes is the fastest way to miss a hidden constraint. Interviewers intentionally leave prompts open-ended, such as "Design a warehouse schema for a rideshare marketplace" or "Model an e-commerce subscription platform", to watch how you pin down grain, handle late-arriving adjustments without rewriting history, and prevent non-additive metrics from being summed accidentally. A structured four-step whiteboard sequence keeps you in control of the conversation and proves you design warehouses for real analytical queries rather than mirroring OLTP foreign keys.
+
+## Core idea
+
+Follow Kimball's four-step design discipline out loud in every live modeling round:
+
+1. **Select the business processes and list the core questions:** Ask the interviewer which three metrics matter most on day one (e.g., gross bookings vs driver payouts, trip funnel conversion time, monthly active riders). Avoid designing tables for hypothetical features nobody plans to query.
+2. **Declare the exact grain before adding any column:** State in one plain sentence what a single row represents (`one row per completed or canceled ride segment`, `one row per ledger posting line`, `one row per order line item`). Every column in the fact table must belong strictly to that grain. Mixing order-level shipping charges onto an order-line fact table causes double counting as soon as an analyst runs `SUM(shipping_fee)`.
+3. **Choose the right fact and dimension patterns:**
+   - **Transaction fact:** Immutable events at finest grain (payments, trips, clicks).
+   - **Accumulating snapshot fact:** One row per lifecycle (`order_id` or `ride_id`) updated in place as milestones complete (`requested_at`, `matched_at`, `picked_up_at`, `completed_at`).
+   - **Double-entry accounting ledger:** For financial marketplaces (rideshare, fintech, payouts), never overwrite `fare_amount` in place when a refund or promo adjustment arrives two days later. Insert balanced signed debit/credit postings (`account_type`, `posting_amount_cents`, `currency`, `ref_posting_id`) so every account balance reconciles via `SUM` with full auditability.
+   - **Slowly Changing Dimensions (SCD Type 2 vs Point-in-Time):** Track historical attributes (`driver_tier`, `city_rate_card`, `customer_plan`) with `effective_from`, `effective_to`, and `is_current` so historical revenue reports still show the tier active at transaction time.
+4. **Prove the model with SQL queries and reconciliation checks:** Before wrapping up, write one SQL snippet answering the hardest business metric on your schema and verify header-to-line or debit-to-credit reconciliation invariants.
+
+```mermaid
+flowchart TD
+  Req["1. Clarify Business Questions (5 min)"] --> Grain["2. Declare Exact Row Grain (5 min)"]
+  Grain --> FactsDims["3. Design Facts, Ledgers & SCD2 Dims (15 min)"]
+  FactsDims --> Verify["4. Test Metric SQL & Edge Cases (10 min)"]
+```
+
+**Handling follow-up curveballs:** Expect the interviewer to inject a wrench at minute 25: "What if a rider splits payment across a promo voucher and a credit card?", "What if two drivers share a trip handoff?", or "What if we get late refunds 14 days later?" Bridge tables solve many-to-many attribution with allocation weights (`weight_pct` summing to `1.0`), and append-only adjustment postings preserve closed accounting periods.
+
+## Worked example
+
+A strong closing move in a live modeling interview is writing a reconciliation query that proves your chosen grain balances cleanly before downstream BI dashboards consume it. Here we verify in DuckDB that the Chinook `retail_orders` header table reconciles 100% with the finer-grain `retail_order_items` fact table:
+
+```sql
+WITH item_totals AS (
+  SELECT
+    invoice_id,
+    COUNT(*) AS line_count,
+    ROUND(SUM(unit_price * quantity), 2) AS lines_sum
+  FROM retail_order_items
+  GROUP BY invoice_id
+)
+SELECT
+  COUNT(*) AS invoices_checked,
+  SUM(i.line_count) AS total_line_items,
+  COUNT(*) FILTER (WHERE ABS(o.total - i.lines_sum) > 0.01) AS mismatched_invoices,
+  ROUND(SUM(o.total), 2) AS header_revenue
+FROM retail_orders o
+JOIN item_totals i
+  ON i.invoice_id = o.invoice_id;
+```
+
+DuckDB output:
+
+```text
+invoices_checked | total_line_items | mismatched_invoices | header_revenue
+-----------------+------------------+---------------------+---------------
+             412 |             2240 |                   0 |         2328.6
+```
+
+Zero mismatched invoices across all `412` headers and `2,240` line items confirms there are no unmodeled header-only taxes or shipping surcharges hidden outside `retail_order_items`. Whenever `mismatched_invoices > 0` in real production schemas, you immediately know header fees must either be allocated proportionally or modeled as explicit ledger lines at the item/adjustment grain.
+
+## Common mistakes
+
+- **Mixing multiple grains inside one fact table:** Symptom: putting `order_shipping_fee` on every `order_line` row makes `SUM(order_shipping_fee)` scale with basket size. Fix: keep header-level fees in an `orders` header fact or emit an explicit `"shipping"` line item in an order-charge ledger.
+- **Overwriting financial rows in place on refunds or disputes:** Symptom: yesterday's finance close numbers silently shift when a customer files a chargeback three days later. Fix: model financial flows as an append-only double-entry ledger where refunds create offsetting credit/debit postings stamped with `posted_at`.
+- **Joining SCD Type 2 dimensions on natural key without date bounds:** Symptom: historical facts multiply across every historical version of a customer or driver row. Fix: always join `fact.event_at >= dim.effective_from AND fact.event_at < dim.effective_to` (or store the point-in-time surrogate key `customer_sk` directly on the fact at load time).
+- **Skipping junk dimensions and collapsing booleans into raw strings:** Symptom: fact tables bloat with 15 low-cardinality flags (`is_promo`, `payment_method`, `is_airport_trip`). Fix: pack low-cardinality transaction flags into a compact `dim_trip_flags` junk dimension referenced by a single integer key.
+
+## Practice
+
+Apply grain declaration, balanced double-entry accounting, and historical attribution in the interview modeling prompt and related SQL conversion drill:
+
+- <a href={withBase('/problems/mod-21-interview-rideshare-double-entry-ledger/')}>Rideshare Marketplace Double-Entry Financial Ledger</a>: model rider charges, platform commissions, driver payouts,
+  promo subsidies, and post-trip refunds without mutating closed periods.
+- <a href={withBase('/problems/sql-153-interview-customer-second-order-lag/')}>Customer First-to-Second Purchase Conversion Lag</a>: verify milestone conversion latencies cleanly on order header
+  facts.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="interview-live-modeling"
+  questions={[
+    {
+      id: 'q1-grain-first',
+      prompt: 'Why must you declare the exact grain of a fact table before listing columns in a modeling interview?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'SQL databases refuse to create tables without a grain comment.',
+          explanation: 'Databases have no built-in grain keyword; grain is a modeling discipline.',
+        },
+        {
+          label: 'B',
+          text: 'Mixing metrics from two different grains (such as order-level shipping on an order-line row) causes silent double counting during SUM aggregations.',
+          explanation: 'Keeping every measure aligned to one atomic grain guarantees safe additivity.',
+        },
+        {
+          label: 'C',
+          text: 'Declaring grain eliminates the need for dimension tables.',
+          explanation: 'Facts still rely on dimension tables for descriptive slicing attributes.',
+        },
+        {
+          label: 'D',
+          text: 'Grain declarations automatically compress Parquet files.',
+          explanation: 'Storage encoding depends on column types and sorting, not documentation.',
+        },
+      ],
+    },
+    {
+      id: 'q2-double-entry',
+      prompt: 'Why do marketplace and fintech warehouses model money movements as an append-only double-entry ledger instead of updating fare_amount in place?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Double-entry ledgers forbid foreign keys.',
+          explanation: 'Ledger rows regularly reference trip, rider, and driver dimension keys.',
+        },
+        {
+          label: 'B',
+          text: 'Updating rows is illegal in PostgreSQL.',
+          explanation: 'OLTP databases support UPDATE, but mutating closed financial history breaks auditability.',
+        },
+        {
+          label: 'C',
+          text: 'Appending offsetting debit and credit postings preserves immutable period closes, exposes reconciliation imbalances immediately, and creates a full audit trail.',
+          explanation: 'Every balanced transaction sums to zero across accounts while keeping historical reports reproducible.',
+        },
+        {
+          label: 'D',
+          text: 'It removes the need for timestamps on transactions.',
+          explanation: 'Ledgers depend critically on both event_at and accounting posted_at timestamps.',
+        },
+      ],
+    },
+    {
+      id: 'q3-scd2-join',
+      prompt: 'An analyst joins fct_orders to dim_customer_scd2 using ON f.customer_id = d.customer_id without filtering is_current or effective timestamps. What happens?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Orders for customers with multiple historical tier versions fan out and double-count revenue.',
+          explanation: 'Joining only on the natural key matches every SCD Type 2 version row for that customer.',
+        },
+        {
+          label: 'B',
+          text: 'Only the newest customer version is returned automatically.',
+          explanation: 'SQL performs an unfiltered equi-join across all matching rows.',
+        },
+        {
+          label: 'C',
+          text: 'The query fails with a primary-key exception.',
+          explanation: 'Joins do not enforce uniqueness; they silently multiply rows.',
+        },
+        {
+          label: 'D',
+          text: 'Null values are filtered out automatically.',
+          explanation: 'INNER JOIN filters non-matching keys, not duplicate natural keys.',
+        },
+      ],
+    },
+    {
+      id: 'q4-split-tender',
+      prompt: 'A customer pays for one trip using both a gift promo code and a credit card. How do you model this cleanly without duplicating the trip distance?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Store comma-separated payment methods in one VARCHAR column.',
+          explanation: 'Comma-separated strings break group-bys and indexing.',
+        },
+        {
+          label: 'B',
+          text: 'Duplicate the entire fct_trips row twice, repeating trip_miles on both rows.',
+          explanation: 'Repeating non-split trip metrics across tender rows inflates total miles driven.',
+        },
+        {
+          label: 'C',
+          text: 'Drop the promo portion from the warehouse.',
+          explanation: 'Dropping promo subsidies breaks finance reconciliation.',
+        },
+        {
+          label: 'D',
+          text: 'Keep trip metrics at the trip grain in fct_trips and record each payment split in a separate payment-line fact or bridge table.',
+          explanation: 'Separating tender allocation lines from trip operational metrics keeps both miles and dollars additive.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (prevent double counting from mixed grains), 2-C (immutable double-entry postings preserve auditability and period
+    closes), 3-A (unbounded natural-key SCD2 joins cause row fan-out), 4-D (separate tender split lines from trip-grain metrics).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Kimball Group: Four-Step Dimensional Design Process',
+      url: 'https://www.kimballgroup.com/data-warehouse-business-intelligence-resources/kimball-techniques/dimensional-modeling-techniques/four-step-dimensional-design/',
+      note: 'Canonical guide to selecting process, declaring grain, identifying dimensions, and choosing facts.',
+    },
+    {
+      title: 'Modern Treasury: Accounting for Developers (Double-Entry)',
+      url: 'https://www.moderntreasury.com/learn/accounting-for-developers',
+      note: 'Clear explanation of immutable debit/credit ledger design for engineering systems.',
+    },
+    {
+      title: 'Kimball Group: Factless and Bridge Tables',
+      url: 'https://www.kimballgroup.com/data-warehouse-business-intelligence-resources/kimball-techniques/dimensional-modeling-techniques/multivalued-dimension-bridge-table/',
+      note: 'Handling many-to-many allocations cleanly without distorting additive facts.',
+    },
+  ]}
+/>

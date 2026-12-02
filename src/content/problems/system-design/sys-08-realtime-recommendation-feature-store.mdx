@@ -1,0 +1,58 @@
+---
+id: sys-08-realtime-recommendation-feature-store
+title: Real-Time ML Recommendation Feature Store (<15ms Serving SLA)
+type: system-design
+difficulty: advanced
+module: data-engineering-system-design
+tags:
+  - feature-store
+  - ml-systems
+  - flink
+  - redis
+  - point-in-time
+prompt: 'Design a real-time feature pipeline computing sliding-window user and item features (last 5-minute, 1-hour, and 30-day behavioral signals) from 150,000 interaction events/sec to serve online ML ranking models within a 15ms p99 feature-fetch SLA while preventing training-serving skew.'
+starterCode: |
+  1. Back-of-envelope sizing (events/sec, online keyspace RAM/NVMe, network fan-out):
+     - ...
+  2. Dual-compute or unified streaming + batch feature materialization:
+     - ...
+  3. Online Redis/DynamoDB read path (<15ms p99 for 500 candidate items/request):
+     - ...
+  4. Offline point-in-time backfill & skew monitoring:
+     - ...
+hints:
+  - 'A single recommendation request ranks ~500 candidate items! Fetching 500 separate network keys per request blows past 15ms; batch with Redis MGET/pipelining or co-locate item features in local process LRU + Redis Cluster.'
+  - 'Compute short windows (5m, 1h) in Flink streaming and long windows (30d) in daily Iceberg/Spark, combining or merging them cleanly at serving time rather than keeping 30 days of raw clicks inside Flink RocksDB.'
+  - 'Log exact feature vectors returned at inference time (feature logging) alongside request_id so training datasets can compare or directly join logged production vectors against offline backfills.'
+solution: |
+  1. Back-of-Envelope Sizing:
+     - Interaction Stream: 150,000 clicks/views/carts per sec (~350 B Protobuf = ~52.5 MB/sec, ~4.5 TB/day raw, ~900 GB/day ZSTD Parquet).
+     - Online Entity Footprint: 100M active users * 400 B feature vector = 40 GB; 10M active items * 600 B = 6 GB -> ~46 GB hot state (with 3x replication + Redis overhead = ~180 GB cluster RAM, easily fits in 6x r7g.2xlarge nodes).
+     - Online Read QPS: 20,000 ranking requests/sec, each needing 1 user vector + 500 candidate item vectors = 10M item lookups/sec if uncached!
+
+  2. Unified Feature Compute (Short-Window Stream + Long-Window Batch):
+     - Feature definitions live in declarative Python/SQL config (Feast/Tecton-style registry) compiled into both Flink SQL and Spark SQL.
+     - Streaming Path (Flink, 32 partitions keyed by `user_id` or `item_id`): maintains sliding 5-minute and 1-hour counts/EWMA decays in RocksDB (~35 GB total state, 30s checkpoints), emitting updates every 5 seconds to Redis Cluster (`HSET`) and appending timestamped snapshots to `iceberg.offline_features`.
+     - Batch Path (Daily Spark): computes 30-day historical aggregates (`item_ctr_30d`, `user_category_affinity_30d`) over Iceberg Bronze logs, bulk-loading Redis via pipelined updates and writing to `iceberg.offline_features`.
+
+  3. Sub-15ms Online Serving Architecture:
+     - To serve 10M candidate item lookups/sec under 15ms p99, item features (which change slowly vs user clicks) are cached in-process inside the ML ranking service via a 10-second TTL local LRU cache (~6 GB RAM/worker -> eliminates 99% of item Redis traffic, cutting Redis read QPS from 10M/s to ~250k/s!).
+     - User real-time vectors (1 key per request) are fetched via a single pipelined Redis `HMGET` (<2ms p99) with a 4ms circuit-breaker timeout falling back to default cold-start priors.
+
+  4. Point-in-Time Training, Inference Logging & Cost Controls:
+     - Inference services asynchronously log served feature vectors (`request_id`, `served_at`, `feature_payload`) to Kafka -> `iceberg.inference_feature_logs`. Training prefers logged production vectors for zero skew and uses Spark `ASOF` point-in-time joins on `iceberg.offline_features` only when backfilling newly invented features.
+     - Cost control: Separating 1h streaming windows in Flink from 30d Spark batch windows prevents holding 4.5 TB/day * 30 = 135 TB in Flink RocksDB state, saving >90% on streaming cluster memory/NVMe.
+tradeoffs:
+  - 'Caching item features in a 10-second in-process LRU inside the ranking fleet slashes Redis Cluster read QPS by 40x and guarantees <15ms p99 latency, trading up to 10 seconds of item-feature staleness.'
+  - 'Splitting 5m/1h streaming features from 30d batch features avoids storing terabytes of month-long raw event state inside Flink RocksDB, requiring the model to accept separate short-term and long-term feature columns.'
+  - 'Logging served feature vectors at inference time eliminates training-serving skew for existing features, adding ~5% extra Kafka/S3 logging bandwidth.'
+explanation: 'Sub-15ms recommendation serving fails on network fan-out long before compute saturates. Pairing streaming short-window Flink features with batch 30-day aggregates, shielding Redis behind a 10-second local item cache, and logging served inference vectors solves both p99 tail latency and offline training parity.'
+---
+
+A marketplace feeds a deep-learning ranking service handling 20,000 recommendation requests/second, where each request scores 500 candidate items against the active user. Upstream user clicks and impressions arrive at 150,000 events/second.
+
+Design a feature store platform that:
+
+- Updates 5-minute and 1-hour behavioral features within 10 seconds and combines them with 30-day historical affinities.
+- Serves all features for 1 user and 500 candidate items within a 15ms p99 budget.
+- Guarantees zero training-serving skew and supports point-in-time backfills for new ML features.

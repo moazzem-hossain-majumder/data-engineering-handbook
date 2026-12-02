@@ -1,0 +1,152 @@
+---
+id: py-64-column-level-acl-query-guard
+title: Column-Level ACL Query Guard
+type: python
+difficulty: intermediate
+module: governance-and-security
+tags:
+  - access-control
+  - column-security
+  - governance
+  - fail-closed
+prompt: Implement authorize_column_projection(table, requested_columns, role, catalog_tags, role_max_tier) to enforce fail-closed column ACLs across PUBLIC, INTERNAL, CONFIDENTIAL, and RESTRICTED tiers while blocking wildcard projections.
+starterCode: |
+  def authorize_column_projection(
+      table: str,
+      requested_columns: list[str],
+      role: str,
+      catalog_tags: dict[str, dict[str, str]],
+      role_max_tier: dict[str, str],
+  ) -> dict[str, object]:
+      # Enforce fail-closed tier checks, rejecting wildcards, unknown roles, unknown tables, and untagged columns
+      raise NotImplementedError
+hints:
+  - 'Map sensitivity tiers to integer ranks: PUBLIC=0, INTERNAL=1, CONFIDENTIAL=2, RESTRICTED=3.'
+  - 'Fail closed if requested_columns is empty, contains "*" or ends with ".*", role is missing from role_max_tier, or table is missing from catalog_tags.'
+  - 'For each requested column, deny if missing from catalog_tags[table] (untagged) or if column tier rank exceeds the role max tier rank.'
+solution: |
+  _TIER_RANK = {
+      "PUBLIC": 0,
+      "INTERNAL": 1,
+      "CONFIDENTIAL": 2,
+      "RESTRICTED": 3,
+  }
+
+
+  def authorize_column_projection(
+      table: str,
+      requested_columns: list[str],
+      role: str,
+      catalog_tags: dict[str, dict[str, str]],
+      role_max_tier: dict[str, str],
+  ) -> dict[str, object]:
+      reasons: list[str] = []
+      permitted: list[str] = []
+      denied: list[str] = []
+
+      if not requested_columns:
+          return {
+              "allowed": False,
+              "table": table,
+              "role": role,
+              "permitted_columns": [],
+              "denied_columns": [],
+              "reasons": ["Empty projection is not permitted"],
+          }
+
+      if any(col.strip() == "*" or col.strip().endswith(".*") for col in requested_columns):
+          return {
+              "allowed": False,
+              "table": table,
+              "role": role,
+              "permitted_columns": [],
+              "denied_columns": list(requested_columns),
+              "reasons": ["Wildcard projection blocked by column ACL policy"],
+          }
+
+      if role not in role_max_tier or role_max_tier[role] not in _TIER_RANK:
+          return {
+              "allowed": False,
+              "table": table,
+              "role": role,
+              "permitted_columns": [],
+              "denied_columns": list(requested_columns),
+              "reasons": [f"Unknown or unranked role: {role}"],
+          }
+
+      if table not in catalog_tags:
+          return {
+              "allowed": False,
+              "table": table,
+              "role": role,
+              "permitted_columns": [],
+              "denied_columns": list(requested_columns),
+              "reasons": [f"Untagged table blocked fail-closed: {table}"],
+          }
+
+      max_rank = _TIER_RANK[role_max_tier[role]]
+      table_cols = catalog_tags[table]
+
+      for col in requested_columns:
+          tier = table_cols.get(col)
+          if tier is None or tier not in _TIER_RANK:
+              denied.append(col)
+              reasons.append(f"Untagged or invalid-tier column denied: {col}")
+          elif _TIER_RANK[tier] > max_rank:
+              denied.append(col)
+              reasons.append(f"Column {col} ({tier}) exceeds role {role} max tier ({role_max_tier[role]})")
+          else:
+              permitted.append(col)
+
+      return {
+          "allowed": len(denied) == 0 and len(reasons) == 0,
+          "table": table,
+          "role": role,
+          "permitted_columns": permitted,
+          "denied_columns": denied,
+          "reasons": reasons,
+      }
+tests: |
+  def test_enforces_tier_hierarchy_and_blocks_untagged_columns():
+      tags = {
+          "customers": {
+              "customer_id": "PUBLIC",
+              "country": "INTERNAL",
+              "email": "CONFIDENTIAL",
+              "ssn": "RESTRICTED",
+          }
+      }
+      roles = {"analyst": "INTERNAL", "support_lead": "CONFIDENTIAL", "security_admin": "RESTRICTED"}
+
+      ok = authorize_column_projection("customers", ["customer_id", "country"], "analyst", tags, roles)
+      assert ok["allowed"] is True
+      assert ok["permitted_columns"] == ["customer_id", "country"]
+      assert ok["denied_columns"] == []
+
+      bad = authorize_column_projection(
+          "customers", ["customer_id", "email", "new_untagged_col"], "analyst", tags, roles
+      )
+      assert bad["allowed"] is False
+      assert bad["permitted_columns"] == ["customer_id"]
+      assert bad["denied_columns"] == ["email", "new_untagged_col"]
+      assert len(bad["reasons"]) == 2
+
+
+  def test_fails_closed_on_wildcards_or_unknown_role():
+      tags = {"customers": {"customer_id": "PUBLIC"}}
+      roles = {"analyst": "PUBLIC"}
+      wildcard = authorize_column_projection("customers", ["*"], "analyst", tags, roles)
+      assert wildcard["allowed"] is False
+      unknown_role = authorize_column_projection("customers", ["customer_id"], "guest", tags, roles)
+      assert unknown_role["allowed"] is False
+explanation: Fail-closed projection guards block SELECT * wildcards and untagged columns before query execution, preventing newly ingested sensitive fields from leaking through default access policies.
+---
+
+Implement `authorize_column_projection(table: str, requested_columns: list[str], role: str, catalog_tags: dict[str, dict[str, str]], role_max_tier: dict[str, str]) -> dict[str, object]`.
+
+Requirements:
+
+- Use tier ordering `PUBLIC (0) < INTERNAL (1) < CONFIDENTIAL (2) < RESTRICTED (3)`.
+- Fail closed (`allowed: False`) on empty column lists, wildcard projections (`"*"` or `"table.*"`), unknown roles, unknown tables, or untagged columns.
+- Classify each requested column into `permitted_columns` or `denied_columns` based on `tier <= role_max_tier[role]`.
+- Return `{"allowed": bool, "table": table, "role": role, "permitted_columns": list[str], "denied_columns": list[str], "reasons": list[str]}`.

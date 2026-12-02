@@ -1,0 +1,91 @@
+---
+id: sql-150-bi-cube-rollup-grouping-sets
+title: OLAP BI Cube Across Country and Genre Dimensions
+type: sql
+difficulty: intermediate
+module: serving-and-analytics-engineering
+tags:
+  - olap
+  - cube
+  - grouping-sets
+  - bi
+  - retail
+datasets:
+  - retail_orders
+  - retail_order_items
+  - retail_tracks
+prompt: "Build an OLAP BI slice cube across retail_orders, retail_order_items, and retail_tracks filtered to core markets (o.billing_country IN ('USA', 'Canada', 'France')) and core genres (t.genre_name IN ('Rock', 'Latin', 'Metal', 'Alternative & Punk')). Apply GROUP BY CUBE(o.billing_country, t.genre_name) to generate all 20 detail, marginal subtotal, and grand-total cells in one scan. Return COALESCE(o.billing_country, 'ALL_COUNTRIES') AS billing_country, COALESCE(t.genre_name, 'ALL_GENRES') AS genre_name, GROUPING(o.billing_country) AS is_country_total, GROUPING(t.genre_name) AS is_genre_total, COUNT(DISTINCT o.invoice_id) AS orders_count, SUM(oi.quantity) AS units_sold, and ROUND(SUM(oi.unit_price * oi.quantity), 2) AS gross_revenue, ordered by is_country_total ASC, is_genre_total ASC, gross_revenue DESC, billing_country ASC, genre_name ASC."
+starterCode: |
+  SELECT
+    o.billing_country,
+    t.genre_name,
+    COUNT(DISTINCT o.invoice_id) AS orders_count,
+    SUM(oi.quantity) AS units_sold,
+    ROUND(SUM(oi.unit_price * oi.quantity), 2) AS gross_revenue
+  FROM retail_orders o
+  JOIN retail_order_items oi
+    ON oi.invoice_id = o.invoice_id
+  JOIN retail_tracks t
+    ON t.track_id = oi.track_id
+  WHERE o.billing_country IN ('USA', 'Canada', 'France')
+    AND t.genre_name IN ('Rock', 'Latin', 'Metal', 'Alternative & Punk')
+  -- Replace GROUP BY with GROUP BY CUBE(o.billing_country, t.genre_name), COALESCE labels, and GROUPING flags
+  GROUP BY o.billing_country, t.genre_name
+  ORDER BY gross_revenue DESC;
+hints:
+  - 'Use GROUP BY CUBE(o.billing_country, t.genre_name) to generate (country, genre), (country), (genre), and () groupings.'
+  - "Use GROUPING(o.billing_country) and GROUPING(t.genre_name) to distinguish aggregated total rows (1) from grouped values (0), and label NULL totals via COALESCE(..., 'ALL_COUNTRIES') / 'ALL_GENRES'."
+  - 'Order by is_country_total ASC, is_genre_total ASC, gross_revenue DESC, billing_country ASC, genre_name ASC.'
+expectedQuery: |
+  SELECT
+    COALESCE(o.billing_country, 'ALL_COUNTRIES') AS billing_country,
+    COALESCE(t.genre_name, 'ALL_GENRES') AS genre_name,
+    GROUPING(o.billing_country) AS is_country_total,
+    GROUPING(t.genre_name) AS is_genre_total,
+    COUNT(DISTINCT o.invoice_id) AS orders_count,
+    SUM(oi.quantity) AS units_sold,
+    ROUND(SUM(oi.unit_price * oi.quantity), 2) AS gross_revenue
+  FROM retail_orders o
+  JOIN retail_order_items oi
+    ON oi.invoice_id = o.invoice_id
+  JOIN retail_tracks t
+    ON t.track_id = oi.track_id
+  WHERE o.billing_country IN ('USA', 'Canada', 'France')
+    AND t.genre_name IN ('Rock', 'Latin', 'Metal', 'Alternative & Punk')
+  GROUP BY CUBE(o.billing_country, t.genre_name)
+  ORDER BY is_country_total ASC, is_genre_total ASC, gross_revenue DESC, billing_country ASC, genre_name ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    COALESCE(o.billing_country, 'ALL_COUNTRIES') AS billing_country,
+    COALESCE(t.genre_name, 'ALL_GENRES') AS genre_name,
+    GROUPING(o.billing_country) AS is_country_total,
+    GROUPING(t.genre_name) AS is_genre_total,
+    COUNT(DISTINCT o.invoice_id) AS orders_count,
+    SUM(oi.quantity) AS units_sold,
+    ROUND(SUM(oi.unit_price * oi.quantity), 2) AS gross_revenue
+  FROM retail_orders o
+  JOIN retail_order_items oi
+    ON oi.invoice_id = o.invoice_id
+  JOIN retail_tracks t
+    ON t.track_id = oi.track_id
+  WHERE o.billing_country IN ('USA', 'Canada', 'France')
+    AND t.genre_name IN ('Rock', 'Latin', 'Metal', 'Alternative & Punk')
+  GROUP BY CUBE(o.billing_country, t.genre_name)
+  ORDER BY is_country_total ASC, is_genre_total ASC, gross_revenue DESC, billing_country ASC, genre_name ASC;
+explanation: CUBE pre-computes every cross-tab cell, row subtotal, column subtotal, and grand total in a single pass with GROUPING() flags so BI pivot tables can serve instant drilldowns.
+---
+
+BI pivot tables and OLAP cubes pre-aggregate every dimension combination (`(country, genre)`, `(country)`, `(genre)`, `()`) in a single query using `GROUP BY CUBE(...)` and `GROUPING(...)` bitmasks.
+
+Join `retail_orders`, `retail_order_items`, and `retail_tracks` filtered to `billing_country IN ('USA', 'Canada', 'France')` and `genre_name IN ('Rock', 'Latin', 'Metal', 'Alternative & Punk')`, then return all 20 `CUBE(o.billing_country, t.genre_name)` cells:
+
+- `billing_country`: `COALESCE(o.billing_country, 'ALL_COUNTRIES')`
+- `genre_name`: `COALESCE(t.genre_name, 'ALL_GENRES')`
+- `is_country_total`: `GROUPING(o.billing_country)`
+- `is_genre_total`: `GROUPING(t.genre_name)`
+- `orders_count`: `COUNT(DISTINCT o.invoice_id)`
+- `units_sold`: `SUM(oi.quantity)`
+- `gross_revenue`: `ROUND(SUM(oi.unit_price * oi.quantity), 2)`
+
+Order by `is_country_total ASC, is_genre_total ASC, gross_revenue DESC, billing_country ASC, genre_name ASC`.

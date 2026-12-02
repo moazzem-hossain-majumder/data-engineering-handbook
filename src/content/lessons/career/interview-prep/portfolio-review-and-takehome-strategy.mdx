@@ -1,0 +1,277 @@
+---
+title: Portfolio Review and Take-Home Strategy
+description: Structure high-signal data engineering take-home submissions and GitHub portfolio projects with reproducible Docker stacks, idempotent pipelines, automated tests, and concise architecture READMEs.
+track: career
+module: interview-prep
+moduleNumber: 20
+order: 7
+difficulty: intermediate
+estimatedMinutes: 25
+prerequisites:
+  - docker-and-compose-for-data-stacks
+  - ci-cd-for-data-pipelines
+tags:
+  - interview-prep
+  - portfolio
+  - take-home
+  - testing
+  - documentation
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Take-home assignments and GitHub portfolio reviews fail silently when reviewers cannot run your code in under five minutes or when your solution looks like a fragile one-off notebook. Hiring managers reviewing 15 submissions rarely read every helper file line by line first. They clone the repo, read the top of the `README.md`, run `make test` or `docker compose up`, inspect how you handled dirty rows, duplicate deliveries, and schema invariants, and look for deliberate trade-off notes. Treating a take-home or capstone project like a small production service rather than a homework script immediately separates your application from the pack.
+
+## Core idea
+
+Whether you are shipping a 4-hour take-home or polishing a public portfolio repository, optimize for four engineering signals that reviewers check first:
+
+1. **One-command reproducibility:** Provide a pinned `requirements.txt` / `pyproject.toml`, a `Makefile` or `docker-compose.yml` with deterministic sample data, and zero hardcoded absolute paths (`/Users/alice/...`) or un-documented local environment secrets. If `pytest` fails on a fresh clone because a local database service was assumed running, reviewers stop there.
+2. **Idempotent pipeline semantics and data quality assertions:** Demonstrate explicitly what happens when the same input batch is processed twice (`MERGE` or atomic partition overwrite rather than blind `INSERT`), validate primary key uniqueness, null rates, and foreign-key or reconciliation invariants, and route malformed records cleanly instead of crashing mid-run or silently dropping rows.
+3. **Tight, legible project layout:** Separate raw extractors, transformation SQL/Python, automated `pytest` / dbt tests, and orchestration configuration into obvious directories (`src/`, `tests/`, `sql/`, `infra/`) instead of dumping 600 lines into one Jupyter notebook.
+4. **High-signal `README.md` with architecture and trade-offs:** Include a 4-line summary, a concise Mermaid data-flow diagram, exact setup/test commands, sample output metrics, and a short "What I would change at 100x scale" section showing you know the boundary between a local DuckDB/Polars prototype and distributed cloud infrastructure.
+
+```mermaid
+flowchart LR
+  Clone["git clone + make test (< 2 min)"] --> Schema["Verify Idempotency & Edge-Case Tests"]
+  Schema --> Readme["Inspect Architecture & 100x Scale Trade-Offs"]
+  Readme --> Interview["Live Follow-Up Walkthrough"]
+```
+
+**Respecting the take-home time box:** Do not spend 20 hours building a custom React frontend or multi-region Kubernetes Terraform stack for a 4-hour ETL prompt. Deliver core correctness, clean tests, and idempotency in 75% of the allotted time, then document deferred production extensions (monitoring, alerting, partitioning at TB scale) cleanly in your README.
+
+## Worked example
+
+Reviewers love seeing automated verification scripts inside a take-home or portfolio repository that assert both **idempotency** (running twice produces identical state) and **row/value conservation** (good + quarantined rows equal total input rows). Here is a compact Python verification harness demonstrating those exact invariants:
+
+```python
+def run_idempotent_batch(
+    warehouse: dict[str, dict[str, object]],
+    batch: list[dict[str, object]],
+) -> dict[str, object]:
+    quarantine: list[dict[str, object]] = []
+    processed = 0
+
+    for row in batch:
+        order_id = row.get("order_id")
+        amount = row.get("amount")
+        if not order_id or amount is None or float(amount) < 0:
+            quarantine.append({"row": row, "reason": "invalid_key_or_negative_amount"})
+            continue
+
+        key = str(order_id)
+        incoming_ver = int(row["version"])
+        existing = warehouse.get(key)
+        if existing is None or incoming_ver >= int(existing["version"]):
+            warehouse[key] = {
+                "order_id": key,
+                "version": incoming_ver,
+                "amount": round(float(amount), 2),
+            }
+        processed += 1
+
+    return {
+        "input_rows": len(batch),
+        "processed_rows": processed,
+        "quarantined_rows": len(quarantine),
+        "warehouse_rows": len(warehouse),
+    }
+
+
+state: dict[str, dict[str, object]] = {}
+sample_batch = [
+    {"order_id": "ord_1", "version": 1, "amount": 42.50},
+    {"order_id": "ord_2", "version": 1, "amount": -10.00},
+    {"order_id": "ord_1", "version": 2, "amount": 49.99},
+    {"order_id": None, "version": 1, "amount": 15.00},
+]
+
+first_run = run_idempotent_batch(state, sample_batch)
+first_snapshot = dict(state)
+second_run = run_idempotent_batch(state, sample_batch)
+
+assert first_run["processed_rows"] + first_run["quarantined_rows"] == first_run["input_rows"]
+assert state == first_snapshot  # Idempotency verified across duplicate batch replay
+print("First run:", first_run)
+print("Second run:", second_run)
+print("Final warehouse state:", state)
+```
+
+Python output:
+
+```text
+First run: {'input_rows': 4, 'processed_rows': 2, 'quarantined_rows': 2, 'warehouse_rows': 1}
+Second run: {'input_rows': 4, 'processed_rows': 2, 'quarantined_rows': 2, 'warehouse_rows': 1}
+Final warehouse state: {'ord_1': {'order_id': 'ord_1', 'version': 2, 'amount': 49.99}}
+```
+
+Including a self-contained test like `assert state == first_snapshot` across duplicate replays and `processed_rows + quarantined_rows == input_rows` gives interviewers immediate confidence that your code handles real production failure modes cleanly.
+
+## Common mistakes
+
+- **Submitting unrunnable Jupyter notebooks with hidden cell state:** Symptom: reviewer clicks Run All and cell 4 crashes on an undefined variable or missing local CSV path. Fix: extract core transform logic into tested `.py` modules and keep any notebook strictly as a thin read-only summary.
+- **Over-engineering infrastructure while missing basic edge cases:** Symptom: candidate spends 10 hours writing Helm charts while forgetting null checks, duplicate keys, or negative amounts in the core transform. Fix: nail correctness, tests, and data quality assertions first, then summarize cloud scaling choices in the README.
+- **Writing generic READMEs with no sample data or verification command:** Symptom: reviewers have to guess how to feed data or run tests. Fix: include a working small sample fixture inside `data/` plus exact `pytest` / `docker compose` commands with expected output.
+- **Silently filtering malformed rows without logging or quarantine:** Symptom: bad records disappear with zero audit trail, failing reconciliation checks during the follow-up review. Fix: route rejected rows to a dead-letter/quarantine output with explicit failure reasons and row-count conservation metrics.
+
+## Practice
+
+Inspect two end-to-end lab repositories as templates for clean portfolio structure, Docker Compose reproducibility, and automated pytest verification, plus practice writing tight algorithmic transforms:
+
+- <a href={withBase('/labs/06-debezium-postgres-cdc-lake/')}>Lab 06: Debezium Postgres CDC into Delta Lake</a>: study a complete Docker Compose + PostgreSQL + Redpanda + Delta Lake + pytest repository
+  layout.
+- <a href={withBase('/labs/07-terraform-s3-iam-plan/')}>Lab 07: Terraform S3 Data Lake and IAM Plan</a>: see how offline Terraform plan JSON verification makes infrastructure repositories testable
+  without live cloud credentials.
+- <a href={withBase('/problems/py-67-interview-streaming-topk-heavy-hitters/')}>Track Streaming Top-K Heavy Hitters with Space-Saving</a>: sharpen clean, memory-bounded helper design suitable for
+  take-home streaming modules.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="interview-portfolio-takehome"
+  questions={[
+    {
+      id: 'q1-repro-first',
+      prompt: 'What is the single highest-impact quality signal in a data engineering take-home submission?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Including 15 unpinned dependencies and a 2 GB raw CSV inside git.',
+          explanation: 'Large binaries bloat git history and unpinned dependencies break reproducibility.',
+        },
+        {
+          label: 'B',
+          text: 'A pinned, reproducible single-command test suite (pytest or docker compose) that runs cleanly on a fresh clone with small sample fixtures.',
+          explanation: 'Reviewers evaluate runnable reliability and clean automated tests before reading deep implementation details.',
+        },
+        {
+          label: 'C',
+          text: 'Using as many cloud microservices as possible for a 1 MB sample file.',
+          explanation: 'Unnecessary infrastructure complexity distracts from correctness and maintainability.',
+        },
+        {
+          label: 'D',
+          text: 'Writing all logic inside one 500-line Jupyter notebook cell.',
+          explanation: 'Monolithic notebooks hide execution order bugs and resist unit testing.',
+        },
+      ],
+    },
+    {
+      id: 'q2-idempotency-test',
+      prompt: 'Which automated test best proves a take-home ingestion pipeline is safe under orchestrator retries?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Running the pipeline twice on the identical input batch and asserting the target warehouse row count and values remain unchanged.',
+          explanation: 'Re-running an identical batch verifies true idempotency against duplicate writes.',
+        },
+        {
+          label: 'B',
+          text: 'Checking only that the Python script exits with code 0 once.',
+          explanation: 'A single clean exit does not test duplicate replay safety.',
+        },
+        {
+          label: 'C',
+          text: 'Mocking out the entire transformation function.',
+          explanation: 'Mocking the unit under test proves nothing about actual pipeline behavior.',
+        },
+        {
+          label: 'D',
+          text: 'Printing the first 5 rows to stdout.',
+          explanation: 'Visual inspection does not catch duplicate accumulation in automated CI.',
+        },
+      ],
+    },
+    {
+      id: 'q3-readme-scale',
+      prompt: 'Why should a local DuckDB or Python take-home README include a brief "Changes at 100x Scale" section?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'To apologize for not deploying Spark for a 10 MB dataset.',
+          explanation: 'Choosing lightweight single-node tools for small data is a strength, not an apology.',
+        },
+        {
+          label: 'B',
+          text: 'To replace writing unit tests.',
+          explanation: 'Documentation complements automated tests and never replaces them.',
+        },
+        {
+          label: 'C',
+          text: 'To show you intentionally picked simple local tooling for the scope while understanding partitioning, distributed shuffle, and incremental backfills at TB scale.',
+          explanation: 'Explaining scale boundaries signals deliberate architectural judgment during follow-up interviews.',
+        },
+        {
+          label: 'D',
+          text: 'Because GitHub requires a scaling section on all repositories.',
+          explanation: 'It is an engineering communication best practice, not a GitHub requirement.',
+        },
+      ],
+    },
+    {
+      id: 'q4-bad-rows',
+      prompt: 'When a take-home dataset contains corrupted timestamps or negative prices, how should your pipeline handle them?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Drop them silently with an unqualified WHERE price >= 0.',
+          explanation: 'Silent drops hide upstream regressions and break input-to-output row reconciliation.',
+        },
+        {
+          label: 'B',
+          text: 'Replace negative prices with 0.0 without logging.',
+          explanation: 'Mutating invalid financial numbers masks data defects.',
+        },
+        {
+          label: 'C',
+          text: 'Delete the test cases that cover negative prices.',
+          explanation: 'Removing edge cases hides bugs reviewers specifically planted.',
+        },
+        {
+          label: 'D',
+          text: 'Route malformed records to a structured quarantine output with failure reasons and assert input_rows == valid_rows + quarantined_rows.',
+          explanation: 'Quarantine plus row-conservation checks preserve auditability and pipeline stability.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (pinned single-command test reproducibility), 2-A (replay identical batch and assert identical target state), 3-C
+    (explain scale boundaries deliberately in the README), 4-D (quarantine bad rows and assert row conservation).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'dbt Labs: How We Structure Our dbt Projects',
+      url: 'https://docs.getdbt.com/best-practices/how-we-structure-our-dbt-projects',
+      note: 'Industry-standard staging, intermediate, and mart directory conventions for clean SQL repos.',
+    },
+    {
+      title: 'pytest Documentation: Good Integration Practices',
+      url: 'https://docs.pytest.org/en/stable/explanation/goodpractices.html',
+      note: 'Structuring src/ layouts and isolated fixtures so tests run reliably on fresh clones.',
+    },
+    {
+      title: 'Twelve-Factor App: Config, Dependencies, and Dev/Prod Parity',
+      url: 'https://12factor.net/',
+      note: 'Timeless checklist for avoiding hardcoded paths, unpinned packages, and environment drift.',
+    },
+  ]}
+/>

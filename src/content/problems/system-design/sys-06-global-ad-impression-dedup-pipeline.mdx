@@ -1,0 +1,58 @@
+---
+id: sys-06-global-ad-impression-dedup-pipeline
+title: Global Ad Impression Deduplication and Billing Aggregation Pipeline
+type: system-design
+difficulty: advanced
+module: data-engineering-system-design
+tags:
+  - adtech
+  - deduplication
+  - rocksdb
+  - bloom-filter
+  - billing
+prompt: 'Design a multi-region ad-tech pipeline processing 1,000,000 ad impressions/sec and 50,000 clicks/sec globally (~400 bytes/event), deduplicating duplicate mobile SDK retries over a 24-hour window before billing advertisers with 99.99% accuracy.'
+starterCode: |
+  1. Back-of-envelope sizing (events/sec, daily volume, 24h dedup state size):
+     - ...
+  2. Regional ingestion & exact vs probabilistic deduplication:
+     - ...
+  3. Impression-to-click windowed attribution join:
+     - ...
+  4. Late mobile offline arrivals, auditability & cost controls:
+     - ...
+hints:
+  - '86.4B impressions/day * 16-byte UUID = ~1.38 TB just for raw IDs in 24h! Compress state using partitioned RocksDB with 1-hour sliding buckets, or two-stage dedup (regional Bloom/RocksDB 15m hot cache + hourly Iceberg/Spark exact dedup for billing).'
+  - 'Partition Kafka and Flink strictly by impression_id (not campaign_id, which has huge skew on global brand ads) during deduplication, then re-key by campaign_id only after shrinking to per-second aggregates.'
+  - 'Separate low-latency pacing metrics (<10s, allowing <0.1% approximate dedup) from final advertiser invoicing (exact 24h deduplication over immutable Bronze logs).'
+solution: |
+  1. Back-of-Envelope Sizing:
+     - Throughput: 1,000,000 impressions/sec + 50,000 clicks/sec = 1.05M events/sec (~2M/sec during Super Bowl / regional peaks).
+     - Payload: 400 bytes raw JSON -> ~160 bytes Protobuf -> 168 MB/sec steady state (~14.5 TB/day Protobuf, ~3.2 TB/day ZSTD Parquet).
+     - 24-Hour Dedup State Sizing: 86.4B impressions/day * 16-byte `impression_id` + 8-byte timestamp = ~2.07 TB raw key state in 24h. Keeping all 24 hours in live Flink RocksDB requires ~2.8 TB NVMe state across 64+ nodes; splitting into a 1-hour Flink exact RocksDB window (~90 GB state) plus hourly batch exact dedup over 24h cuts live cluster RAM/NVMe by >95%.
+     - Kafka Sizing: 3 regional Kafka clusters (US, EU, APAC) with 256 partitions each (`ad.impressions.v1` keyed by `impression_id`), 24-hour retention.
+
+  2. Regional Ingestion & Two-Tier Deduplication:
+     - Regional edge collectors receive HTTPS beacons, validate cryptographic ad-token signatures to reject replay fraud, and publish keyed by `impression_id` (uniform hash avoids skew on mega-campaigns).
+     - Tier 1 (Real-Time Pacing, <10s SLA): Regional Apache Flink jobs run a 1-hour RocksDB `ValueState<Boolean>` with 1-hour TTL (~90 GB total state across 30 task slots, incremental checkpoints every 30s) to catch 98% of mobile SDK network retries immediately, then pre-aggregate by `(campaign_id, minute)` before feeding pacing budgets in Redis/Aerospike.
+     - Tier 2 (Exact Billing & Attribution): Raw events land in S3 Bronze Parquet partitioned by `(region, hour, bucket(64, impression_id))`. Every hour, a Spark job reads the trailing 24 hours of hash-bucketed partitions and runs exact `ROW_NUMBER() OVER (PARTITION BY impression_id)` deduplication before writing immutable `silver_billable_impressions`.
+
+  3. Impression-to-Click Attribution Join:
+     - Flink interval join (`clicks` joined to `impressions` on `impression_id` within `[0, 30 minutes]` for immediate conversion counters) catches 92% of clicks; long-tail view-through clicks up to 24 hours are joined in the hourly Spark Iceberg pipeline reading the same `bucket(64, impression_id)` layout (local bucketed shuffle-free merge join).
+
+  4. Failure Recovery & Cost Controls:
+     - Separating regional clusters ensures an EU-to-US WAN outage never drops beacons; regional Bronze S3 buckets sync cross-region only for compacted hourly Silver billing aggregates (~10x smaller than raw impressions).
+     - Cost control: Hash-bucketing Bronze Parquet by `impression_id` turns a 24-hour global shuffle (~14 TB) into 64 independent ~220 GB local bucket merges, reducing Spark billing cluster compute cost by ~70%.
+tradeoffs:
+  - 'Partitioning deduplication streams by impression_id instead of campaign_id prevents severe key skew on viral campaigns, requiring a two-phase aggregation to sum campaign spend.'
+  - 'Using a 1-hour Flink RocksDB window for real-time budget pacing plus an hourly bucketed Spark job for exact 24-hour billing avoids holding 2.8 TB of live state in Flink memory/NVMe while preserving penny-accurate invoicing.'
+  - 'Pre-bucketing Bronze S3 Parquet files by bucket(64, impression_id) eliminates expensive cross-node shuffles during hourly deduplication and click joins, at the cost of a small memory buffer per bucket in the S3 writer.'
+explanation: 'At 1 million impressions per second, holding 24 hours of exact deduplication state inside a single streaming engine costs terabytes of RocksDB state and slow checkpointing. Splitting real-time 1-hour retry suppression for ad pacing from hash-bucketed 24-hour exact Iceberg deduplication for billing achieves sub-10-second pacing and 99.99% financial accuracy at a fraction of the compute cost.'
+---
+
+A global ad network serves 1,000,000 ad impressions/sec and 50,000 clicks/sec across North America, Europe, and APAC. Mobile SDKs frequently retry beacons when transitioning networks, generating up to 8% duplicate `impression_id` payloads over a 24-hour window.
+
+Design a pipeline that:
+
+- Updates real-time advertiser campaign budget pacing within 10 seconds to prevent overspend.
+- Deduplicates retries across a full 24-hour window for final advertiser billing and click-to-impression attribution.
+- Prevents viral mega-campaigns from creating hot-partition bottlenecks.

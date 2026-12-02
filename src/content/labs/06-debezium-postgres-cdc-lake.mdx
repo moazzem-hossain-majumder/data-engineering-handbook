@@ -1,0 +1,63 @@
+---
+title: 'Lab 06: Debezium Postgres CDC into Delta Lake'
+labNumber: 6
+module: ingestion
+difficulty: advanced
+estimatedMinutes: 60
+prerequisites:
+  - cdc-pipelines-with-debezium
+  - open-table-formats-iceberg-delta-hudi
+  - transactional-guarantees-and-acid
+folder: labs/06-debezium-postgres-cdc-lake
+stack:
+  - PostgreSQL 16 (Logical WAL)
+  - Debezium Connect 2.7
+  - Redpanda (Kafka API)
+  - Delta Lake (`deltalake`)
+  - pytest
+summary: Capture live PostgreSQL INSERT, UPDATE, and DELETE changes through Debezium logical replication and merge deduplicated CDC envelopes into a local Delta Lake folder.
+lastReviewed: '2026-12-02'
+---
+
+## Goal
+
+Run a real end-to-end CDC pipeline from PostgreSQL 16 write-ahead logs through Debezium Connect and Kafka into a Delta Lake table folder (`_delta_log/` + Parquet) without duplicating updates or retaining deleted rows.
+
+## Architecture Overview
+
+1. `postgres` boots with `wal_level=logical` and `REPLICA IDENTITY FULL` on `public.retail_customers` so every `UPDATE` and `DELETE` emits complete row images.
+2. `connect` (`quay.io/debezium/connect:2.7.3.Final`) captures both initial snapshots (`op: r`) and subsequent commits (`c`, `u`, `d`) into Kafka topic `cdc_<id>.public.retail_customers`.
+3. `solution/cdc_lake.py` collapses multiple envelopes per primary key by `(lsn, ts_ms)`, skips Kafka `None` tombstones cleanly, and runs a transactional `DeltaTable.merge(...)` executing `WHEN MATCHED DELETE` on `op == 'd'`, `WHEN MATCHED UPDATE`, and `WHEN NOT MATCHED INSERT`.
+
+## Workspace Layout
+
+```text
+labs/06-debezium-postgres-cdc-lake/
+  README.md
+  Dockerfile
+  docker-compose.yml
+  requirements.txt
+  starter/
+    cdc_lake.py
+  solution/
+    cdc_lake.py
+  tests/
+    test_cdc_lake.py
+```
+
+## Quick Start Commands
+
+Start Postgres, Redpanda, and Debezium Connect, then run the CDC integration test suite:
+
+```bash
+cd labs/06-debezium-postgres-cdc-lake
+docker compose up -d postgres redpanda connect
+docker compose run --rm cdc_sink pytest -q tests/test_cdc_lake.py
+docker compose down -v
+```
+
+## Acceptance Criteria
+
+- Initial snapshot and incremental `INSERT`, `UPDATE`, and `DELETE` events from Postgres propagate automatically into the local Delta Lake folder.
+- Reading `DeltaTable(lake_dir)` returns rows matching `SELECT ... FROM public.retail_customers ORDER BY customer_id` cell-for-cell.
+- Replaying duplicate envelopes preserves exact table parity rather than creating duplicate customer keys or resurrecting deleted rows.

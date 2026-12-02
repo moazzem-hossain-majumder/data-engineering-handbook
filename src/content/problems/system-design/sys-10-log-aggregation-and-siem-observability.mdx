@@ -1,0 +1,59 @@
+---
+id: sys-10-log-aggregation-and-siem-observability
+title: High-Volume Security Log Aggregation and SIEM Observability Pipeline
+type: system-design
+difficulty: advanced
+module: data-engineering-system-design
+tags:
+  - observability
+  - siem
+  - logs
+  - clickhouse
+  - tiered-storage
+prompt: 'Design a log and security event (SIEM) platform ingesting 400,000 log lines/sec (~1 KB average, ~34 TB/day raw) with <10s alerting on threat rules, fast 30-day full-text/regex investigation, and 1-year compliance retention under strict cloud cost limits.'
+starterCode: |
+  1. Back-of-envelope sizing (EPS, daily/yearly TB, ZSTD compression vs inverted index bloat):
+     - ...
+  2. Vector/FluentBit edge parsing, PII scrubbing & routing:
+     - ...
+  3. Streaming SIEM correlation (<10s) & hot ClickHouse/OpenSearch tier:
+     - ...
+  4. S3 Iceberg cold archive, schema-on-read rehydration & cost controls:
+     - ...
+hints:
+  - '34.5 TB/day raw JSON logs cost a fortune in Elasticsearch/OpenSearch (~3x index amplification = 100+ TB/day SSD). Use ClickHouse with ZSTD + bloom/tokenbf_v1 indexes for hot 30-day search (~6x smaller) and push 31-365 day logs to S3 Parquet/Iceberg.'
+  - 'Parse structured fields (src_ip, user_id, status_code, severity) and scrub secrets/credit-cards in edge Vector/FluentBit agents before shipping over compressed gRPC.'
+  - 'Run stateless/windowed SIEM detection rules (e.g., >20 failed SSH logins from 1 IP in 60s) in Flink/Sigma streaming engine before logs even hit storage.'
+solution: |
+  1. Back-of-Envelope Sizing:
+     - Ingestion Rate: 400,000 log events/sec sustained, 1,200,000/sec incident burst; ~1 KB raw JSON = 400 MB/sec avg (~34.5 TB/day raw, ~12.6 PB/year raw!).
+     - Compression & Tiered Storage:
+       * Hot 30 days in ClickHouse (ZSTD column compression + `tokenbf_v1` / `ngrambf_v1` skip indexes instead of full Elasticsearch inverted indexes) = ~5x compression -> ~6.9 TB/day * 30 = ~207 TB NVMe/S3-backed cache.
+       * Cold 31-365 days in S3 Iceberg ZSTD Parquet (~7x compression) = ~4.9 TB/day * 335 days = ~1.64 PB on S3 Standard-IA / Glacier Instant Retrieval (~23k USD/month vs >400k USD/month in hot OpenSearch!).
+     - Kafka Sizing: 128 partitions in `sec.logs.normalized.v1` with LZ4/ZSTD broker compression (~100 MB/sec compressed), 24-hour retention (~8.6 TB compressed across 12 brokers).
+
+  2. Edge Collection, Parsing & Redaction:
+     - DaemonSet Vector agents on Kubernetes/VMs tail logs, parse syslog/JSON/CEF into Open Cybersecurity Schema Framework (OCSF) fields (`timestamp`, `src_ip`, `actor_id`, `action`, `severity`), drop verbose `DEBUG` noise from non-prod namespaces (-30% volume), and mask regex-matched PAN/API-token patterns before leaving hosts.
+     - Agents compress batches (ZSTD) and push via mTLS gRPC to stateless ingest gateways -> Kafka.
+
+  3. Streaming SIEM Detection (<10s SLA) & Hot Investigation:
+     - Flink CEP / Sigma rule engine consumes `sec.logs.normalized.v1` keyed by `src_ip` or `actor_id` (30-minute sliding RocksDB windows = ~45 GB state), evaluating 200+ correlation rules (credential stuffing, impossible travel, privilege escalation) and dispatching high-severity alerts to SOC SOAR webhooks in <4s p99.
+     - ClickHouse sink writes 10-second batches into `logs_hot` partitioned by `toYYYYMMDD(timestamp)` and ordered by `(service_name, severity, timestamp)` with Bloom/token skip indexes for sub-2-second SOC grep queries across 30 days.
+
+  4. Cold Archive, Rehydration & Cost Controls:
+     - Flink Iceberg Sink commits 10-minute 512 MB Parquet files to `iceberg.security_logs_archive` (365-day compliance TTL, 7-year legal-hold flag).
+     - When compliance auditors investigate an incident from 6 months ago, an automated Trino/Spark rehydration job scans only the target `(day, service_name)` Iceberg partitions and loads matching rows into a temporary ClickHouse investigation table on demand in <3 minutes.
+tradeoffs:
+  - 'Replacing Elasticsearch/OpenSearch with ClickHouse + tokenbf_v1 skip indexes cuts hot SSD/RAM footprint by ~5x-8x, trading slightly slower arbitrary substring wildcard searches for huge infrastructure savings.'
+  - 'Filtering DEBUG logs and scrubbing PII at the edge Vector agent shrinks Kafka/S3 bandwidth by 30%, requiring careful rollout testing so critical forensic fields are never accidentally dropped.'
+  - 'Archiving days 31-365 solely in S3 Iceberg with on-demand Trino rehydration slashes annual storage bills by >80%, while adding a 2-3 minute warm-up step for multi-month forensic queries.'
+explanation: 'Naive SIEM pipelines collapse under Elasticsearch index amplification when ingesting 34 TB/day of logs. Edge OCSF normalization, streaming Flink threat correlation, ClickHouse hot storage with skip indexes, and S3 Iceberg cold archives with on-demand rehydration preserve sub-10s alerting and 1-year auditability at an order-of-magnitude lower cost.'
+---
+
+A security and platform engineering team ingests 400,000 log lines/second (1.2M/sec during DDoS or outage incidents) averaging 1 KB per log event (~34.5 TB/day raw). Storing everything in a traditional search cluster for a year has become financially unsustainable.
+
+Design a log aggregation and SIEM platform that:
+
+- Evaluates stateful security detection rules (brute force, anomalous IAM activity) within 10 seconds p99.
+- Supports fast interactive log investigation across the most recent 30 days.
+- Retains 1 year of immutable logs for compliance audits at a fraction of hot-cluster storage costs.

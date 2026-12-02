@@ -1,0 +1,119 @@
+---
+id: sql-156-interview-cohort-yoy-gdp-growth-streak
+title: Consecutive Positive YoY GDP Growth Streaks
+type: sql
+difficulty: advanced
+module: interview-prep
+tags:
+  - interview-prep
+  - islands-and-gaps
+  - window-functions
+  - world-bank
+datasets:
+  - world_bank_indicators
+prompt: 'Find every country in world_bank_indicators achieving a streak of at least 7 consecutive years of positive YoY nominal GDP growth (gdp_usd > prev_gdp). First use LAG(gdp_usd) OVER (PARTITION BY country_code ORDER BY year ASC) to obtain prev_gdp and keep years where prev_gdp IS NOT NULL AND gdp_usd > prev_gdp. Group contiguous years per country_code using the islands-and-gaps key year - ROW_NUMBER() OVER (PARTITION BY country_code ORDER BY year ASC) AS streak_group. Aggregate by country_code, country_name, region, and streak_group, keeping HAVING COUNT(*) >= 7. Return country_code, country_name, region, streak_years (COUNT(*)), streak_start_year (MIN(year)), and streak_end_year (MAX(year)), ordered by streak_years DESC, country_code ASC, streak_start_year ASC.'
+starterCode: |
+  WITH yoy AS (
+    SELECT
+      country_code,
+      country_name,
+      region,
+      year,
+      gdp_usd,
+      LAG(gdp_usd) OVER (PARTITION BY country_code ORDER BY year ASC) AS prev_gdp
+    FROM world_bank_indicators
+  )
+  SELECT
+    country_code,
+    country_name,
+    region,
+    year,
+    gdp_usd,
+    prev_gdp
+  FROM yoy
+  WHERE prev_gdp IS NOT NULL
+    AND gdp_usd > prev_gdp
+  -- Apply year - ROW_NUMBER() OVER (PARTITION BY country_code ORDER BY year ASC) to group consecutive streaks and filter HAVING COUNT(*) >= 7
+  ORDER BY country_code ASC, year ASC
+  LIMIT 15;
+hints:
+  - 'Filter to rows with prev_gdp IS NOT NULL AND gdp_usd > prev_gdp first so interrupted years drop out before numbering.'
+  - 'Compute year - ROW_NUMBER() OVER (PARTITION BY country_code ORDER BY year ASC) AS streak_group; consecutive integers produce an identical constant difference.'
+  - 'Group by (country_code, country_name, region, streak_group) with HAVING COUNT(*) >= 7 and order by streak_years DESC, country_code ASC, streak_start_year ASC.'
+expectedQuery: |
+  WITH yoy AS (
+    SELECT
+      country_code,
+      country_name,
+      region,
+      year,
+      gdp_usd,
+      LAG(gdp_usd) OVER (PARTITION BY country_code ORDER BY year ASC) AS prev_gdp
+    FROM world_bank_indicators
+  ),
+  positive_islands AS (
+    SELECT
+      country_code,
+      country_name,
+      region,
+      year,
+      year - ROW_NUMBER() OVER (PARTITION BY country_code ORDER BY year ASC) AS streak_group
+    FROM yoy
+    WHERE prev_gdp IS NOT NULL
+      AND gdp_usd > prev_gdp
+  )
+  SELECT
+    country_code,
+    country_name,
+    region,
+    COUNT(*) AS streak_years,
+    MIN(year) AS streak_start_year,
+    MAX(year) AS streak_end_year
+  FROM positive_islands
+  GROUP BY country_code, country_name, region, streak_group
+  HAVING COUNT(*) >= 7
+  ORDER BY streak_years DESC, country_code ASC, streak_start_year ASC;
+orderByMatters: true
+solution: |
+  WITH yoy AS (
+    SELECT
+      country_code,
+      country_name,
+      region,
+      year,
+      gdp_usd,
+      LAG(gdp_usd) OVER (PARTITION BY country_code ORDER BY year ASC) AS prev_gdp
+    FROM world_bank_indicators
+  ),
+  positive_islands AS (
+    SELECT
+      country_code,
+      country_name,
+      region,
+      year,
+      year - ROW_NUMBER() OVER (PARTITION BY country_code ORDER BY year ASC) AS streak_group
+    FROM yoy
+    WHERE prev_gdp IS NOT NULL
+      AND gdp_usd > prev_gdp
+  )
+  SELECT
+    country_code,
+    country_name,
+    region,
+    COUNT(*) AS streak_years,
+    MIN(year) AS streak_start_year,
+    MAX(year) AS streak_end_year
+  FROM positive_islands
+  GROUP BY country_code, country_name, region, streak_group
+  HAVING COUNT(*) >= 7
+  ORDER BY streak_years DESC, country_code ASC, streak_start_year ASC;
+explanation: Subtracting ROW_NUMBER() from an integer year column turns contiguous growth streaks into constant group IDs, cleanly solving classic islands-and-gaps interview problems.
+---
+
+Finding consecutive streaks (`islands and gaps`) is a flagship senior SQL interview test combining `LAG()` with the `year - ROW_NUMBER()` grouping invariant.
+
+1. Use `LAG(gdp_usd) OVER (PARTITION BY country_code ORDER BY year ASC)` to attach `prev_gdp` per country.
+2. Keep positive growth years (`prev_gdp IS NOT NULL AND gdp_usd > prev_gdp`) and assign `streak_group = year - ROW_NUMBER() OVER (PARTITION BY country_code ORDER BY year ASC)`.
+3. Group by `(country_code, country_name, region, streak_group)` keeping `HAVING COUNT(*) >= 7` and returning `country_code`, `country_name`, `region`, `streak_years`, `streak_start_year`, and `streak_end_year`.
+
+Order by `streak_years DESC, country_code ASC, streak_start_year ASC`.

@@ -1,0 +1,87 @@
+---
+id: sql-129-dq-null-and-negative-fare-audit
+title: Taxi Null and Negative Fare Data Quality Audit
+type: sql
+difficulty: beginner
+module: data-quality-and-testing
+tags:
+  - data-quality
+  - null-checks
+  - domain-validation
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+prompt: 'Audit row-level data quality violations in nyc_yellow_taxi grouped by vendor_id and payment_type. Return vendor_id, payment_type, total_rows (COUNT(*)), null_passenger_rows (passenger_count IS NULL), negative_fare_rows (fare_amount < 0), non_positive_distance_rows (trip_distance <= 0), inverted_timestamp_rows (dropoff_at < pickup_at), and defect_rate_pct (ROUND(100.0 * COUNT(*) FILTER (WHERE passenger_count IS NULL OR fare_amount < 0 OR trip_distance <= 0 OR dropoff_at < pickup_at) / COUNT(*), 2)), ordered by vendor_id ASC, payment_type ASC.'
+starterCode: |
+  SELECT
+    vendor_id,
+    payment_type,
+    COUNT(*) AS total_rows
+  FROM nyc_yellow_taxi
+  -- Add null_passenger_rows, negative_fare_rows, non_positive_distance_rows, inverted_timestamp_rows, and defect_rate_pct
+  GROUP BY vendor_id, payment_type
+  ORDER BY vendor_id ASC, payment_type ASC;
+hints:
+  - 'Use COUNT(*) FILTER (WHERE <condition>) for each individual defect counter.'
+  - 'Combine all four checks with OR inside COUNT(*) FILTER (WHERE ...) for the defect_rate_pct numerator, multiplying by 100.0 before dividing by COUNT(*).'
+  - 'Order deterministically by vendor_id ASC, payment_type ASC.'
+expectedQuery: |
+  SELECT
+    vendor_id,
+    payment_type,
+    COUNT(*) AS total_rows,
+    COUNT(*) FILTER (WHERE passenger_count IS NULL) AS null_passenger_rows,
+    COUNT(*) FILTER (WHERE fare_amount < 0) AS negative_fare_rows,
+    COUNT(*) FILTER (WHERE trip_distance <= 0) AS non_positive_distance_rows,
+    COUNT(*) FILTER (WHERE dropoff_at < pickup_at) AS inverted_timestamp_rows,
+    ROUND(
+      100.0 * COUNT(*) FILTER (
+        WHERE passenger_count IS NULL
+          OR fare_amount < 0
+          OR trip_distance <= 0
+          OR dropoff_at < pickup_at
+      ) / COUNT(*),
+      2
+    ) AS defect_rate_pct
+  FROM nyc_yellow_taxi
+  GROUP BY vendor_id, payment_type
+  ORDER BY vendor_id ASC, payment_type ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    vendor_id,
+    payment_type,
+    COUNT(*) AS total_rows,
+    COUNT(*) FILTER (WHERE passenger_count IS NULL) AS null_passenger_rows,
+    COUNT(*) FILTER (WHERE fare_amount < 0) AS negative_fare_rows,
+    COUNT(*) FILTER (WHERE trip_distance <= 0) AS non_positive_distance_rows,
+    COUNT(*) FILTER (WHERE dropoff_at < pickup_at) AS inverted_timestamp_rows,
+    ROUND(
+      100.0 * COUNT(*) FILTER (
+        WHERE passenger_count IS NULL
+          OR fare_amount < 0
+          OR trip_distance <= 0
+          OR dropoff_at < pickup_at
+      ) / COUNT(*),
+      2
+    ) AS defect_rate_pct
+  FROM nyc_yellow_taxi
+  GROUP BY vendor_id, payment_type
+  ORDER BY vendor_id ASC, payment_type ASC;
+explanation: Grouping data quality rule counts by vendor and payment channel isolates ingestion defects such as payment_type = 0 records carrying NULL passenger counts or negative fare adjustments.
+---
+
+Production data quality monitors summarize multiple row-level contract violations in a single scan so engineers can pinpoint whether bad records originate from a specific upstream vendor or payment channel.
+
+Audit `nyc_yellow_taxi` grouped by `(vendor_id, payment_type)` and return:
+
+- `vendor_id`
+- `payment_type`
+- `total_rows`: `COUNT(*)`
+- `null_passenger_rows`: `passenger_count IS NULL`
+- `negative_fare_rows`: `fare_amount < 0`
+- `non_positive_distance_rows`: `trip_distance <= 0`
+- `inverted_timestamp_rows`: `dropoff_at < pickup_at`
+- `defect_rate_pct`: percentage of rows violating at least one of the four checks, rounded to 2 decimals
+
+Order by `vendor_id ASC, payment_type ASC`.

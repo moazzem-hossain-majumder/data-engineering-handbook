@@ -1,0 +1,313 @@
+---
+title: Observability Logs Metrics and Traces
+description: Instrument data pipelines with structured JSON logs, freshness and volume metrics, OpenTelemetry distributed traces, and multi-window SLO error-budget alerts.
+track: production
+module: dataops
+moduleNumber: 16
+order: 3
+difficulty: intermediate
+estimatedMinutes: 25
+prerequisites:
+  - data-cicd-and-slim-ci
+tags:
+  - observability
+  - logs
+  - metrics
+  - traces
+  - slo
+  - error-budget
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+At 08:30 AM, the VP of Finance asks why the daily revenue dashboard still shows yesterday's numbers. Your Airflow UI shows every DAG green because the ingestion job exited cleanly with code `0` after reading an empty vendor bucket, and the dbt run happily materialized zero new rows! Traditional binary task health ("green vs red") misses silent freshness stalls, partial drops, and slow upstream bloat. True **data observability** combines structured logs, quantitative data metrics, distributed traces, and SLO error-budget alerts so teams catch silent failures before executives do.
+
+## Core idea
+
+Observability relies on three complementary telemetry signals plus disciplined alerting targets:
+
+1. **Structured JSON Logs (The What):** Free-form `print("Loaded some rows")` strings are impossible to aggregate across 200 worker containers. Emit single-line JSON logs carrying fixed correlation fields: `timestamp`, `level`, `pipeline`, `run_id`, `dataset`, `partition`, `rows_read`, `rows_written`, `duration_ms`, and `error_code`. Scrub credentials or PII recursively before serialization so logs never leak secrets into centralized search clusters.
+2. **Data and Pipeline Metrics (The How Much):** Track numeric time series across two dimensions:
+   - **Operational Signals:** Job duration (`p95`), task failure counts, warehouse queue time, and slot/executor memory saturation.
+   - **Data Quality SLIs (Service Level Indicators):** **Freshness lag** (elapsed minutes between `NOW()` and `MAX(event_at)` or `MAX(loaded_at)`), **Volume/Completeness** (row count vs 7-day rolling baseline), **Null rate** on critical keys, and **Schema drift** events.
+3. **Distributed Traces (The Where):** Using **OpenTelemetry**, propagate a shared `trace_id` (`traceparent`) from an ingestion extractor through Kafka message headers, Spark/Polars stages, and dbt run comments (`/* trace_id=... */`). When a 60-minute end-to-end SLA breaks, a trace flamegraph shows immediately whether 52 minutes were spent retrying a rate-limited partner API or scanning an unpartitioned Bronze table.
+4. **SLIs, SLOs, and Multi-Window Burn-Rate Alerts:**
+   - **SLI:** Measurable ratio of good events/batches (e.g., `hourly_batches_within_45m_lag / total_hourly_batches`).
+   - **SLO:** Reliability target over a rolling window, such as `99.5%` over 30 days, leaving a `0.5%` **error budget** (3.6 hours of tolerable breach per month).
+   - **Burn Rate:** How quickly failures consume that error budget (`observed_bad_rate / allowed_error_budget`). Alerting with **multi-window burn rates** (e.g., paging only when `1h_burn >= 14.4` AND `6h_burn >= 6.0`) pages immediately during acute outages while suppressing wake-up calls for brief transient blips that self-heal on retry.
+
+```mermaid
+flowchart LR
+  Task["Pipeline Task (Ingest / dbt / Spark)"] -->|"JSON Lines"| Logs["Central Log Store (Loki / CloudWatch)"]
+  Task -->|"Freshness + Volume SLIs"| Metrics["Metrics TSDB (Prometheus / Datadog)"]
+  Task -->|"OpenTelemetry trace_id"| Traces["Trace Collector (Jaeger / Tempo)"]
+  Metrics -->|"Multi-Window Burn Rate"| Alert{"SLO Gate (1h & 6h Burn)"}
+  Alert -->|"Acute Breach"| Page["PagerDuty SEV-1"]
+  Alert -->|"Slow Drain"| Ticket["Ticket Queue SEV-2"]
+```
+
+```json
+{
+  "ts": "2024-01-15T17:04:12Z",
+  "level": "INFO",
+  "service": "taxi-hourly-etl",
+  "run_id": "scheduled__2024-01-15T16:00:00",
+  "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+  "dataset": "silver.nyc_yellow_taxi",
+  "partition": "2024-01-15T16",
+  "rows_read": 76,
+  "rows_written": 76,
+  "freshness_lag_min": 56,
+  "duration_ms": 1840
+}
+```
+
+## Worked example
+
+First, compute an hourly SLA freshness lag report in DuckDB on `nyc_yellow_taxi` for afternoon pickups on `2024-01-15`. Measuring elapsed minutes from the end of each batch hour (`DATE_TRUNC('hour', pickup_at) + INTERVAL '1 hour'`) to `MAX(dropoff_at)` reveals which hourly windows breach a 45-minute freshness SLA:
+
+```sql
+WITH hourly_sla AS (
+  SELECT
+    DATE_TRUNC('hour', pickup_at) AS batch_hour,
+    COUNT(*) AS trip_count,
+    MAX(dropoff_at) AS latest_dropoff,
+    DATE_DIFF('minute', DATE_TRUNC('hour', pickup_at) + INTERVAL '1 hour', MAX(dropoff_at)) AS lag_minutes
+  FROM nyc_yellow_taxi
+  WHERE pickup_at >= TIMESTAMP '2024-01-15 14:00:00'
+    AND pickup_at < TIMESTAMP '2024-01-15 20:00:00'
+  GROUP BY 1
+)
+SELECT
+  batch_hour,
+  trip_count,
+  lag_minutes,
+  CASE
+    WHEN lag_minutes > 45 THEN 'SLA_BREACH'
+    WHEN lag_minutes > 40 THEN 'SLA_WARNING'
+    ELSE 'WITHIN_SLA'
+  END AS sla_status
+FROM hourly_sla
+ORDER BY batch_hour;
+```
+
+DuckDB output:
+
+```text
+batch_hour          | trip_count | lag_minutes | sla_status
+--------------------+------------+-------------+------------
+2024-01-15 14:00:00 |         63 |          43 | SLA_WARNING
+2024-01-15 15:00:00 |         67 |          37 | WITHIN_SLA
+2024-01-15 16:00:00 |         76 |          56 | SLA_BREACH
+2024-01-15 17:00:00 |         70 |          35 | WITHIN_SLA
+2024-01-15 18:00:00 |         65 |          43 | SLA_WARNING
+2024-01-15 19:00:00 |         65 |          43 | SLA_WARNING
+```
+
+Notice the `16:00` hour stays active until `17:56`, producing a `56`-minute lag (`SLA_BREACH`), whereas `15:00` and `17:00` finish cleanly within `40` minutes (`WITHIN_SLA`). Tracking this metric continuously catches late-arriving event tails automatically.
+
+Second, implement a multi-window SLO error-budget burn-rate evaluator in Python to distinguish an ongoing acute outage from an isolated transient blip:
+
+```python
+def evaluate_burn_rate(
+    slo_target: float,
+    bad_1h: int,
+    total_1h: int,
+    bad_6h: int,
+    total_6h: int,
+) -> dict[str, object]:
+    error_budget = 1.0 - slo_target
+    burn_1h = (bad_1h / total_1h) / error_budget
+    burn_6h = (bad_6h / total_6h) / error_budget
+    if burn_1h >= 14.4 and burn_6h >= 6.0:
+        severity = "PAGE_SEV1"
+    elif burn_6h >= 3.0:
+        severity = "TICKET_SEV2"
+    else:
+        severity = "OK"
+    return {
+        "error_budget": round(error_budget, 4),
+        "burn_1h": round(burn_1h, 2),
+        "burn_6h": round(burn_6h, 2),
+        "severity": severity,
+    }
+
+
+print("acute_outage:", evaluate_burn_rate(0.995, 18, 200, 48, 1200))
+print("transient_blip:", evaluate_burn_rate(0.995, 15, 200, 15, 1200))
+```
+
+Python output:
+
+```text
+acute_outage: {'error_budget': 0.005, 'burn_1h': 18.0, 'burn_6h': 8.0, 'severity': 'PAGE_SEV1'}
+transient_blip: {'error_budget': 0.005, 'burn_1h': 15.0, 'burn_6h': 2.5, 'severity': 'OK'}
+```
+
+Look closely at the contrast: both scenarios exceed a `14.4x` short-window burn rate in the last hour (`18.0` and `15.0`). However, the `transient_blip` had zero failures in the preceding 5 hours (`burn_6h = 2.5 < 6.0`), so requiring both the `1h` and `6h` gates prevents unnecessary 03:00 AM pages on self-healing blips while still paging immediately for `acute_outage` (`burn_6h = 8.0`).
+
+## Common mistakes
+
+- **Alerting purely on task exit codes without measuring freshness or row volume:** Symptom: an empty upstream S3 drop lets the ETL task exit `0` in two seconds, showing green across Airflow while customer dashboards go blank. Fix: track data SLIs (row counts vs trailing baseline and `MAX(event_at)` freshness lag) alongside task success metrics.
+- **Paging on-call engineers on single-interval threshold spikes:** Symptom: every minor upstream API hiccup triggers an immediate PagerDuty alert, causing alert fatigue until engineers mute alerts and miss real outages. Fix: adopt multi-window SLO burn-rate rules requiring sustained budget burn across short (`1h`) and medium (`6h`) windows for pages.
+- **Logging raw payload dictionaries or unstructured multiline strings:** Symptom: log search queries fail to group errors by `dataset` or `run_id`, and unredacted auth tokens or customer emails leak into log indexes. Fix: emit single-line JSON logs with standardized schema keys and recursive field redaction.
+- **Creating high-cardinality metric labels (`user_id`, `invoice_id`, `trace_id`) in Prometheus/TSDB metrics:** Symptom: millions of unique time series crash the metrics collector with OOM kills. Fix: keep metric labels low-cardinality (`pipeline`, `dataset`, `env`, `status`), and put per-run or per-request IDs (`run_id`, `trace_id`) in structured logs and traces instead.
+
+## Practice
+
+Build freshness breach queries, error-budget evaluators, and safe structured loggers in these exercises:
+
+- <a href={withBase('/problems/sql-140-sla-freshness-lag-breach-report/')}>SLA Freshness Lag Breach Report</a>: compute batch freshness lag windows and classify SLA breaches in DuckDB.
+- <a href={withBase('/problems/py-62-slo-error-budget-burn-rate-alert/')}>SLO Error Budget Burn Rate Alert</a>: implement multi-window burn-rate calculations and severity routing in Python.
+- <a href={withBase('/problems/py-05-structured-log-redactor/')}>Emit Single-Line Redacted JSON Logs</a>: mask nested secrets cleanly while formatting structured single-line logs.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="dataops-observability-logs-metrics-traces"
+  questions={[
+    {
+      id: 'q1-silent-zero-row',
+      prompt: 'Why is monitoring only orchestrator task status (green vs red) insufficient for production data pipelines?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Orchestrators cannot log Python exceptions.',
+          explanation: 'Orchestrators capture task exceptions, yet silent data issues often exit with code 0.',
+        },
+        {
+          label: 'B',
+          text: 'A pipeline can exit with code 0 after processing zero rows or stale data, leaving downstream marts silently empty or outdated.',
+          explanation: 'Data SLIs like freshness lag and volume baselines catch silent failures that binary task health misses.',
+        },
+        {
+          label: 'C',
+          text: 'Metrics cannot run on batch SQL models.',
+          explanation: 'Batch SQL models easily emit row counts, freshness timestamps, and latency metrics.',
+        },
+        {
+          label: 'D',
+          text: 'Green tasks bypass database transactions.',
+          explanation: 'Task status does not govern database transaction guarantees.',
+        },
+      ],
+    },
+    {
+      id: 'q2-cardinality-rule',
+      prompt: 'Why should high-cardinality identifiers such as customer_id or run_id NEVER be placed as labels on Prometheus metrics?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Prometheus prohibits string label values.',
+          explanation: 'Metric labels are strings, though unbounded distinct values explode index memory.',
+        },
+        {
+          label: 'B',
+          text: 'OpenTelemetry traces cannot read numeric IDs.',
+          explanation: 'Traces store high-cardinality attributes freely.',
+        },
+        {
+          label: 'C',
+          text: 'Unbounded unique label values create millions of separate time series that exhaust TSDB memory; high-cardinality IDs belong in logs and traces.',
+          explanation: 'Keep metrics grouped by bounded dimensions (pipeline, dataset, env) and inspect specific run_ids in logs or traces.',
+        },
+        {
+          label: 'D',
+          text: 'Metric labels expose passwords automatically.',
+          explanation: 'Cardinality explosion is an architectural memory/storage limit, distinct from secret redaction.',
+        },
+      ],
+    },
+    {
+      id: 'q3-multi-window-burn',
+      prompt: 'What problem does multi-window SLO burn-rate alerting (requiring both a 1h and 6h burn threshold) solve?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'It alerts fast on sustained acute outages while filtering out brief single-blip spikes that recover quickly on retry.',
+          explanation: 'Requiring confirmation across two window lengths balances fast detection against low alert fatigue.',
+        },
+        {
+          label: 'B',
+          text: 'It eliminates the need for error budgets.',
+          explanation: 'Burn rates are calculated directly relative to the defined error budget.',
+        },
+        {
+          label: 'C',
+          text: 'It increases warehouse query parallelism.',
+          explanation: 'Alerting rules evaluate telemetry metrics and do not tune SQL execution.',
+        },
+        {
+          label: 'D',
+          text: 'It automatically backfills missed partitions.',
+          explanation: 'Alerting notifies operators or triggers automation; burn-rate math alone does not backfill data.',
+        },
+      ],
+    },
+    {
+      id: 'q4-distributed-trace',
+      prompt: 'How does propagating an OpenTelemetry trace_id across ingestion, Kafka, Spark, and dbt help during a latency incident?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'It compresses Parquet files automatically.',
+          explanation: 'Tracing instruments timing metadata without altering storage codecs.',
+        },
+        {
+          label: 'B',
+          text: 'It replaces SQL unit tests in CI.',
+          explanation: 'Tracing measures runtime execution rather than CI correctness.',
+        },
+        {
+          label: 'C',
+          text: 'It guarantees zero duplicate Kafka messages.',
+          explanation: 'Delivery semantics depend on producers and idempotent sinks, not trace IDs.',
+        },
+        {
+          label: 'D',
+          text: 'It ties cross-system spans together into one timeline so engineers pinpoint which exact hop caused the end-to-end SLA delay.',
+          explanation: 'Correlated spans isolate API throttling, broker lag, or slow SQL stages immediately.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (data SLIs catch silent zero-row or stale runs), 2-C (high-cardinality IDs belong in logs/traces rather than metric
+    labels), 3-A (multi-window burn rates page on acute outages without waking engineers for brief blips), 4-D (trace IDs link spans across tools to isolate latency bottlenecks).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Google SRE Workbook: Alerting on SLOs',
+      url: 'https://sre.google/workbook/alerting-on-slo/',
+      note: 'Foundational math behind error budgets, burn rates, and multi-window multi-burn-rate alerts.',
+    },
+    {
+      title: 'OpenTelemetry Documentation: Concepts & Traces',
+      url: 'https://opentelemetry.io/docs/concepts/signals/traces/',
+      note: 'Vendor-neutral standard for trace context propagation, spans, logs, and metrics.',
+    },
+    {
+      title: 'Monte Carlo / Elementary: Data Observability Pillars',
+      url: 'https://docs.elementary-data.com/introduction',
+      note: 'Open-source dbt test, freshness, and volume anomaly observability patterns.',
+    },
+  ]}
+/>

@@ -1,0 +1,102 @@
+---
+id: sql-134-worldbank-yoy-completeness-gap
+title: Year-over-Year Indicator Completeness Regression Check
+type: sql
+difficulty: intermediate
+module: data-quality-and-testing
+tags:
+  - data-quality
+  - completeness
+  - window-functions
+  - world-bank
+datasets:
+  - world_bank_indicators
+prompt: 'Track annual non-null completeness across world_bank_indicators (2015 through 2023) to detect reporting regressions. Group by year returning total_countries (COUNT(*)), gdp_complete_rows (COUNT(gdp_usd)), internet_complete_rows (COUNT(internet_users_pct)), gdp_completeness_pct (ROUND(100.0 * COUNT(gdp_usd) / COUNT(*), 2)), and internet_completeness_pct (ROUND(100.0 * COUNT(internet_users_pct) / COUNT(*), 2)). Then use LAG(internet_completeness_pct) OVER (ORDER BY year ASC) to compute prev_internet_completeness_pct and yoy_internet_gap_pp (ROUND(internet_completeness_pct - prev_internet_completeness_pct, 2)), ordered by year ASC.'
+starterCode: |
+  WITH yearly_completeness AS (
+    SELECT
+      year,
+      COUNT(*) AS total_countries,
+      COUNT(gdp_usd) AS gdp_complete_rows,
+      COUNT(internet_users_pct) AS internet_complete_rows,
+      ROUND(100.0 * COUNT(gdp_usd) / COUNT(*), 2) AS gdp_completeness_pct,
+      ROUND(100.0 * COUNT(internet_users_pct) / COUNT(*), 2) AS internet_completeness_pct
+    FROM world_bank_indicators
+    GROUP BY year
+  )
+  SELECT
+    year,
+    total_countries,
+    gdp_complete_rows,
+    internet_complete_rows,
+    gdp_completeness_pct,
+    internet_completeness_pct
+  FROM yearly_completeness
+  -- Add prev_internet_completeness_pct and yoy_internet_gap_pp using LAG(...) OVER (ORDER BY year ASC)
+  ORDER BY year ASC;
+hints:
+  - 'Compute yearly completeness percentages inside a CTE first so the outer query can apply LAG(internet_completeness_pct) OVER (ORDER BY year ASC) cleanly.'
+  - 'Round yoy_internet_gap_pp to 2 decimals: ROUND(internet_completeness_pct - LAG(internet_completeness_pct) OVER (ORDER BY year ASC), 2).'
+  - 'Order by year ASC; the earliest year (2015) naturally produces NULL for prev_internet_completeness_pct and yoy_internet_gap_pp.'
+expectedQuery: |
+  WITH yearly_completeness AS (
+    SELECT
+      year,
+      COUNT(*) AS total_countries,
+      COUNT(gdp_usd) AS gdp_complete_rows,
+      COUNT(internet_users_pct) AS internet_complete_rows,
+      ROUND(100.0 * COUNT(gdp_usd) / COUNT(*), 2) AS gdp_completeness_pct,
+      ROUND(100.0 * COUNT(internet_users_pct) / COUNT(*), 2) AS internet_completeness_pct
+    FROM world_bank_indicators
+    GROUP BY year
+  )
+  SELECT
+    year,
+    total_countries,
+    gdp_complete_rows,
+    internet_complete_rows,
+    gdp_completeness_pct,
+    internet_completeness_pct,
+    LAG(internet_completeness_pct) OVER (ORDER BY year ASC) AS prev_internet_completeness_pct,
+    ROUND(
+      internet_completeness_pct - LAG(internet_completeness_pct) OVER (ORDER BY year ASC),
+      2
+    ) AS yoy_internet_gap_pp
+  FROM yearly_completeness
+  ORDER BY year ASC;
+orderByMatters: true
+solution: |
+  WITH yearly_completeness AS (
+    SELECT
+      year,
+      COUNT(*) AS total_countries,
+      COUNT(gdp_usd) AS gdp_complete_rows,
+      COUNT(internet_users_pct) AS internet_complete_rows,
+      ROUND(100.0 * COUNT(gdp_usd) / COUNT(*), 2) AS gdp_completeness_pct,
+      ROUND(100.0 * COUNT(internet_users_pct) / COUNT(*), 2) AS internet_completeness_pct
+    FROM world_bank_indicators
+    GROUP BY year
+  )
+  SELECT
+    year,
+    total_countries,
+    gdp_complete_rows,
+    internet_complete_rows,
+    gdp_completeness_pct,
+    internet_completeness_pct,
+    LAG(internet_completeness_pct) OVER (ORDER BY year ASC) AS prev_internet_completeness_pct,
+    ROUND(
+      internet_completeness_pct - LAG(internet_completeness_pct) OVER (ORDER BY year ASC),
+      2
+    ) AS yoy_internet_gap_pp
+  FROM yearly_completeness
+  ORDER BY year ASC;
+explanation: Comparing completeness percentages year over year exposes abrupt reporting drops (such as the 2018 internet penetration completeness cliff from 92.17% to 83.87%) that overall averages obscure.
+---
+
+Global indicator datasets often maintain 100% row presence (`217` countries per year) while silently degrading in **attribute completeness** when countries submit delayed metrics.
+
+1. Aggregate `world_bank_indicators` by `year` to compute `total_countries`, `gdp_complete_rows`, `internet_complete_rows`, `gdp_completeness_pct`, and `internet_completeness_pct`.
+2. In an outer query, use `LAG(internet_completeness_pct) OVER (ORDER BY year ASC)` to add `prev_internet_completeness_pct` and `yoy_internet_gap_pp` (percentage-point change, rounded to 2 decimals).
+
+Order by `year ASC`.

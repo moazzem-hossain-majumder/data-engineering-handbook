@@ -1,0 +1,101 @@
+---
+id: sql-154-interview-rolling-7day-active-repos
+title: Rolling 7-Bucket Distinct Active Repositories
+type: sql
+difficulty: advanced
+module: interview-prep
+tags:
+  - interview-prep
+  - rolling-distinct
+  - self-join
+  - github
+datasets:
+  - github_events
+prompt: "Compute rolling 7-bucket active distinct repositories over github_events (which covers 31 consecutive 1-minute buckets from 15:00 to 15:30 UTC), applying the classic rolling-7-day WAU COUNT(DISTINCT) SQL interview pattern at 1-minute resolution. First deduplicate active (bucket_min, repo_id) pairs where bucket_min = DATE_TRUNC('minute', created_at), and derive distinct bucket_min rows. Self-join each evaluation bucket b to all repo activity rows r within [b.bucket_min - INTERVAL '6 minutes', b.bucket_min] (7 inclusive consecutive 1-minute buckets). Group by b.bucket_min returning bucket_min, active_repos_1m (COUNT(DISTINCT CASE WHEN r.bucket_min = b.bucket_min THEN r.repo_id END)), rolling_7m_active_repos (COUNT(DISTINCT r.repo_id)), and retention_multiplier (ROUND(1.0 * COUNT(DISTINCT r.repo_id) / COUNT(DISTINCT CASE WHEN r.bucket_min = b.bucket_min THEN r.repo_id END), 2)), ordered by b.bucket_min ASC."
+starterCode: |
+  WITH min_repos AS (
+    SELECT DISTINCT
+      DATE_TRUNC('minute', created_at) AS bucket_min,
+      repo_id
+    FROM github_events
+  ),
+  buckets AS (
+    SELECT DISTINCT bucket_min
+    FROM min_repos
+  )
+  SELECT
+    b.bucket_min,
+    COUNT(DISTINCT CASE WHEN r.bucket_min = b.bucket_min THEN r.repo_id END) AS active_repos_1m
+  FROM buckets b
+  JOIN min_repos r
+    ON r.bucket_min = b.bucket_min
+  -- Expand join predicate to r.bucket_min BETWEEN b.bucket_min - INTERVAL '6 minutes' AND b.bucket_min and compute rolling_7m_active_repos and retention_multiplier
+  GROUP BY b.bucket_min
+  ORDER BY b.bucket_min ASC;
+hints:
+  - 'SQL window functions cannot execute COUNT(DISTINCT repo_id) OVER (... RANGE ...); deduplicating to (bucket_min, repo_id) first and range-joining is the canonical solution.'
+  - "Expand the join condition to r.bucket_min BETWEEN b.bucket_min - INTERVAL '6 minutes' AND b.bucket_min so 7 inclusive buckets feed each evaluation timestamp."
+  - 'Keep active_repos_1m exact inside the joined aggregate using COUNT(DISTINCT CASE WHEN r.bucket_min = b.bucket_min THEN r.repo_id END) and order by b.bucket_min ASC.'
+expectedQuery: |
+  WITH min_repos AS (
+    SELECT DISTINCT
+      DATE_TRUNC('minute', created_at) AS bucket_min,
+      repo_id
+    FROM github_events
+  ),
+  buckets AS (
+    SELECT DISTINCT bucket_min
+    FROM min_repos
+  )
+  SELECT
+    b.bucket_min,
+    COUNT(DISTINCT CASE WHEN r.bucket_min = b.bucket_min THEN r.repo_id END) AS active_repos_1m,
+    COUNT(DISTINCT r.repo_id) AS rolling_7m_active_repos,
+    ROUND(
+      1.0 * COUNT(DISTINCT r.repo_id)
+        / COUNT(DISTINCT CASE WHEN r.bucket_min = b.bucket_min THEN r.repo_id END),
+      2
+    ) AS retention_multiplier
+  FROM buckets b
+  JOIN min_repos r
+    ON r.bucket_min BETWEEN b.bucket_min - INTERVAL '6 minutes' AND b.bucket_min
+  GROUP BY b.bucket_min
+  ORDER BY b.bucket_min ASC;
+orderByMatters: true
+solution: |
+  WITH min_repos AS (
+    SELECT DISTINCT
+      DATE_TRUNC('minute', created_at) AS bucket_min,
+      repo_id
+    FROM github_events
+  ),
+  buckets AS (
+    SELECT DISTINCT bucket_min
+    FROM min_repos
+  )
+  SELECT
+    b.bucket_min,
+    COUNT(DISTINCT CASE WHEN r.bucket_min = b.bucket_min THEN r.repo_id END) AS active_repos_1m,
+    COUNT(DISTINCT r.repo_id) AS rolling_7m_active_repos,
+    ROUND(
+      1.0 * COUNT(DISTINCT r.repo_id)
+        / COUNT(DISTINCT CASE WHEN r.bucket_min = b.bucket_min THEN r.repo_id END),
+      2
+    ) AS retention_multiplier
+  FROM buckets b
+  JOIN min_repos r
+    ON r.bucket_min BETWEEN b.bucket_min - INTERVAL '6 minutes' AND b.bucket_min
+  GROUP BY b.bucket_min
+  ORDER BY b.bucket_min ASC;
+explanation: Pre-deduplicating (bucket, entity) pairs before applying a 7-bucket range self-join overcomes SQL's lack of DISTINCT window aggregates to compute exact rolling unique active counts.
+---
+
+Rolling 7-period **WAU / unique active entity** counts (`COUNT(DISTINCT entity_id)` over a moving 7-bucket window) cannot be written with a standard window frame because SQL disallows `COUNT(DISTINCT ...) OVER (...)`.
+
+Applying this classic interview pattern across the 31 1-minute buckets in `github_events`:
+
+1. Deduplicate `(bucket_min, repo_id)` where `bucket_min = DATE_TRUNC('minute', created_at)`.
+2. Join distinct `buckets b` to `min_repos r` where `r.bucket_min BETWEEN b.bucket_min - INTERVAL '6 minutes' AND b.bucket_min` (7 consecutive 1-minute buckets).
+3. Return `bucket_min`, `active_repos_1m`, `rolling_7m_active_repos`, and `retention_multiplier` (`ROUND(1.0 * rolling_7m / active_1m, 2)`).
+
+Order by `bucket_min ASC`.

@@ -1,0 +1,311 @@
+---
+title: Git Workflows and Staging Environments
+description: Adopt trunk-based Git workflows for data pipelines and isolate pull requests safely using schema-per-PR, zero-copy cloning, and anonymized staging environments.
+track: production
+module: dataops
+moduleNumber: 16
+order: 1
+difficulty: beginner
+estimatedMinutes: 20
+prerequisites:
+  - branching-and-prs
+  - dags-dependencies-and-idempotency
+tags:
+  - git-workflow
+  - staging
+  - zero-copy-cloning
+  - environments
+  - promotion
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+An engineer opens a pull request to adjust a currency filter in `fct_retail_orders`, tests the SQL by running it directly against the production warehouse schema, and accidentally overwrites 14 million live billing rows two hours before finance closes the quarter. Another team tries to prevent production accidents by keeping three permanent long-lived Git branches (`dev`, `qa`, `main`), only to spend every Friday untangling merge conflicts across stale SQL models and diverging warehouse schemas. Treating data pipelines like software requires short-lived Git branches paired with isolated, reproducible staging environments that mirror production shape without corrupting live tables or leaking customer PII.
+
+## Core idea
+
+DataOps adapts software version-control discipline to stateful pipelines, where code changes must be validated alongside the warehouse schemas and object-storage prefixes they write to.
+
+1. **Trunk-Based Development Over Long-Lived Branches:** Keep `main` always deployable. Engineers cut short-lived feature branches (`feat/fix-country-nulls`) off `main`, verify changes in an ephemeral staging environment, pass code review and CI gates, and squash-merge back into `main`. Unlike Gitflow (`develop`, `release`, `hotfix` branches), trunk-based workflows prevent schema drift between branches because every branch rebases against current production state daily.
+2. **Three Environment Isolation Patterns:**
+   - **Schema-per-PR (`pr_142_analytics`):** CI creates a dedicated warehouse schema (or DuckDB catalog) per pull request and tears it down automatically when the PR closes. Ideal for SQL/dbt projects where multiple engineers test changes concurrently without colliding on shared staging tables.
+   - **Zero-Copy Cloning (`CLONE` / LakeFS / Iceberg Branching):** Copying 50 TB of production tables for every PR would blow storage budgets and take hours. Zero-copy clones (Snowflake `CREATE SCHEMA pr_142 CLONE prod`, Iceberg/Nessie branches, or LakeFS copy-on-write branches) create an instant metadata pointer sharing existing immutable Parquet blocks, writing new bytes only for rows modified by the PR.
+   - **Anonymized or Stratified Samples:** When strict compliance bans production PII from developer laptops or non-production staging buckets, local `dev` builds run against deterministic synthetic fixtures or stratified hashed samples rather than raw customer tables.
+3. **Environment-Parameterized Code:** SQL models, orchestrator DAGs, and ingestion scripts must never hardcode `prod_analytics.fct_orders` or `s3://corp-lake/prod/`. Instead, inject environment targets dynamically from profile variables (`ENV`, `dbt target.name`, or Git branch slug) so identical code executes cleanly in `dev`, `pr_142`, and `prod`.
+
+```mermaid
+flowchart LR
+  Dev["Feature Branch (Local Dev)"] -->|"Open PR"| PR["PR Ephemeral Schema (Zero-Copy Clone)"]
+  PR -->|"Automated Lint & Row Diff"| Gate{"Promotion Gate (Pass?)"}
+  Gate -->|"Fail"| Fix["Fix on Branch"]
+  Gate -->|"Pass & Review"| Main["Merge to main (Trunk)"]
+  Main -->|"CD Deploy"| Prod["Production Warehouse (Atomic Swap)"]
+```
+
+```yaml
+# Illustrative environment profile configuration (dbt / pipeline config)
+targets:
+  dev:
+    schema: dev_engineer
+    s3_prefix: s3://corp-lake/dev/engineer/
+    threads: 4
+  pr_staging:
+    schema: "{{ env_var('PR_SCHEMA_PREFIX') }}"
+    s3_prefix: "s3://corp-lake/staging/{{ env_var('PR_SCHEMA_PREFIX') }}/"
+    clone_from: prod_analytics
+  prod:
+    schema: prod_analytics
+    s3_prefix: s3://corp-lake/prod/
+    threads: 16
+```
+
+## Worked example
+
+First, simulate a staging promotion variance check in DuckDB over `retail_orders`. Suppose a pull request introduces a filter excluding micro-orders (`total <= 1.00`) in staging, and the promotion gate compares yearly row counts and revenue deltas between `prod_daily` and `staging_daily` before allowing a merge:
+
+```sql
+WITH prod_daily AS (
+  SELECT
+    DATE_TRUNC('year', invoice_at)::DATE AS order_year,
+    COUNT(*) AS prod_rows,
+    ROUND(SUM(total), 2) AS prod_revenue
+  FROM retail_orders
+  GROUP BY 1
+),
+staging_daily AS (
+  SELECT
+    DATE_TRUNC('year', invoice_at)::DATE AS order_year,
+    COUNT(*) AS stg_rows,
+    ROUND(SUM(total), 2) AS stg_revenue
+  FROM retail_orders
+  WHERE total > 1.00
+  GROUP BY 1
+)
+SELECT
+  p.order_year,
+  p.prod_rows,
+  s.stg_rows,
+  s.stg_rows - p.prod_rows AS row_delta,
+  ROUND(100.0 * (s.stg_rows - p.prod_rows) / p.prod_rows, 2) AS row_variance_pct,
+  ROUND(s.stg_revenue - p.prod_revenue, 2) AS revenue_delta
+FROM prod_daily p
+JOIN staging_daily s USING (order_year)
+ORDER BY p.order_year;
+```
+
+DuckDB output:
+
+```text
+order_year | prod_rows | stg_rows | row_delta | row_variance_pct | revenue_delta
+-----------+-----------+----------+-----------+------------------+--------------
+2021-01-01 |        83 |       71 |       -12 |           -14.46 |        -11.88
+2022-01-01 |        83 |       73 |       -10 |           -12.05 |         -9.90
+2023-01-01 |        83 |       72 |       -11 |           -13.25 |        -10.89
+2024-01-01 |        83 |       72 |       -11 |           -13.25 |        -10.89
+2025-01-01 |        80 |       69 |       -11 |           -13.75 |        -10.89
+```
+
+Notice how immediately visible the impact becomes in staging: filtering `total > 1.00` drops `12.05%` to `14.46%` of annual orders (55 single-track `0.99` purchases across 5 years). Reviewing that staging diff prevents an unintentional 13% order drop from hitting production reporting silently.
+
+Second, build an environment-target resolver in Python that sanitizes Git branch names into safe, length-bounded ephemeral schemas and object-storage prefixes while blocking non-main branches from targeting production prefixes:
+
+```python
+import re
+
+
+def resolve_env_target(branch: str, env: str = "staging") -> dict[str, str]:
+    slug = re.sub(r"[^a-z0-9_]+", "_", branch.lower()).strip("_")[:32]
+    if env == "prod":
+        if branch != "main":
+            raise PermissionError(f"Only main may deploy to prod, got {branch!r}")
+        return {"schema": "prod_analytics", "s3_prefix": "s3://corp-lake/prod/"}
+    if env == "staging":
+        return {
+            "schema": f"pr_{slug}",
+            "s3_prefix": f"s3://corp-lake/staging/pr_{slug}/",
+        }
+    return {"schema": f"dev_{slug}", "s3_prefix": f"s3://corp-lake/dev/{slug}/"}
+
+
+for branch, env in [("feat/fix-null-country", "staging"), ("main", "prod")]:
+    print(branch, env, "->", resolve_env_target(branch, env))
+```
+
+Python output:
+
+```text
+feat/fix-null-country staging -> {'schema': 'pr_feat_fix_null_country', 's3_prefix': 's3://corp-lake/staging/pr_feat_fix_null_country/'}
+main prod -> {'schema': 'prod_analytics', 's3_prefix': 's3://corp-lake/prod/'}
+```
+
+Key isolation guarantees demonstrated:
+
+- **Deterministic identifier sanitization:** Slashes and hyphens in `feat/fix-null-country` convert cleanly into valid SQL identifier characters (`pr_feat_fix_null_country`).
+- **Explicit production guard:** Any attempt by a feature branch to pass `env="prod"` raises `PermissionError` before a single query or object-storage write executes.
+- **Zero shared staging collisions:** Two concurrent PRs write into separate prefixes and schemas, eliminating race conditions during parallel reviews.
+
+## Common mistakes
+
+- **Sharing a single mutable `staging` schema across all engineers and PRs:** Symptom: Engineer A drops a column in `staging.fct_orders` at 10:15 AM, breaking Engineer B's unrelated PR check at 10:17 AM and causing flaky merges. Fix: isolate every PR inside an ephemeral schema (`pr_<number>`) or zero-copy Iceberg/LakeFS branch torn down on PR close.
+- **Hardcoding `prod_analytics.table_name` inside SQL models or Python scripts:** Symptom: running a branch test locally reads or overwrites production tables despite `ENV=staging`. Fix: resolve all schemas, buckets, and dataset prefixes through configuration templates (`ref()`, `source()`, or `resolve_env_target`).
+- **Maintaining long-lived `dev` and `release` Git branches for stateful tables:** Symptom: schema migrations accumulate out of order across branches, producing painful merge conflicts and broken warehouse state on merge day. Fix: use trunk-based development with short-lived branches and backward-compatible schema changes.
+- **Forgetting cleanup jobs for ephemeral PR schemas and zero-copy clones:** Symptom: months of abandoned `pr_*` schemas accumulate storage bills as underlying production partitions evolve and pin old micro-partitions. Fix: trigger automated `DROP SCHEMA IF EXISTS pr_<number> CASCADE` workflows on `pull_request` `closed` events plus a weekly TTL reaper.
+
+## Practice
+
+Apply staging variance checks and schema diff verification in these DuckDB SQL exercises:
+
+- <a href={withBase('/problems/sql-141-canary-deploy-row-count-variance/')}>Canary Deploy Row Count Variance Check</a>: quantify row count and metric drift between staging and production before
+  promoting changes.
+- <a href={withBase('/problems/sql-139-ci-schema-drift-null-rate-diff/')}>CI Schema Drift and Null Rate Diff</a>: compare column null rates across baseline and candidate branches automatically.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="dataops-git-staging"
+  questions={[
+    {
+      id: 'q1-zero-copy-clone',
+      prompt: 'Why do data platforms prefer zero-copy clones (or LakeFS/Iceberg branches) over full table copies for PR staging environments?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Zero-copy clones automatically delete production PII.',
+          explanation: 'Zero-copy clones share pointers to the original blocks unless explicitly masked.',
+        },
+        {
+          label: 'B',
+          text: 'They expose production-scale metadata instantly without duplicating unchanged underlying storage files, keeping cost and setup time near zero.',
+          explanation: 'Copy-on-write pointers share immutable storage blocks and only materialize deltas written by the PR.',
+        },
+        {
+          label: 'C',
+          text: 'They bypass SQL compilation checks.',
+          explanation: 'Staging environments still compile and execute full SQL models.',
+        },
+        {
+          label: 'D',
+          text: 'They lock production tables until the PR merges.',
+          explanation: 'Clones isolate reads and writes completely without locking production writers.',
+        },
+      ],
+    },
+    {
+      id: 'q2-shared-staging-bug',
+      prompt: 'What operational failure occurs when an entire team deploys all open pull requests into a single shared staging schema?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Concurrent PRs overwrite each other’s table schemas and rows, causing non-deterministic test failures and false passes.',
+          explanation: 'Ephemeral schema-per-PR isolation prevents cross-branch interference.',
+        },
+        {
+          label: 'B',
+          text: 'Git refuses to push commits to remote repositories.',
+          explanation: 'Git does not inspect warehouse schema concurrency.',
+        },
+        {
+          label: 'C',
+          text: 'Parquet compression switches automatically to CSV.',
+          explanation: 'Storage formats do not change due to schema contention.',
+        },
+        {
+          label: 'D',
+          text: 'Columnar predicate pushdown doubles memory speed.',
+          explanation: 'Shared staging contention creates correctness bugs, not performance gains.',
+        },
+      ],
+    },
+    {
+      id: 'q3-hardcoded-prod',
+      prompt: 'Why must pipeline SQL and Python scripts resolve table schemas and S3 prefixes dynamically via environment config rather than hardcoding prod names?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'SQL parsers forbid dot notation in FROM clauses.',
+          explanation: 'SQL allows schema.table names; the danger is targeting prod unintentionally.',
+        },
+        {
+          label: 'B',
+          text: 'Dynamic prefixes eliminate the need for unit tests.',
+          explanation: 'Tests remain essential regardless of environment parameterization.',
+        },
+        {
+          label: 'C',
+          text: 'Hardcoded production identifiers risk reading stale prod state or overwriting live production tables during local or PR test runs.',
+          explanation: 'Parameterized targets guarantee branch runs write exclusively to isolated dev or PR namespaces.',
+        },
+        {
+          label: 'D',
+          text: 'S3 rejects bucket paths containing the string prod.',
+          explanation: 'S3 treats prefix names purely as strings.',
+        },
+      ],
+    },
+    {
+      id: 'q4-trunk-based',
+      prompt: 'Why is trunk-based development favored over multi-month Gitflow branches for data warehouse repositories?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Trunk-based development eliminates code reviews.',
+          explanation: 'Every PR into main still receives peer review and CI checks.',
+        },
+        {
+          label: 'B',
+          text: 'Gitflow cannot store YAML files.',
+          explanation: 'Gitflow supports any file type, though long-lived branches cause drift.',
+        },
+        {
+          label: 'C',
+          text: 'Trunk-based branches bypass warehouse permissions.',
+          explanation: 'Permissions are enforced by IAM and warehouse roles.',
+        },
+        {
+          label: 'D',
+          text: 'Short-lived branches merged frequently into main prevent accumulating diverging SQL schemas and painful multi-week merge conflicts.',
+          explanation: 'Frequent small merges keep code and production table schemas tightly aligned.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (zero-copy clones share immutable storage via metadata pointers), 2-A (shared staging schemas cause concurrent PR
+    collisions), 3-C (parameterized schemas prevent accidental writes to production), 4-D (trunk-based short-lived branches minimize schema divergence and merge conflicts).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'lakeFS: Git-like Branching for Data Lakes',
+      url: 'https://docs.lakefs.io/understand/architecture.html',
+      note: 'Zero-copy branching architecture and copy-on-write isolation on object storage.',
+    },
+    {
+      title: 'Apache Iceberg: Branching and Tagging',
+      url: 'https://iceberg.apache.org/docs/latest/branching/',
+      note: 'Native table-format snapshots, isolated WAP (Write-Audit-Publish) branches, and tag retention.',
+    },
+    {
+      title: 'dbt Labs: Environment and Deployment Best Practices',
+      url: 'https://docs.getdbt.com/docs/deploy/deploy-environments',
+      note: 'Separating development, PR CI schemas, and production targets cleanly.',
+    },
+  ]}
+/>

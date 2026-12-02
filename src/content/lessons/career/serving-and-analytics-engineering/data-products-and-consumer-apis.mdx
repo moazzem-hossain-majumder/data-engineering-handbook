@@ -1,0 +1,336 @@
+---
+title: Data Products and Consumer APIs
+description: Package curated datasets as discoverable, versioned data products with explicit SLAs, schema evolution policies, and low-latency consumer REST and GraphQL APIs.
+track: career
+module: serving-and-analytics-engineering
+moduleNumber: 18
+order: 6
+difficulty: intermediate
+estimatedMinutes: 20
+prerequisites:
+  - semantic-layers-and-governed-metrics
+  - data-contracts-and-slas
+tags:
+  - data-products
+  - data-mesh
+  - consumer-apis
+  - pagination
+  - versioning
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Even with clean Gold tables, downstream teams still struggle when datasets behave like undocumented internal dumps: no clear owner, breaking column drops on Tuesday afternoons, and backend engineers trying to fire 200 concurrent point queries per second directly at an analytical Snowflake warehouse. Treating datasets as **data products** (a foundational principle of Data Mesh) shifts the mindset from "tables left over after ETL" to **productized interfaces** complete with discoverable metadata, SLAs, explicit version contracts, and fit-for-purpose serving endpoints (SQL shares, Parquet object exports, or cached HTTP APIs).
+
+## Core idea
+
+A **data product** bundles curated data assets with the metadata, quality guarantees, and access ports required for consumers to self-serve safely without pinging the owning team on Slack. Every production data product exposes four pillars:
+
+1. **Discoverable Metadata & Ownership:**
+   Registered in a catalog (DataHub, OpenMetadata) with a domain owner, PagerDuty escalation policy, business glossary links, sample queries, and explicit semantic grain.
+2. **Input, Output, and Observability Ports:**
+   - **Input ports:** declared upstream contracts or CDC streams.
+   - **Output ports:** the serving interfaces consumers touch, such as a read-only SQL view (`v1_cohort_ltv`), Iceberg/Delta share, or HTTP JSON API (`/v1/zones`).
+   - **Observability port:** machine-readable health endpoint (`freshness_lag_minutes`, `row_count`, `sla_status`) so consumers verify trustworthiness programmatically before reading.
+3. **Explicit Versioning & Deprecation Policy:**
+   Never mutate an existing `v1` output port in a breaking way (renaming columns, changing currency units, altering primary keys). Additive nullable columns stay backwards-compatible inside `v1`; breaking changes launch a parallel `v2` port with a 60-to-90-day migration window.
+4. **Right-Sized Consumer API Serving:**
+   Cloud warehouses optimize throughput (scanning gigabytes in seconds), not high-QPS millisecond point reads. When customer-facing apps or partner portals need `< 50 ms` lookups at `1,000+` QPS, sync the curated data product from the warehouse into an operational serving database (Postgres, DynamoDB, ClickHouse, or DuckDB/Redis cache) behind a **cursor-paginated REST API** with `ETag` caching and rate limits.
+
+```mermaid
+flowchart LR
+  Prod["Domain Pipelines (dbt / Spark)"] --> Gold["Curated Gold Product Table"]
+  Gold -->|"Observability Port"| Health["SLA & Freshness Endpoint (PASS / WARN)"]
+  Gold -->|"Output Port A"| SQLShare["Versioned SQL / Iceberg Share (v1)"]
+  Gold -->|"Output Port B"| Sync["Materialize to Serving Store (Postgres / Redis)"]
+  Sync --> API["Consumer REST API (/v1/cohorts?cursor=...)"]
+```
+
+**Cursor vs Offset Pagination:** Avoid `OFFSET 100000 LIMIT 50` in consumer APIs; databases still scan and discard the first 100,000 rows, and concurrent writes cause skipped or duplicated records. Use **keyset (cursor) pagination** (`WHERE entity_id > last_seen_id ORDER BY entity_id ASC LIMIT 50`) for consistent `O(log N)` index seeks and deterministic page boundaries.
+
+## Worked example
+
+First, materialize a versioned `v1` executive cohort revenue data product over `retail_orders` and `retail_customers` in DuckDB, attaching an explicit data-product SLA metadata header (`data_product_version`, `max_invoice_at`) alongside cohort retention and cumulative LTV metrics:
+
+```sql
+WITH customer_cohorts AS (
+  SELECT
+    customer_id,
+    CAST(EXTRACT(YEAR FROM MIN(invoice_at)) AS INTEGER) AS cohort_year
+  FROM retail_orders
+  GROUP BY customer_id
+),
+cohort_sizes AS (
+  SELECT
+    cohort_year,
+    COUNT(*) AS cohort_size
+  FROM customer_cohorts
+  GROUP BY cohort_year
+),
+latest_watermark AS (
+  SELECT MAX(invoice_at) AS max_invoice_at FROM retail_orders
+)
+SELECT
+  'v1.2.0' AS data_product_version,
+  lw.max_invoice_at,
+  cc.cohort_year,
+  CAST(EXTRACT(YEAR FROM o.invoice_at) AS INTEGER) AS order_year,
+  CAST(EXTRACT(YEAR FROM o.invoice_at) AS INTEGER) - cc.cohort_year AS cohort_age_years,
+  cs.cohort_size,
+  COUNT(DISTINCT o.customer_id) AS active_customers,
+  ROUND(100.0 * COUNT(DISTINCT o.customer_id) / cs.cohort_size, 2) AS retention_pct,
+  COUNT(DISTINCT c.country) AS distinct_countries,
+  ROUND(SUM(o.total), 2) AS cohort_revenue,
+  ROUND(SUM(SUM(o.total)) OVER (PARTITION BY cc.cohort_year ORDER BY CAST(EXTRACT(YEAR FROM o.invoice_at) AS INTEGER) ASC), 2) AS cumulative_cohort_revenue
+FROM retail_orders o
+JOIN customer_cohorts cc ON cc.customer_id = o.customer_id
+JOIN cohort_sizes cs ON cs.cohort_year = cc.cohort_year
+JOIN retail_customers c ON c.customer_id = o.customer_id
+CROSS JOIN latest_watermark lw
+GROUP BY lw.max_invoice_at, cc.cohort_year, order_year, cs.cohort_size
+ORDER BY cc.cohort_year ASC, order_year ASC
+LIMIT 6;
+```
+
+DuckDB output:
+
+```text
+data_product_version | max_invoice_at      | cohort_year | order_year | cohort_age_years | cohort_size | active_customers | retention_pct | distinct_countries | cohort_revenue | cumulative_cohort_revenue
+---------------------+---------------------+-------------+------------+------------------+-------------+------------------+---------------+--------------------+----------------+--------------------------
+v1.2.0               | 2025-12-22 00:00:00 |        2021 |       2021 |                0 |          46 |               46 |        100.00 |                 22 |         449.46 |                    449.46
+v1.2.0               | 2025-12-22 00:00:00 |        2021 |       2022 |                1 |          46 |               33 |         71.74 |                 17 |         268.46 |                    717.92
+v1.2.0               | 2025-12-22 00:00:00 |        2021 |       2023 |                2 |          46 |               37 |         80.43 |                 17 |         428.98 |                   1146.90
+v1.2.0               | 2025-12-22 00:00:00 |        2021 |       2024 |                3 |          46 |               36 |         78.26 |                 19 |         371.49 |                   1518.39
+v1.2.0               | 2025-12-22 00:00:00 |        2021 |       2025 |                4 |          46 |               33 |         71.74 |                 17 |         294.15 |                   1812.54
+v1.2.0               | 2025-12-22 00:00:00 |        2022 |       2022 |                0 |          13 |               13 |        100.00 |                  8 |         212.99 |                    212.99
+```
+
+Exposing `data_product_version` and `max_invoice_at` directly in the serving view lets downstream BI and API consumers inspect freshness before rendering executive metrics.
+
+Second, implement a cursor-paginated Consumer API handler in Python over `nyc_taxi_zones.parquet` (via `DATA_DIR`) that supports deterministic keyset pagination, `ETag` content hashing, and explicit API contract version headers:
+
+```python
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import duckdb
+
+data_dir = Path(os.environ.get("DATA_DIR", "public/data"))
+con = duckdb.connect()
+zones_path = (data_dir / "nyc_taxi_zones.parquet").as_posix()
+
+
+def get_zones_page(borough: str, cursor: str | None = None, limit: int = 3) -> dict:
+    after_id = int(base64.urlsafe_b64decode(cursor.encode()).decode()) if cursor else 0
+    rows = con.execute(
+        f"""
+        SELECT location_id, borough, zone, service_zone
+        FROM read_parquet('{zones_path}')
+        WHERE borough = ? AND location_id > ?
+        ORDER BY location_id ASC
+        LIMIT ?
+        """,
+        [borough, after_id, limit + 1],
+    ).fetchall()
+
+    has_more = len(rows) > limit
+    page_rows = rows[:limit]
+    items = [
+        {"location_id": r[0], "borough": r[1], "zone": r[2], "service_zone": r[3]}
+        for r in page_rows
+    ]
+    next_cursor = (
+        base64.urlsafe_b64encode(str(page_rows[-1][0]).encode()).decode()
+        if has_more and page_rows
+        else None
+    )
+    etag = hashlib.sha256(json.dumps(items, sort_keys=True).encode()).hexdigest()[:16]
+    return {
+        "headers": {"X-Data-Product-Version": "v1.0.0", "ETag": f'"{etag}"'},
+        "data": items,
+        "next_cursor": next_cursor,
+    }
+
+
+p1 = get_zones_page("Manhattan", cursor=None, limit=3)
+p2 = get_zones_page("Manhattan", cursor=p1["next_cursor"], limit=3)
+print("Page 1:", p1["headers"], [x["location_id"] for x in p1["data"]], "next_cursor:", p1["next_cursor"])
+print("Page 2:", p2["headers"], [x["location_id"] for x in p2["data"]], "next_cursor:", p2["next_cursor"])
+```
+
+Python output:
+
+```text
+Page 1: {'X-Data-Product-Version': 'v1.0.0', 'ETag': '"a7219c4024ba210d"'} [4, 12, 13] next_cursor: MTM=
+Page 2: {'X-Data-Product-Version': 'v1.0.0', 'ETag': '"14b692420350d48e"'} [24, 41, 42] next_cursor: NDI=
+```
+
+Keyset cursor pagination (`location_id > after_id ORDER BY location_id ASC LIMIT limit + 1`) fetches `limit + 1` rows to detect `has_more` without an expensive `COUNT(*)`, while `ETag` allows HTTP clients to cache unchanged responses via `If-None-Match`.
+
+## Common mistakes
+
+- **Connecting high-QPS public web APIs directly to an analytical cloud warehouse:** Symptom: 500 concurrent page loads exhaust Snowflake/BigQuery warehouse slots, rack up thousands of dollars in per-query wakeups, and suffer 2-second p99 latency. Fix: sync curated Gold tables into an operational serving engine (Postgres, ClickHouse, Redis) behind an API gateway with `ETag` caching.
+- **Using `OFFSET` / `LIMIT` pagination on large or changing datasets:** Symptom: deep pages (`OFFSET 50000`) slow to a crawl, and new inserts between page requests shift rows so users see duplicates. Fix: use opaque keyset cursors tied to a stable sort key (`(updated_at, id)` or primary key `location_id`).
+- **Breaking downstream consumers by renaming columns in place without a major version bump:** Symptom: partner integrations fail overnight because `total_revenue` became `net_revenue_usd`. Fix: maintain additive changes inside `v1` and publish breaking changes under a separate `v2` output port with a formal deprecation timeline.
+- **Omitting an explicit observability/health contract on data products:** Symptom: consumers keep serving week-old cached data because no endpoint reports `max_updated_at` or SLA status. Fix: expose freshness watermarks and SLA pass/warn metrics alongside every output port.
+
+## Practice
+
+Build an executive cohort revenue mart and design a semantic data-product model:
+
+- <a href={withBase('/problems/sql-148-executive-mart-cohort-revenue-rollup/')}>Executive Cohort Retention and Cumulative LTV Mart</a>: materialize cohort-year retention and cumulative revenue rollups
+  over `retail_orders` and `retail_customers`.
+- <a href={withBase('/problems/mod-19-semantic-layer-metrics-model/')}>Design a Semantic Layer Metrics Model</a>: expose clean governed metrics as stable consumer-facing product interfaces.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="serving-data-products"
+  questions={[
+    {
+      id: 'q1-cursor-pagination',
+      prompt: 'Why is keyset (cursor) pagination preferred over SQL OFFSET pagination for consumer data APIs?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'OFFSET is unsupported in PostgreSQL and DuckDB.',
+          explanation: 'Both support OFFSET, yet both must still scan and discard skipped rows.',
+        },
+        {
+          label: 'B',
+          text: 'Keyset pagination seeks directly past the last returned key in O(log N) time and prevents skipped or duplicate rows when new records are inserted concurrently.',
+          explanation: 'Stable cursor keys keep deep pages fast and consistent under writes.',
+        },
+        {
+          label: 'C',
+          text: 'Cursors eliminate the need for ORDER BY clauses.',
+          explanation: 'Keyset pagination requires a deterministic ORDER BY on a unique sort key.',
+        },
+        {
+          label: 'D',
+          text: 'Cursors automatically compress JSON into Parquet.',
+          explanation: 'Pagination governs row slicing, not payload serialization.',
+        },
+      ],
+    },
+    {
+      id: 'q2-warehouse-vs-api',
+      prompt: 'When a web portal needs 1,500 requests per second at < 30 ms p95 latency against curated warehouse metrics, what architecture should you deploy?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Open 1,500 direct JDBC connections to the analytical warehouse on every page load.',
+          explanation: 'Analytical warehouses optimize large scans, not high-concurrency millisecond point queries.',
+        },
+        {
+          label: 'B',
+          text: 'Export raw Bronze JSON logs to the browser.',
+          explanation: 'Exposing raw logs leaks internal data and forces clients to aggregate.',
+        },
+        {
+          label: 'C',
+          text: 'Materialize the Gold data product incrementally into a low-latency serving store (Postgres, ClickHouse, or Redis) behind a versioned, cached REST API.',
+          explanation: 'Decoupling analytical computation from operational API serving meets sub-50ms SLAs cleanly.',
+        },
+        {
+          label: 'D',
+          text: 'Run full dbt builds on every HTTP GET request.',
+          explanation: 'Batch dbt pipelines run on schedules or triggers, never synchronously per API request.',
+        },
+      ],
+    },
+    {
+      id: 'q3-versioning',
+      prompt: 'Which schema change requires launching a new v2 output port rather than modifying v1 in place?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Changing an existing metric unit from cents to dollars or removing a published field.',
+          explanation: 'Breaking semantic or structural changes require a new major version with a deprecation window.',
+        },
+        {
+          label: 'B',
+          text: 'Appending a new nullable metadata column at the end of the response.',
+          explanation: 'Additive optional fields are backwards-compatible for tolerant readers.',
+        },
+        {
+          label: 'C',
+          text: 'Refreshing row values with today’s orders.',
+          explanation: 'Normal data refreshes keep the contract intact.',
+        },
+        {
+          label: 'D',
+          text: 'Updating internal SQL CTE formatting.',
+          explanation: 'Internal implementation refactoring does not affect the external output contract.',
+        },
+      ],
+    },
+    {
+      id: 'q4-observability-port',
+      prompt: 'What is the purpose of an observability port on a Data Mesh data product?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'To replace unit tests in producer repositories.',
+          explanation: 'CI tests and runtime observability complement each other.',
+        },
+        {
+          label: 'B',
+          text: 'To bypass authentication tokens for external partners.',
+          explanation: 'Security policies govern all ports.',
+        },
+        {
+          label: 'C',
+          text: 'To manually email CSV files to stakeholders.',
+          explanation: 'Observability ports expose automated health metadata.',
+        },
+        {
+          label: 'D',
+          text: 'To expose machine-readable freshness watermarks, row counts, and SLA status so consumers verify data trustworthiness automatically.',
+          explanation: 'Automated health checks let downstream jobs and UIs react safely to delays.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (cursor pagination avoids deep-offset scans and drift), 2-C (sync curated marts to low-latency operational stores
+    for high-QPS APIs), 3-A (breaking semantic/column changes need a new major version), 4-D (observability ports expose freshness and SLA metrics).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Zhamak Dehghani: Data Mesh Principles and Data Products',
+      url: 'https://martinfowler.com/articles/data-mesh-principles.html',
+      note: 'Foundational guide to treating datasets as discoverable, addressable, trustworthy data products.',
+    },
+    {
+      title: 'Use The Index, Luke: Keyset Pagination (Seek Method)',
+      url: 'https://use-the-index-luke.com/no-offset',
+      note: 'Detailed SQL and B-Tree analysis showing why cursor seeks beat OFFSET at scale.',
+    },
+    {
+      title: 'MDN HTTP Caching & ETag Headers',
+      url: 'https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/ETag',
+      note: 'Standard HTTP mechanisms for conditional GET requests and bandwidth reduction on data APIs.',
+    },
+  ]}
+/>

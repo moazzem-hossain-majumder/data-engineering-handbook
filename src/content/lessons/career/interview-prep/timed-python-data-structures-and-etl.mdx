@@ -1,0 +1,277 @@
+---
+title: Timed Python Data Structures and ETL
+description: Master the four core Python coding patterns tested in data engineering interviews, covering bounded-memory streaming top-k, interval merging, token-bucket rate limiting, and k-way external merges.
+track: career
+module: interview-prep
+moduleNumber: 20
+order: 2
+difficulty: intermediate
+estimatedMinutes: 25
+prerequisites:
+  - python-data-structures-for-etl
+  - streaming-data-and-generators
+tags:
+  - interview-prep
+  - python
+  - heapq
+  - intervals
+  - streaming
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Python coding rounds for data engineers rarely ask for esoteric dynamic programming puzzles or red-black tree rotations. Instead, interviewers evaluate whether you write clean, memory-bounded ETL helpers under a 35-to-45-minute clock: merging overlapping backfill intervals, pacing REST API extractors with rate limiters, merging pre-sorted disk spills with `heapq`, and estimating heavy hitters without blowing out worker RAM. Knowing the exact time and space trade-offs of Python's `collections`, `heapq`, and `bisect` modules lets you skip boilerplate debugging and spend your interview bandwidth on edge cases, input validation, and clear complexity analysis.
+
+## Core idea
+
+Four Python data-structure patterns account for the majority of data engineering coding interviews:
+
+1. **Bounded-memory heavy hitters (Space-Saving):** Loading every distinct key from a 100-million-event stream into `collections.Counter` costs `O(U)` RAM where `U` is unique key cardinality. Maintaining at most `k` counters via Space-Saving guarantees `O(k)` space while bounding per-key overestimation error.
+2. **Interval coalescing (`O(N log N)` sort + linear scan):** Backfill schedules, maintenance windows, and user session logs frequently arrive fragmented or overlapping. Sorting half-open `[start, end)` intervals by `(start, end)` and merging whenever `current_end + max_gap >= next_start` eliminates redundant partition rewrites in a single pass.
+3. **Token-bucket rate limiting (`O(1)` per request):** Upstream REST APIs enforce burst plus sustained quotas. Tracking `(tokens, last_ts)` and refilling `min(capacity, tokens + elapsed * rate)` on each request prevents HTTP 429 bans without sleeping unnecessarily in simulation or batch schedulers.
+4. **External k-way merge (`O(N log k)` with `heapq`):** When combining `k` pre-sorted LSM-tree segments or Spark partition spills too large to concatenate and re-sort in memory, seeding a min-heap with one cursor per run uses `O(k)` auxiliary memory and resolves duplicate `(ts, key)` records in sorted order.
+
+```mermaid
+flowchart LR
+  Input["Incoming Stream / Runs"] --> Choice{"Cardinality or Memory Bound?"}
+  Choice -->|"Unbounded distinct keys"| TopK["Space-Saving O(k) Counters"]
+  Choice -->|"Fragmented time ranges"| Merge["Sort + Linear Interval Merge"]
+  Choice -->|"API quota enforcement"| Bucket["Token Bucket O(1) Refill"]
+  Choice -->|"K sorted spill files"| Heap["Min-Heap O(N log k) Merge"]
+```
+
+**Interview habits that earn strong hires:** Validate boundary inputs upfront (`k == 0` or negative, `start >= end`, negative rates, out-of-order timestamps) with explicit `ValueError` checks, keep functions pure without mutating caller lists or dictionaries, and state exact Big-O time and memory bounds before writing the first line of code.
+
+## Worked example
+
+The script below pairs two interview primitives in pure Python standard library: first coalescing overlapping backfill windows, then merging two pre-sorted partition spills using `heapq` while keeping the newest value on duplicate `(ts, key)` records:
+
+```python
+import heapq
+
+
+def merge_windows(windows: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    if not windows:
+        return []
+    ordered = sorted(windows, key=lambda w: (w[0], w[1]))
+    merged = [ordered[0]]
+    for start, end in ordered[1:]:
+        p_start, p_end = merged[-1]
+        if p_end >= start:
+            merged[-1] = (p_start, max(p_end, end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def kway_merge_last(runs: list[list[tuple[int, str, float]]]) -> list[tuple[int, str, float]]:
+    heap: list[tuple[int, str, int, int, float]] = []
+    for r_idx, run in enumerate(runs):
+        if run:
+            ts, key, val = run[0]
+            heapq.heappush(heap, (ts, key, r_idx, 0, val))
+
+    out: list[tuple[int, str, float]] = []
+    while heap:
+        ts, key, r_idx, e_idx, val = heapq.heappop(heap)
+        if len(runs[r_idx]) > e_idx + 1:
+            nts, nkey, nval = runs[r_idx][e_idx + 1]
+            heapq.heappush(heap, (nts, nkey, r_idx, e_idx + 1, nval))
+        rec = (ts, key, val)
+        if out and out[-1][0] == ts and out[-1][1] == key:
+            out[-1] = rec
+        else:
+            out.append(rec)
+    return out
+
+
+raw_windows = [(1704067200, 1704074400), (1704070800, 1704081600), (1704096000, 1704099600)]
+merged_windows = merge_windows(raw_windows)
+print("Merged windows:", merged_windows)
+
+spill_runs = [
+    [(10, "acct_1", 100.0), (20, "acct_2", 50.0)],
+    [(10, "acct_1", 125.0), (15, "acct_3", 75.0)],
+]
+print("K-way merged:", kway_merge_last(spill_runs))
+```
+
+Python output:
+
+```text
+Merged windows: [(1704067200, 1704081600), (1704096000, 1704099600)]
+K-way merged: [(10, 'acct_1', 125.0), (15, 'acct_3', 75.0), (20, 'acct_2', 50.0)]
+```
+
+Notice why the tuple pushed onto `heapq` places `r_idx` and `e_idx` after `(ts, key)`: when two runs share `(10, "acct_1")`, run `0` always pops before run `1`, so run `1`'s newer `125.0` deterministically overwrites `100.0` in `out[-1]` regardless of payload values.
+
+## Common mistakes
+
+- **Using `collections.Counter` on unbounded high-cardinality streams:** Symptom: works on a 1,000-row sample in the interview IDE, then fails the follow-up question on 500M distinct user IDs or URLs due to OOM. Fix: switch to a `k`-bounded Space-Saving map or Count-Min Sketch.
+- **Deducting tokens on rejected rate-limiter calls:** Symptom: sustained burst traffic keeps the bucket permanently negative so subsequent legitimate requests starve even after the burst ends. Fix: only subtract `cost` when `tokens >= cost`; leave `tokens` untouched when returning `allowed = False`.
+- **Concatenating sorted runs and calling `sorted()`:** Symptom: `O(N log N)` time and `O(N)` memory instead of `O(N log k)` time and `O(k)` cursor memory. Fix: push one element per non-empty run onto `heapq` and advance lazily on pop.
+- **Merging closed `[start, end]` intervals with inclusive boundary bugs:** Symptom: adjacent hourly windows `(0, 3600)` and `(3600, 7200)` fail to coalesce or accidentally merge disjoint seconds. Fix: standardize on half-open `[start, end)` intervals and explicitly parameterize `max_gap_seconds`.
+
+## Practice
+
+Solve all four timed Python ETL interview problems in the browser Pyodide runner:
+
+- <a href={withBase('/problems/py-67-interview-streaming-topk-heavy-hitters/')}>Track Streaming Top-K Heavy Hitters with Space-Saving</a>: maintain bounded `O(k)` counters with deterministic eviction
+  and error bounds.
+- <a href={withBase('/problems/py-68-interview-merge-overlapping-backfill-windows/')}>Merge Overlapping and Adjacent Backfill Windows</a>: coalesce overlapping and bridged `[start, end)` ranges
+  cleanly.
+- <a href={withBase('/problems/py-69-interview-token-bucket-api-rate-limiter/')}>Simulate Token-Bucket API Rate Limiter for Ingestion</a>: enforce burst capacity and steady refill rates without
+  negative token debt.
+- <a href={withBase('/problems/py-70-interview-external-kway-merge-sorted-runs/')}>External K-Way Merge of Sorted Partition Runs</a>: merge `k` sorted runs via `heapq` with configurable duplicate
+  resolution.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="interview-timed-python-etl"
+  questions={[
+    {
+      id: 'q1-heapq-complexity',
+      prompt: 'What is the time and auxiliary heap-space complexity of merging k pre-sorted runs containing N total records using a min-heap?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'O(N log N) time and O(N) heap space.',
+          explanation: 'That matches concatenating all elements and running a full sort, ignoring that each run is already sorted.',
+        },
+        {
+          label: 'B',
+          text: 'O(N log k) time and O(k) heap space.',
+          explanation: 'The heap holds at most one active record per run, so each of N pops/pushes takes O(log k).',
+        },
+        {
+          label: 'C',
+          text: 'O(k log N) time and O(N) heap space.',
+          explanation: 'Every record must be emitted once, so runtime cannot be sublinear in N.',
+        },
+        {
+          label: 'D',
+          text: 'O(N * k) time and O(1) heap space.',
+          explanation: 'Linear scan across k heads takes O(N * k) without a heap; a min-heap improves that to O(N log k).',
+        },
+      ],
+    },
+    {
+      id: 'q2-space-saving',
+      prompt: 'In the Space-Saving heavy-hitters algorithm with capacity k, what happens when an unseen key arrives and all k slots are full?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'The unseen key is discarded immediately.',
+          explanation: 'Discarding unseen keys forever would miss a heavy hitter that starts arriving mid-stream.',
+        },
+        {
+          label: 'B',
+          text: 'The dictionary doubles to 2k slots.',
+          explanation: 'Growing the dictionary breaks the strict O(k) bounded-memory guarantee.',
+        },
+        {
+          label: 'C',
+          text: 'The tracked key with the minimum estimated count m is evicted and replaced by the new key with count m + 1 and max_error m.',
+          explanation: 'Replacing the smallest counter preserves bounded memory while tracking the worst-case overestimation error.',
+        },
+        {
+          label: 'D',
+          text: 'All existing counters are reset to zero.',
+          explanation: 'Resetting all counters wipes out true heavy-hitter frequency history.',
+        },
+      ],
+    },
+    {
+      id: 'q3-token-bucket',
+      prompt: 'In a token-bucket rate limiter, what should happen to the token balance when an incoming request requires more tokens than currently available?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Reject the request and leave the current refilled token balance unchanged.',
+          explanation: 'Rejected calls must not drain tokens, allowing the bucket to refill cleanly for future requests.',
+        },
+        {
+          label: 'B',
+          text: 'Allow tokens to go negative and block later requests until refilled.',
+          explanation: 'Negative token debt penalizes subsequent valid traffic after a rejected spike.',
+        },
+        {
+          label: 'C',
+          text: 'Reset tokens to zero as a penalty.',
+          explanation: 'Zeroing the bucket discards earned capacity and causes unnecessary throttling.',
+        },
+        {
+          label: 'D',
+          text: 'Increase capacity dynamically to match the request cost.',
+          explanation: 'Expanding capacity violates the upstream API burst limit.',
+        },
+      ],
+    },
+    {
+      id: 'q4-half-open-intervals',
+      prompt: 'Why should backfill windows be modeled as half-open [start, end) intervals rather than closed [start, end] intervals?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Python tuples cannot store closed intervals.',
+          explanation: 'Tuples store any integers; half-open semantics is a mathematical boundary convention.',
+        },
+        {
+          label: 'B',
+          text: 'Half-open intervals compress better in JSON.',
+          explanation: 'Both forms serialize identically in JSON.',
+        },
+        {
+          label: 'C',
+          text: 'Half-open intervals avoid sorting before merging.',
+          explanation: 'Sorting by start timestamp is still required before linear merging.',
+        },
+        {
+          label: 'D',
+          text: 'Boundary timestamps like 00:00:00 belong cleanly to one partition without midnight double-counting or off-by-one second gaps.',
+          explanation: 'Adjacent [t0, t1) and [t1, t2) windows tile time cleanly with zero overlap and zero gaps.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (O(N log k) time and O(k) heap space), 2-C (evict minimum counter m and insert new key at m + 1 with error m), 3-A
+    (reject without deducting tokens), 4-D (half-open intervals eliminate midnight boundary double-counting).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Python Standard Library: heapq',
+      url: 'https://docs.python.org/3/library/heapq.html',
+      note: 'Official reference for min-heap operations and k-way merging in Python.',
+    },
+    {
+      title: 'Efficient Computation of Frequent and Top-k Elements in Data Streams',
+      url: 'https://cse.hkust.edu.hk/~raywong/comp5331/References/EfficientComputationOfFrequentAndTop-kElementsInDataStreams.pdf',
+      note: 'Metwally et al. paper introducing the Space-Saving heavy-hitters algorithm.',
+    },
+    {
+      title: 'Stripe Engineering: Scaling API Rate Limiters',
+      url: 'https://stripe.com/blog/rate-limiters',
+      note: 'Practical trade-offs between token-bucket, sliding-window, and concurrency limiters in production.',
+    },
+  ]}
+/>

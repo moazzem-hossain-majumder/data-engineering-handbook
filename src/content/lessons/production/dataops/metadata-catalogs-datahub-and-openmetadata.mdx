@@ -1,0 +1,291 @@
+---
+title: Metadata Catalogs DataHub and OpenMetadata
+description: Replace tribal spreadsheet wikis with active metadata graphs in DataHub and OpenMetadata, tracking ownership, glossary terms, technical profiles, and Tier-1 governance gates.
+track: production
+module: dataops
+moduleNumber: 16
+order: 5
+difficulty: intermediate
+estimatedMinutes: 20
+prerequisites:
+  - openlineage-and-impact-analysis
+tags:
+  - data-catalog
+  - datahub
+  - openmetadata
+  - metadata
+  - ownership
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Every week, analysts post the same three questions in Slack `#data-questions`: "Which `orders` table is the official finance source of truth, `prod.fct_orders`, `mart.orders_v2`, or `analytics.orders_clean`?", "Does `total` include tax?", and "Who owns this broken pipeline?" When teams document datasets inside static Confluence pages or spreadsheets, documentation rots within two sprints of any schema migration. Active metadata catalogs like **DataHub** and **OpenMetadata** pull live schemas, freshness, lineage, and column profiles continuously from production systems while enforcing team ownership and certification tiers.
+
+## Core idea
+
+Modern metadata platforms replace passive wikis with an **active metadata graph** driven by two ingestion mechanisms and clear governance semantics:
+
+1. **Passive Wikis vs. Active Metadata Graphs:**
+   - **Pull-Based Crawlers:** Scheduled connectors scan warehouse `INFORMATION_SCHEMA`, AWS Glue, Iceberg catalogs, Kafka Schema Registry, and BI tools (Looker, Superset, Tableau) to sync physical schemas, row counts, and column null/distinct profiles automatically.
+   - **Push-Based Event Streams:** CI/CD jobs, dbt runs, Airflow listeners, and OpenLineage emitters push real-time schema changes, test failures, and freshness updates the moment pipelines finish.
+2. **DataHub vs. OpenMetadata Architectural Models:**
+   - **DataHub:** Built around an event-driven architecture using **URN** identifiers (`urn:li:dataset:(urn:li:dataPlatform:snowflake,prod.mart.country_revenue,PROD)`), **Metadata Change Proposals (MCPs)** over Kafka or REST, and a **Generalized Metadata Service (GMS)** backed by relational + search (Elasticsearch) + graph indexes. Ideal when high-volume streaming metadata events and custom programmatic governance hooks matter most.
+   - **OpenMetadata:** Built around a schema-first **JSON Schema** metadata standard with unified REST APIs, Python ingestion connectors, integrated data-quality test suites, profiler metrics, and Slack/Jira collaboration threads inside one cohesive service. Ideal when teams want rapid turn-key setup combining discovery, profiling, and collaboration.
+3. **Essential Governance Metadata Facets:**
+   - **Team Ownership (`owner_group`):** Assign datasets to durable team groups (`@data-finance-eng`) rather than an individual engineer who might switch teams or leave.
+   - **Asset Tiers (`Tier 1`, `Tier 2`, `Tier 3`):** Distinguish executive/regulatory `Tier 1` tables (backed by strict SLAs, on-call runbooks, and >= 90% column docs) from experimental `Tier 3` sandboxes.
+   - **Business Glossary and Domains:** Link columns to canonical business definitions (`Gross Merchandise Value` vs `Net Revenue`) and domain boundaries (`Finance`, `Growth`).
+   - **Certification and Deprecation Badges:** Mark golden tables as `Certified` and surface visible `Deprecated (Retiring 2027-03-01)` banners on legacy tables so analysts migrate safely.
+
+```mermaid
+flowchart LR
+  Pull["Pull Crawlers (Warehouse + BI + Object Store)"] --> Bus["Metadata Ingestion Pipeline"]
+  Push["Push Emitters (dbt + Airflow + OpenLineage)"] --> Bus
+  Bus --> Store["Catalog Graph (URNs + Owners + Profiles + Lineage)"]
+  Store --> UI["Discovery Search & Glossary UI"]
+  Store --> Policy["CI / Governance Policy Gate"]
+```
+
+## Worked example
+
+First, generate an automated technical metadata profile in DuckDB over `world_bank_indicators`, calculating the exact row count, distinct country cardinality, column null percentages, and temporal coverage window that a catalog profiler publishes alongside dataset schemas:
+
+```sql
+WITH catalog_profile AS (
+  SELECT
+    'world_bank_indicators' AS dataset_name,
+    COUNT(*) AS row_count,
+    COUNT(DISTINCT country_code) AS distinct_countries,
+    ROUND(100.0 * COUNT(*) FILTER (WHERE gdp_usd IS NULL) / COUNT(*), 2) AS gdp_null_pct,
+    ROUND(100.0 * COUNT(*) FILTER (WHERE internet_users_pct IS NULL) / COUNT(*), 2) AS internet_null_pct,
+    MIN(year) AS min_year,
+    MAX(year) AS max_year
+  FROM world_bank_indicators
+)
+SELECT
+  dataset_name,
+  row_count,
+  distinct_countries,
+  gdp_null_pct,
+  internet_null_pct,
+  min_year || '-' || max_year AS coverage_window
+FROM catalog_profile;
+```
+
+DuckDB output:
+
+```text
+dataset_name          | row_count | distinct_countries | gdp_null_pct | internet_null_pct | coverage_window
+----------------------+-----------+--------------------+--------------+-------------------+----------------
+world_bank_indicators |      1953 |                217 |         3.28 |             12.85 | 2015-2023
+```
+
+Publishing those live metrics right inside the catalog entry warns analysts immediately that `internet_users_pct` has `12.85%` missing values across `2015-2023` (`217` countries), preventing misinterpretation before a chart ever ships.
+
+Second, implement a catalog readiness gate in Python that audits dataset metadata entries before certifying `Tier 1` assets for production consumption:
+
+```python
+REQUIRED_FACETS = {"owner_group", "domain", "tier", "sla_hours", "column_docs_pct"}
+
+catalog_entries = [
+    {
+        "urn": "urn:li:dataset:mart.country_revenue",
+        "owner_group": "analytics-eng",
+        "domain": "finance",
+        "tier": "tier_1",
+        "sla_hours": 4,
+        "column_docs_pct": 100,
+    },
+    {
+        "urn": "urn:li:dataset:stg.temp_orders",
+        "owner_group": "",
+        "domain": "core",
+        "tier": "tier_1",
+        "sla_hours": None,
+        "column_docs_pct": 40,
+    },
+]
+
+for entry in catalog_entries:
+    missing = [k for k in sorted(REQUIRED_FACETS) if not entry.get(k)]
+    if entry.get("tier") == "tier_1" and entry.get("column_docs_pct", 0) < 90:
+        missing.append("column_docs_pct>=90")
+    status = "CERTIFIED" if not missing else f"BLOCKED({missing})"
+    print(entry["urn"], "->", status)
+```
+
+Python output:
+
+```text
+urn:li:dataset:mart.country_revenue -> CERTIFIED
+urn:li:dataset:stg.temp_orders -> BLOCKED(['owner_group', 'sla_hours', 'column_docs_pct>=90'])
+```
+
+Notice how enforceable metadata turns documentation from optional goodwill into an automated CI/governance gate: `stg.temp_orders` cannot claim `Tier 1` status until it gains a team owner, SLA target, and at least 90% documented columns.
+
+## Common mistakes
+
+- **Assigning dataset ownership to individual people instead of team groups:** Symptom: an engineer leaves or transfers teams, leaving 45 production tables owned by a deactivated account with nobody receiving freshness or schema-change alerts. Fix: bind every asset URN to a durable team alias or PagerDuty/Slack group (`@team-finance-data`).
+- **Maintaining catalog descriptions manually inside a separate tool rather than syncing from dbt/Git:** Symptom: engineers edit YAML descriptions in Git, forget to copy-paste them into the catalog UI, and both sources contradict each other within weeks. Fix: treat Git `schema.yml` as the single source of truth for technical docs and push artifacts to DataHub/OpenMetadata automatically during CD.
+- **Ingesting every temporary scratch table (`sandbox.*`, `tmp_*`, `pr_*`) into the main catalog search index:** Symptom: search queries for `orders` return 80 abandoned scratch tables ahead of the single official `mart.orders` table, destroying user trust in the catalog. Fix: exclude ephemeral/dev schemas in ingestion filters and promote certified production models clearly.
+- **Ignoring business glossary alignment for overloaded metrics (`revenue`, `active_user`):** Symptom: Finance and Product publish conflicting quarterly dashboards because both claim `revenue` while one deducts refunds and taxes. Fix: link metric columns explicitly to curated Glossary Terms showing exact calculation formulas.
+
+## Practice
+
+Connect lineage impact analysis and freshness SLA telemetry to your metadata catalog workflow in these exercises:
+
+- <a href={withBase('/problems/py-61-openlineage-impact-graph-analyzer/')}>OpenLineage Impact Graph Analyzer</a>: traverse catalog dataset dependencies to identify downstream consumers and impacted
+  columns.
+- <a href={withBase('/problems/sql-140-sla-freshness-lag-breach-report/')}>SLA Freshness Lag Breach Report</a>: compute the operational freshness status badges displayed inside catalog asset health
+  views.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="dataops-metadata-catalogs"
+  questions={[
+    {
+      id: 'q1-active-vs-passive',
+      prompt: 'What distinguishes an active metadata catalog (DataHub or OpenMetadata) from a static documentation wiki?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Active catalogs prohibit human-written glossary descriptions.',
+          explanation: 'Active catalogs combine curated glossary terms with automated operational metadata.',
+        },
+        {
+          label: 'B',
+          text: 'Active catalogs ingest live schemas, lineage, profiling stats, and test/freshness events continuously and can drive automated alerts or CI policy gates.',
+          explanation: 'Continuous pull crawlers and push events keep metadata accurate and actionable.',
+        },
+        {
+          label: 'C',
+          text: 'Static wikis enforce SQL column types at compile time.',
+          explanation: 'Wikis are passive text pages with no runtime awareness.',
+        },
+        {
+          label: 'D',
+          text: 'Active catalogs replace warehouse storage engines.',
+          explanation: 'Catalogs index metadata pointers and telemetry, not raw table rows.',
+        },
+      ],
+    },
+    {
+      id: 'q2-team-ownership',
+      prompt: 'Why should catalog ownership facets reference a team group (@analytics-eng) instead of an individual employee username?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Group ownership survives employee turnover and team rotations, ensuring incident alerts and schema-change reviews always route to active maintainers.',
+          explanation: 'Team groups prevent orphaned Tier-1 assets when individuals change roles.',
+        },
+        {
+          label: 'B',
+          text: 'Catalog URNs reject personal email addresses.',
+          explanation: 'Technical URNs allow user principals, though operational governance strongly favors groups.',
+        },
+        {
+          label: 'C',
+          text: 'Group ownership automatically grants admin IAM permissions.',
+          explanation: 'Catalog ownership metadata is distinct from cloud IAM execution grants.',
+        },
+        {
+          label: 'D',
+          text: 'Individual owners cannot view lineage graphs.',
+          explanation: 'Lineage visibility does not depend on individual vs group ownership.',
+        },
+      ],
+    },
+    {
+      id: 'q3-search-noise',
+      prompt: 'What happens when ingestion crawlers index every developer scratch schema and pr_* CI table alongside production marts without filtering?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Warehouse query compute speeds up.',
+          explanation: 'Indexing extra metadata adds noise without accelerating queries.',
+        },
+        {
+          label: 'B',
+          text: 'DuckDB deletes scratch schemas automatically.',
+          explanation: 'Metadata crawlers only read metadata unless configured otherwise.',
+        },
+        {
+          label: 'C',
+          text: 'Search results fill with unmaintained duplicate tables, making analysts pick the wrong source of truth and abandon the catalog.',
+          explanation: 'Filter out scratch/CI schemas and surface Certified Tier-1 badges prominently.',
+        },
+        {
+          label: 'D',
+          text: 'OpenLineage stops emitting JSON facets.',
+          explanation: 'OpenLineage emitters operate independently of catalog UI search filters.',
+        },
+      ],
+    },
+    {
+      id: 'q4-datahub-openmetadata',
+      prompt: 'How do DataHub and OpenMetadata primarily differ in underlying architecture?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'DataHub supports only Postgres while OpenMetadata supports only Kafka.',
+          explanation: 'Both integrate with dozens of warehouses, orchestrators, lakes, and BI tools.',
+        },
+        {
+          label: 'B',
+          text: 'OpenMetadata cannot compute column null rates.',
+          explanation: 'OpenMetadata ships built-in data profiling and quality test suites.',
+        },
+        {
+          label: 'C',
+          text: 'DataHub stores actual Parquet row payloads inside Elasticsearch.',
+          explanation: 'DataHub indexes metadata graphs and aspects, never bulk table rows.',
+        },
+        {
+          label: 'D',
+          text: 'DataHub centers on URN-keyed Metadata Change Proposals (MCPs) over an event-driven graph, whereas OpenMetadata centers on unified JSON Schema REST APIs and bundled workflows.',
+          explanation: 'Both solve active metadata discovery cleanly with distinct architectural trade-offs.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (active catalogs stay synchronized with live schemas, lineage, and SLIs), 2-A (team group ownership avoids orphaned
+    tables), 3-C (filtering scratch tables preserves search trust), 4-D (DataHub uses event-driven URN MCPs while OpenMetadata uses schema-first JSON Schema APIs).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'DataHub Documentation: Metadata Model & Architecture',
+      url: 'https://datahubproject.io/docs/architecture/metadata-serving/',
+      note: 'Details on URNs, Metadata Change Proposals (MCPs), and GMS graph indexing.',
+    },
+    {
+      title: 'OpenMetadata Documentation: Core Concepts & Profiler',
+      url: 'https://docs.open-metadata.org/latest/main-concepts',
+      note: 'JSON Schema entity definitions, ingestion workflows, and built-in data quality profiling.',
+    },
+    {
+      title: 'dbt Labs: Syncing dbt Metadata to Data Catalogs',
+      url: 'https://docs.getdbt.com/reference/artifacts/manifest-json',
+      note: 'Using manifest.json and run_results.json as automated push sources of truth.',
+    },
+  ]}
+/>

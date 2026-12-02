@@ -1,0 +1,126 @@
+---
+id: py-60-parquet-partition-compaction-planner
+title: Plan Parquet Partition Compaction Batches in Python
+type: python
+difficulty: intermediate
+module: infrastructure-and-cloud
+tags:
+  - parquet
+  - compaction
+  - small-files
+  - bin-packing
+prompt: Implement plan_compaction_batches(files, target_mb=128.0, min_small_file_mb=32.0) to group fragmented Parquet files per partition into target-sized compaction batches using First-Fit Decreasing bin-packing.
+starterCode: |
+  def plan_compaction_batches(
+      files: list[dict[str, object]],
+      target_mb: float = 128.0,
+      min_small_file_mb: float = 32.0,
+  ) -> dict[str, object]:
+      # Group files by partition, filter < min_small_file_mb, and bin-pack with First-Fit Decreasing
+      raise NotImplementedError
+hints:
+  - 'Validate target_mb > 0, 0 < min_small_file_mb <= target_mb, and all file size_mb > 0.'
+  - 'Group candidate small files (size_mb < min_small_file_mb) by partition; sort each partition candidates by (-size_mb, path).'
+  - 'Place each candidate into the first existing bin in that partition where current_sum + size_mb <= target_mb; only emit batches containing at least 2 input files.'
+solution: |
+  def plan_compaction_batches(
+      files: list[dict[str, object]],
+      target_mb: float = 128.0,
+      min_small_file_mb: float = 32.0,
+  ) -> dict[str, object]:
+      if target_mb <= 0 or min_small_file_mb <= 0 or min_small_file_mb > target_mb:
+          raise ValueError("Require 0 < min_small_file_mb <= target_mb")
+
+      by_partition: dict[str, list[tuple[str, float]]] = {}
+      for f in files:
+          size = float(f["size_mb"])  # type: ignore[arg-type]
+          if size <= 0:
+              raise ValueError(f"File size must be positive: {f!r}")
+          if size < min_small_file_mb:
+              part = str(f["partition"])
+              by_partition.setdefault(part, []).append((str(f["path"]), size))
+
+      batches: list[dict[str, object]] = []
+      files_to_compact = 0
+
+      for part in sorted(by_partition.keys()):
+          candidates = sorted(by_partition[part], key=lambda item: (-item[1], item[0]))
+          bins: list[list[tuple[str, float]]] = []
+          bin_sums: list[float] = []
+
+          for path, size in candidates:
+              placed = False
+              for idx, current_sum in enumerate(bin_sums):
+                  if current_sum + size <= target_mb:
+                      bins[idx].append((path, size))
+                      bin_sums[idx] = current_sum + size
+                      placed = True
+                      break
+              if not placed:
+                  bins.append([(path, size)])
+                  bin_sums.append(size)
+
+          for b, b_sum in zip(bins, bin_sums):
+              if len(b) >= 2:
+                  batches.append(
+                      {
+                          "partition": part,
+                          "input_files": [p for p, _ in b],
+                          "total_mb": round(b_sum, 2),
+                      }
+                  )
+                  files_to_compact += len(b)
+
+      return {
+          "batches": batches,
+          "files_to_compact": files_to_compact,
+          "files_skipped": len(files) - files_to_compact,
+      }
+tests: |
+  def test_packs_small_files_per_partition_and_skips_healthy_or_singletons():
+      files = [
+          {"path": "dt=2024-01-01/a.parquet", "partition": "dt=2024-01-01", "size_mb": 20.0},
+          {"path": "dt=2024-01-01/b.parquet", "partition": "dt=2024-01-01", "size_mb": 25.0},
+          {"path": "dt=2024-01-01/c.parquet", "partition": "dt=2024-01-01", "size_mb": 15.0},
+          {"path": "dt=2024-01-01/big.parquet", "partition": "dt=2024-01-01", "size_mb": 120.0},
+          {"path": "dt=2024-01-02/only_one.parquet", "partition": "dt=2024-01-02", "size_mb": 12.0},
+      ]
+      res = plan_compaction_batches(files, target_mb=50.0, min_small_file_mb=32.0)
+      assert res["batches"] == [
+          {
+              "partition": "dt=2024-01-01",
+              "input_files": [
+                  "dt=2024-01-01/b.parquet",
+                  "dt=2024-01-01/a.parquet",
+              ],
+              "total_mb": 45.0,
+          }
+      ]
+      assert res["files_to_compact"] == 2
+      assert res["files_skipped"] == 3
+
+
+  def test_packs_into_multiple_batches_when_all_bins_have_at_least_two_files():
+      files = [
+          {"path": "p1/f1.parquet", "partition": "p1", "size_mb": 30.0},
+          {"path": "p1/f2.parquet", "partition": "p1", "size_mb": 28.0},
+          {"path": "p1/f3.parquet", "partition": "p1", "size_mb": 25.0},
+          {"path": "p1/f4.parquet", "partition": "p1", "size_mb": 24.0},
+      ]
+      res = plan_compaction_batches(files, target_mb=64.0, min_small_file_mb=32.0)
+      assert res["files_to_compact"] == 4
+      assert res["files_skipped"] == 0
+      assert len(res["batches"]) == 2
+      assert res["batches"][0]["total_mb"] == 58.0
+      assert res["batches"][1]["total_mb"] == 49.0
+explanation: First-Fit Decreasing compaction per partition consolidates fragmented small Parquet objects toward target file sizes while skipping already-healthy files and single-file rewrites.
+---
+
+Implement `plan_compaction_batches(files: list[dict[str, object]], target_mb: float = 128.0, min_small_file_mb: float = 32.0) -> dict[str, object]`.
+
+Requirements:
+
+- Validate `0 < min_small_file_mb <= target_mb` and positive `size_mb` for every file (`ValueError` otherwise).
+- Consider only files with `size_mb < min_small_file_mb` as compaction candidates, grouped by `partition` (sorted ascending).
+- Within each partition, sort candidates by `(-size_mb, path)` and pack via First-Fit Decreasing against `target_mb`.
+- Emit only batches containing at least 2 files (skipping singleton bins and healthy files), returning `{"batches": list[dict], "files_to_compact": int, "files_skipped": int}`.

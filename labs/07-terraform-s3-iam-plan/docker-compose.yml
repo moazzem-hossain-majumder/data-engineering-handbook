@@ -1,0 +1,8 @@
+services:
+  tf:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    working_dir: /lab
+    volumes:
+      - ./:/lab

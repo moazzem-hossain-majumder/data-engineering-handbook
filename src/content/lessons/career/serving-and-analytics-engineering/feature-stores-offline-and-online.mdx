@@ -1,0 +1,355 @@
+---
+title: Feature Stores Offline and Online
+description: Eliminate training-serving skew and point-in-time data leakage using dual-store feature architectures, ASOF joins, and online key-value serving parity.
+track: career
+module: serving-and-analytics-engineering
+moduleNumber: 18
+order: 4
+difficulty: advanced
+estimatedMinutes: 30
+prerequisites:
+  - semantic-layers-and-governed-metrics
+  - window-functions-and-ranking
+tags:
+  - feature-store
+  - point-in-time
+  - asof-join
+  - online-serving
+  - mlops
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+A ride-hailing ML team trains a fare surge predictor that achieves 96% offline validation accuracy in notebooks. One week after deploying to production, live model predictions collapse to random noise. Investigation uncovers two classic ML data failures: **point-in-time leakage** (training joined morning taxi pickups with afternoon daily weather summaries that were not yet available at pickup time) and **training-serving skew** (training computed 30-day rolling counts in SQL while production Java microservices coded a slightly different window boundary). A **feature store** resolves both failures by unifying feature definitions across **offline** historical training tables and **online** low-latency lookup stores.
+
+## Core idea
+
+A **feature store** (such as Feast, Tecton, or Databricks Feature Engineering) is a dual-storage serving layer built around **feature views** keyed by an **entity** (`driver_id`, `customer_id`, `city`) and an **event timestamp** (`event_ts`).
+
+1. **Offline Store (Columnar History for Training & Batch Scoring):**
+   Backed by Parquet, Iceberg, Delta Lake, or a cloud warehouse. Stores the full append-only time series of feature values so data scientists can reconstruct exact historical feature vectors at any past timestamp via **point-in-time joins (`ASOF JOIN`)**.
+2. **Online Store (Key-Value Store for Real-Time Inference):**
+   Backed by Redis, DynamoDB, or Cassandra. Stores _only the latest value_ per `(entity_key, feature_view)` for sub-10ms point lookups (`O(1)` key fetch) when an API scores a live request.
+3. **Point-in-Time Correctness (`ASOF JOIN`):**
+   Suppose an entity label event occurs at `tx.pickup_at`, and weather or aggregate features update at `wx.available_at`. A naive `DATE(pickup_at) = obs_date` join leaks future daytime peaks into `02:00 AM` pickups! Point-in-time retrieval enforces `tx.pickup_at >= wx.available_at` and picks the _most recent_ feature row preceding the label timestamp (optionally bounded by a TTL freshness window so stale features from six months ago are rejected).
+4. **Offline-Online Parity (Materialization & Streaming Dual-Write):**
+   Batch features computed in SQL/Spark materialize incrementally into both the offline lakehouse and the online key-value store, while streaming features (e.g., 5-minute rolling ride counts from Kafka/Flink) dual-write to both sinks from a single codebase so feature logic never diverges.
+
+```mermaid
+flowchart LR
+  Raw["Event Streams & Warehouse Silver Tables"] --> Transform["Single Feature Definition (SQL / Python)"]
+  Transform -->|"Append Historical Snapshots"| Offline["Offline Store (Iceberg / Parquet)"]
+  Transform -->|"Upsert Latest Value per Key"| Online["Online Store (Redis / DynamoDB)"]
+  Offline -->|"ASOF Point-in-Time Join"| Train["Model Training Dataset (Zero Leakage)"]
+  Online -->|"Sub-10ms Key Lookup"| Infer["Real-Time Inference API"]
+```
+
+## Worked example
+
+First, construct a leakage-free point-in-time feature dataset in DuckDB using `ASOF JOIN` between `nyc_yellow_taxi` and `open_meteo_weather`. Notice that daily New York weather summaries become available at `06:00:00` (`CAST(obs_date AS TIMESTAMP) + INTERVAL '6 hours'`), so trips occurring between `00:00` and `05:59` accurately bind to the _previous_ day's observation:
+
+```sql
+WITH tx AS (
+  SELECT
+    'New York' AS city,
+    pickup_at,
+    payment_type,
+    fare_amount,
+    tip_amount,
+    total_amount
+  FROM nyc_yellow_taxi
+  WHERE fare_amount > 0
+    AND payment_type IN (1, 2)
+    AND pickup_at >= TIMESTAMP '2024-01-01 06:00:00'
+),
+wx AS (
+  SELECT
+    city,
+    CAST(obs_date AS TIMESTAMP) + INTERVAL '6 hours' AS available_at,
+    temp_max_c,
+    precip_mm
+  FROM open_meteo_weather
+  WHERE city = 'New York'
+),
+pit AS (
+  SELECT
+    tx.payment_type,
+    tx.fare_amount,
+    tx.tip_amount,
+    tx.total_amount,
+    wx.temp_max_c,
+    wx.precip_mm
+  FROM tx
+  ASOF JOIN wx
+    ON tx.city = wx.city
+    AND tx.pickup_at >= wx.available_at
+)
+SELECT
+  CASE
+    WHEN temp_max_c < 0 THEN '01_freezing'
+    WHEN temp_max_c < 10 THEN '02_cold'
+    ELSE '03_mild'
+  END AS temp_band,
+  CASE
+    WHEN precip_mm > 0 THEN 'wet'
+    ELSE 'dry'
+  END AS precip_regime,
+  payment_type,
+  COUNT(*) AS trip_count,
+  ROUND(AVG(fare_amount), 2) AS avg_fare,
+  ROUND(AVG(tip_amount), 2) AS avg_tip,
+  ROUND(AVG(total_amount), 2) AS avg_total
+FROM pit
+GROUP BY temp_band, precip_regime, payment_type
+ORDER BY temp_band ASC, precip_regime ASC, payment_type ASC;
+```
+
+DuckDB output:
+
+```text
+temp_band   | precip_regime | payment_type | trip_count | avg_fare | avg_tip | avg_total
+------------+---------------+--------------+------------+----------+---------+----------
+01_freezing | dry           |            1 |       3666 |    18.73 |    4.21 |     28.25
+01_freezing | dry           |            2 |        736 |    17.39 |    0.00 |     22.22
+01_freezing | wet           |            1 |       2123 |    18.00 |    4.23 |     27.85
+01_freezing | wet           |            2 |        349 |    20.81 |    0.00 |     26.48
+02_cold     | dry           |            1 |      10841 |    19.37 |    4.30 |     29.38
+02_cold     | dry           |            2 |       2290 |    18.23 |    0.00 |     23.40
+...
+03_mild     | wet           |            2 |        724 |    18.86 |    0.00 |     24.05
+```
+
+Because `ASOF JOIN` matches each trip only against weather records where `tx.pickup_at >= wx.available_at`, no early-morning pickup leaks future daytime temperature or rainfall measurements.
+
+Second, simulate an **offline-to-online materialization and parity validator** in Python using `open_meteo_weather.parquet` via `DATA_DIR`. We build an offline point-in-time lookup function (with a 48-hour TTL check) alongside an online latest-state Redis-style dictionary and verify that online serving matches offline retrieval at the latest feature timestamp:
+
+```python
+import bisect
+import os
+from datetime import datetime, timedelta
+from pathlib import Path
+import duckdb
+
+data_dir = Path(os.environ.get("DATA_DIR", "public/data"))
+con = duckdb.connect()
+wx_path = (data_dir / "open_meteo_weather.parquet").as_posix()
+
+rows = con.execute(
+    f"""
+    SELECT
+      city,
+      CAST(obs_date AS TIMESTAMP) + INTERVAL '6 hours' AS available_at,
+      temp_max_c,
+      precip_mm
+    FROM read_parquet('{wx_path}')
+    WHERE city = 'New York'
+    ORDER BY available_at ASC
+    """
+).fetchall()
+
+offline_ts = [r[1] for r in rows]
+offline_vals = [{"temp_max_c": r[2], "precip_mm": r[3]} for r in rows]
+
+# Online store keeps only the latest snapshot per entity key
+online_store = {"New York": {"available_at": rows[-1][1], "temp_max_c": rows[-1][2], "precip_mm": rows[-1][3]}}
+
+
+def offline_asof_lookup(query_ts: datetime, ttl_hours: int = 48) -> dict | None:
+    idx = bisect.bisect_right(offline_ts, query_ts) - 1
+    if idx < 0:
+        return None
+    if (query_ts - offline_ts[idx]) > timedelta(hours=ttl_hours):
+        return None
+    return {"available_at": offline_ts[idx], **offline_vals[idx]}
+
+
+morning_trip = datetime(2024, 1, 10, 4, 30, 0)
+latest_trip = rows[-1][1] + timedelta(minutes=15)
+
+pit_morning = offline_asof_lookup(morning_trip)
+pit_latest = offline_asof_lookup(latest_trip)
+online_latest = online_store["New York"]
+
+print("04:30 AM lookup matched prior-day feature:", pit_morning)
+print("Offline-Online parity at latest timestamp:", pit_latest == online_latest)
+```
+
+Python output:
+
+```text
+04:30 AM lookup matched prior-day feature: {'available_at': datetime.datetime(2024, 1, 9, 6, 0), 'temp_max_c': 10.3, 'precip_mm': 9.8}
+Offline-Online parity at latest timestamp: True
+```
+
+Notice how `04:30 AM` on `2024-01-10` resolved cleanly to the `2024-01-09 06:00` feature snapshot rather than leaking `2024-01-10` data, and offline/online snapshots match identically at the latest timestamp.
+
+## Common mistakes
+
+- **Joining training labels to feature tables on calendar date (`DATE(pickup_at) = obs_date`):** Symptom: offline AUC looks artificially strong because `01:00 AM` predictions peek at `11:00 PM` daily aggregates, then production accuracy collapses. Fix: attach explicit `available_at` timestamps to every feature snapshot and join with `ASOF JOIN` (`label_ts >= feature_available_at`).
+- **Including the target day inside trailing rolling window features:** Symptom: a 30-day rolling seismic risk feature uses `BETWEEN 30 PRECEDING AND CURRENT ROW`, leaking today's target event into today's prediction features. Fix: exclude the target boundary explicitly (`RANGE BETWEEN INTERVAL '30 days' PRECEDING AND INTERVAL '1 day' PRECEDING`).
+- **Maintaining separate SQL training code and Python/Java production feature code:** Symptom: subtle rounding, timezone, or null-handling differences cause silent training-serving skew. Fix: materialize batch features from one shared transform into both offline and online stores, or run continuous parity checks logging online feature vectors back to the offline store.
+- **Omitting feature TTL expiration on the online store:** Symptom: a stalled pipeline leaves a 3-week-old feature value cached in Redis, which the model treats as fresh. Fix: store `feature_updated_at` alongside values and apply explicit TTLs or fallback defaults when age exceeds the SLA.
+
+## Practice
+
+Build point-in-time feature pipelines in SQL and Python and design a dual offline/online schema:
+
+- <a href={withBase('/problems/sql-146-point-in-time-feature-asof-weather-taxi/')}>Point-in-Time ASOF Feature Join for Weather and Taxi Trips</a>: join `nyc_yellow_taxi` and `open_meteo_weather`
+  without future leakage.
+- <a href={withBase('/problems/sql-149-feature-store-rolling-30d-quake-risk/')}>Feature Store Trailing 30-Day Seismic Risk Features</a>: compute leakage-free 30-day rolling earthquake risk metrics
+  over `usgs_earthquakes`.
+- <a href={withBase('/problems/py-66-point-in-time-feature-lookup/')}>Point-in-Time Feature Lookup in Python</a>: resolve entity feature vectors as of arbitrary event timestamps with TTL bounds.
+- <a href={withBase('/problems/mod-20-offline-online-feature-store-schema/')}>Offline and Online Feature Store Schema Design</a>: model entity keys, historical offline snapshots, and low-latency
+  online tables.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="serving-feature-stores"
+  questions={[
+    {
+      id: 'q1-pit-leakage',
+      prompt:
+        'A taxi trip occurs at 2024-01-10 03:15:00, and daily weather metrics for 2024-01-10 are published at 2024-01-10 06:00:00. Which weather feature row must a leakage-free ASOF JOIN attach?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'The 2024-01-10 06:00:00 row because the calendar dates match.',
+          explanation: 'Attaching 06:00 weather to a 03:15 trip leaks future data that did not exist at inference time.',
+        },
+        {
+          label: 'B',
+          text: 'The latest row published at or before 2024-01-10 03:15:00 (the 2024-01-09 06:00:00 observation).',
+          explanation: 'ASOF JOIN selects the most recent feature snapshot where pickup_at >= available_at.',
+        },
+        {
+          label: 'C',
+          text: 'The average of January 2024 weather across all days.',
+          explanation: 'Monthly averages also leak future days into early-month predictions.',
+        },
+        {
+          label: 'D',
+          text: 'NULL for all trips before noon.',
+          explanation: 'Prior valid snapshots remain valid until superseded by a newer observation within TTL.',
+        },
+      ],
+    },
+    {
+      id: 'q2-skew',
+      prompt: 'What is training-serving skew in ML data pipelines?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'A mismatch between how features are computed for offline historical training vs online production inference.',
+          explanation: 'Separate SQL and microservice implementations often diverge on null handling, window edges, or timezones.',
+        },
+        {
+          label: 'B',
+          text: 'Uneven Parquet file sizes caused by hot partition keys.',
+          explanation: 'That is storage/shuffle data skew, not ML training-serving skew.',
+        },
+        {
+          label: 'C',
+          text: 'Choosing Zstandard over Snappy compression.',
+          explanation: 'Compression codecs do not alter feature values.',
+        },
+        {
+          label: 'D',
+          text: 'Increasing Redis memory capacity for online lookups.',
+          explanation: 'Scaling cache capacity preserves feature parity.',
+        },
+      ],
+    },
+    {
+      id: 'q3-online-vs-offline',
+      prompt: 'How do the storage requirements of an offline feature store differ from an online feature store?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'The online store holds 10 years of history while the offline store holds only the last hour.',
+          explanation: 'The roles are reversed: offline stores deep history, online stores current state.',
+        },
+        {
+          label: 'B',
+          text: 'Both stores must run on a single PostgreSQL instance.',
+          explanation: 'Offline stores use columnar lakehouse/warehouse engines while online stores use low-latency KV databases.',
+        },
+        {
+          label: 'C',
+          text: 'The offline store retains full timestamped history for bulk point-in-time training scans; the online store keeps only the latest feature values per entity key for sub-10ms O(1) lookups.',
+          explanation: 'Separating historical scan workloads from real-time point lookups optimizes cost and latency.',
+        },
+        {
+          label: 'D',
+          text: 'Online stores never store entity keys.',
+          explanation: 'Entity keys are the primary lookup keys in Redis or DynamoDB.',
+        },
+      ],
+    },
+    {
+      id: 'q4-rolling-window',
+      prompt: 'When building a trailing 30-day feature in SQL over daily aggregates ordered by event_date, which window frame avoids same-day leakage?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING',
+          explanation: 'Includes all future days in every row.',
+        },
+        {
+          label: 'B',
+          text: 'RANGE BETWEEN INTERVAL 30 DAYS PRECEDING AND CURRENT ROW',
+          explanation: 'Includes the target day itself, leaking same-day outcomes.',
+        },
+        {
+          label: 'C',
+          text: 'ROWS BETWEEN 30 FOLLOWING AND 1 FOLLOWING',
+          explanation: 'Looks exclusively into the future.',
+        },
+        {
+          label: 'D',
+          text: 'RANGE BETWEEN INTERVAL 30 DAYS PRECEDING AND INTERVAL 1 DAY PRECEDING',
+          explanation: 'Strictly excludes the target day while capturing the trailing 30-day window.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (ASOF JOIN binds to latest snapshot at or before event timestamp), 2-A (training-serving skew is offline vs online
+    logic divergence), 3-C (offline stores full history, online stores latest state for O(1) lookups), 4-D (exclude CURRENT ROW via 1 DAY PRECEDING).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Feast: Point-in-Time Joins & Offline/Online Architecture',
+      url: 'https://docs.feast.dev/getting-started/concepts/point-in-time-joins',
+      note: 'Open-source feature store documentation explaining entity keys, feature views, and materialization.',
+    },
+    {
+      title: 'DuckDB ASOF JOIN Documentation',
+      url: 'https://duckdb.org/docs/sql/query_syntax/from.html#as-of-joins',
+      note: 'Syntax and performance characteristics of native temporal ASOF joins in DuckDB.',
+    },
+    {
+      title: 'Chip Huyen: Feature Engineering and Feature Stores',
+      url: 'https://huyenchip.com/2022/01/02/real-time-machine-learning-challenges-and-solutions.html',
+      note: 'Production breakdown of streaming features, data leakage, and online-offline consistency.',
+    },
+  ]}
+/>

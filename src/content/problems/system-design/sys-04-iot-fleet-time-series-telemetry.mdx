@@ -1,0 +1,59 @@
+---
+id: sys-04-iot-fleet-time-series-telemetry
+title: Industrial IoT Fleet Time-Series Telemetry and Anomaly Pipeline
+type: system-design
+difficulty: advanced
+module: data-engineering-system-design
+tags:
+  - iot
+  - time-series
+  - mqtt
+  - edge-buffering
+  - anomaly-detection
+prompt: 'Design an IoT telemetry platform ingesting sensor readings from 500,000 connected commercial vehicles/machines at 1 Hz (500,000 messages/sec, 300 bytes/message) with intermittent cellular connectivity, delivering predictive maintenance alerts under 15 seconds and storing 5 years of compressed time-series history.'
+starterCode: |
+  1. Back-of-envelope sizing (messages/sec, bytes/day, 5-year compressed storage):
+     - ...
+  2. MQTT edge ingestion, offline buffering & out-of-order handling:
+     - ...
+  3. Streaming anomaly detection & hot time-series store:
+     - ...
+  4. Cold Parquet lakehouse downsampling, replay & cost controls:
+     - ...
+hints:
+  - '500k msg/sec * 300 B = 150 MB/sec raw (~12.96 TB/day); time-series columnar encoding (Gorilla/Delta + ZSTD) on sorted (device_id, ts) achieves 8x-12x compression (~1.2 TB/day).'
+  - 'Edge gateways buffer readings locally in ring-buffer SQLite/RocksDB when cellular drops, uploading compressed batches upon reconnect; separate real-time alerting watermarks from historical backfill paths.'
+  - 'Downsample 1 Hz raw metrics into 1-minute and 1-hour min/max/avg/p95 rollups after 90 days so 5-year fleet trend dashboards stay sub-second without scanning petabytes.'
+solution: |
+  1. Back-of-Envelope Sizing:
+     - Sustained Rate: 500,000 devices * 1 Hz = 500,000 sensor payloads/sec; 300 B Protobuf/CBOR payload = 150 MB/sec (~12.96 TB/day raw).
+     - Reconnect Burst: After regional cell outages, buffered uploads spike to 3x = 1.5M msg/sec (450 MB/sec) for 15 minutes.
+     - Storage (5 years): With Delta-of-Delta + ZSTD compression sorted by `(device_id, sensor_ts)`, compression is ~10x -> ~1.3 TB/day. Keeping 90 days at 1 Hz (~117 TB) plus 5 years of 1-minute rollups (~2.2% size = ~39 TB) keeps total 5-year footprint under ~160 TB instead of 2.3 PB.
+     - Kafka Sizing: 160 partitions in `iot.telemetry.raw.v1` keyed by `device_id` (3-day retention = ~39 TB across 20 brokers with NVMe/tiered storage, or 24h local + S3 tiered Kafka).
+
+  2. Edge Buffering & MQTT Ingestion:
+     - Vehicles run lightweight edge agents publishing compressed Protobuf frames over TLS MQTT (QoS 1) to an EMQX/HiveMQ cluster autoscaled behind NLB.
+     - During dead zones, the edge agent writes to an on-device 4 GB SQLite ring buffer and replays chronologically upon reconnect with `is_backfill=true` tagged in the header.
+     - MQTT bridge forwards live streams to `iot.telemetry.raw.v1` and routes `is_backfill=true` messages (>5 minutes old) to a separate `iot.telemetry.backfill.v1` topic so burst replays never starve live alerting.
+
+  3. Real-Time Anomaly Detection & Hot Serving (<15s SLA):
+     - Apache Flink consumes `iot.telemetry.raw.v1` keyed by `device_id`, maintains a 5-minute sliding baseline in RocksDB (~500 MB per 500k devices = ~250 GB total state across 40 task managers), and evaluates rolling z-scores and threshold rules (e.g., coolant temp >105C for 30s) in <4s p99.
+     - Alerts emit to PagerDuty/fleet dispatch webhooks; recent 14-day telemetry streams into TimescaleDB/ClickHouse (partitioned by day, sorted by `(fleet_id, device_id, sensor_ts)`) for live diagnostics.
+
+  4. Cold Lakehouse Downsampling & Cost Controls:
+     - Spark/Flink writes 1 Hz raw readings to Iceberg S3 partitioned by `(day(sensor_ts), bucket(64, device_id))` sorted by `(device_id, sensor_ts)` to maximize delta compression.
+     - Daily Spark compaction generates 1-minute and 1-hour rollup Iceberg tables (`min, max, sum, count, t-digest`), and Iceberg retention drops 1 Hz raw files after 90 days (moving raw cold archives only for safety-incident vehicles to Glacier Deep Archive), saving >85% on 5-year S3 costs.
+tradeoffs:
+  - 'Splitting delayed reconnect replays onto a dedicated backfill Kafka topic prevents post-outage upload storms from inflating live alerting p99 latency, at the cost of operating two downstream ingestion paths.'
+  - 'Sorting Parquet files by (device_id, sensor_ts) yields ~10x Gorilla/delta compression versus arrival-time sorting, requiring buffered 10-minute Flink writers or hourly compaction.'
+  - 'Expiring 1 Hz raw telemetry after 90 days while retaining 1-minute rollups for 5 years cuts storage costs by ~85%, trading sub-second granularity on multi-year queries unless an anomaly window is flagged for raw preservation.'
+explanation: 'High-frequency IoT fleets combine extreme write volume with frequent offline reconnect bursts. Separating live alerts from buffered backfill topics, sorting Parquet by device_id and timestamp for 10x time-series compression, and downsampling after 90 days keeps both p99 alert latency and 5-year storage bills under tight control.'
+---
+
+A logistics enterprise monitors 500,000 commercial trucks and industrial refrigeration units emitting telemetry payloads at 1 Hz (300 bytes/event). Vehicles frequently pass through cellular dead zones for 10-45 minutes and flush buffered readings upon reconnecting.
+
+Design an end-to-end IoT telemetry platform that:
+
+- Fires engine and thermal anomaly alerts within 15 seconds p99 for live connected units.
+- Absorbs 3x reconnect flush bursts without delaying live alerts.
+- Stores 5 years of fleet history at sustainable cloud storage cost.

@@ -1,0 +1,64 @@
+---
+title: 'Lab 07: Terraform S3 Data Lake and IAM Plan'
+labNumber: 7
+module: infrastructure-and-cloud
+difficulty: intermediate
+estimatedMinutes: 40
+prerequisites:
+  - docker-and-compose-for-data-stacks
+  - terraform-iac-for-buckets-and-iam
+  - cloud-object-storage-internals
+folder: labs/07-terraform-s3-iam-plan
+stack:
+  - Terraform 1.9
+  - AWS Provider 5.x (Plan-Only)
+  - S3 & KMS
+  - IAM Least Privilege
+  - pytest
+summary: Declare an encrypted, versioned S3 lakehouse bucket with lifecycle tiering, public access block, and least-privilege IAM role, verified completely offline via Terraform plan JSON.
+lastReviewed: '2026-12-02'
+---
+
+## Goal
+
+Write production-ready Terraform Infrastructure-as-Code that provisions a hardened S3 data lake bucket and scoped ingestion IAM role, then inspect the resulting plan JSON locally without cloud credentials or live AWS calls.
+
+## Architecture Overview
+
+1. `aws_kms_key.lake_cmk` defines a customer-managed KMS key with annual key rotation enabled.
+2. `aws_s3_bucket.data_lake` pairs bucket versioning, `aws:kms` default server-side encryption with bucket keys, full public access blocking, and lifecycle rules transitioning `raw/` objects to `STANDARD_IA` at 30 days and `GLACIER_IR` at 90 days while aborting stale multipart uploads after 7 days.
+3. `aws_iam_role.lake_ingestor` attaches a least-privilege `aws_iam_policy` restricted strictly to `raw/*` and `staging/*` prefixes and the specific KMS key ARN.
+
+## Workspace Layout
+
+```text
+labs/07-terraform-s3-iam-plan/
+  README.md
+  Dockerfile
+  docker-compose.yml
+  starter/
+    main.tf
+  solution/
+    providers.tf
+    variables.tf
+    main.tf
+    outputs.tf
+  tests/
+    test_terraform_plan.py
+```
+
+## Quick Start Commands
+
+Build the offline-cached Terraform container, verify `terraform fmt -check`, `terraform validate`, and `terraform plan` JSON assertions, then tear down cleanly:
+
+```bash
+cd labs/07-terraform-s3-iam-plan
+docker compose run --rm tf pytest -q tests/test_terraform_plan.py
+docker compose down -v
+```
+
+## Acceptance Criteria
+
+- `terraform fmt -check -recursive` passes cleanly on `solution/`.
+- `terraform validate` and `terraform plan` execute cleanly without cloud credentials or network calls.
+- Public access blocks (`block_public_acls`, `block_public_policy`, `ignore_public_acls`, `restrict_public_buckets`) are all `true`, bucket versioning is `Enabled`, and IAM statements reject wildcard `s3:*` or `Resource = "*"`.

@@ -1,0 +1,116 @@
+---
+id: sql-155-interview-date-spine-gap-fill-weather
+title: Calendar Spine Gap-Fill and Forward-Fill Heavy Rain
+type: sql
+difficulty: intermediate
+module: interview-prep
+tags:
+  - interview-prep
+  - date-spine
+  - gap-fill
+  - weather
+datasets:
+  - open_meteo_weather
+prompt: "Demonstrate calendar spine gap-filling and forward-filling over sparse event logs from open_meteo_weather. Generate a 31-day January 2024 calendar spine (GENERATE_SERIES(DATE '2024-01-01', DATE '2024-01-31', INTERVAL '1 day')) and filter open_meteo_weather to London heavy-rain events (WHERE city = 'London' AND obs_date BETWEEN DATE '2024-01-01' AND DATE '2024-01-31' AND precip_mm >= 5.0). LEFT JOIN heavy-rain events onto the calendar spine, zero-fill missing precipitation as heavy_rain_mm = COALESCE(r.precip_mm, 0.0), forward-fill the most recent heavy-rain date using LAST_VALUE(r.obs_date IGNORE NULLS) OVER (ORDER BY s.spine_date ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS last_heavy_rain_date, and compute days_since_heavy_rain = DATE_DIFF('day', last_heavy_rain_date, s.spine_date). Return spine_date, is_heavy_rain (r.obs_date IS NOT NULL), heavy_rain_mm, last_heavy_rain_date, and days_since_heavy_rain, ordered by spine_date ASC."
+starterCode: |
+  WITH date_spine AS (
+    SELECT CAST(gs AS DATE) AS spine_date
+    FROM GENERATE_SERIES(DATE '2024-01-01', DATE '2024-01-31', INTERVAL '1 day') AS t(gs)
+  ),
+  heavy_rain AS (
+    SELECT obs_date, precip_mm
+    FROM open_meteo_weather
+    WHERE city = 'London'
+      AND obs_date BETWEEN DATE '2024-01-01' AND DATE '2024-01-31'
+      AND precip_mm >= 5.0
+  )
+  SELECT
+    s.spine_date,
+    r.obs_date IS NOT NULL AS is_heavy_rain,
+    COALESCE(r.precip_mm, 0.0) AS heavy_rain_mm
+  FROM date_spine s
+  LEFT JOIN heavy_rain r
+    ON s.spine_date = r.obs_date
+  -- Forward-fill last_heavy_rain_date with LAST_VALUE(... IGNORE NULLS) and compute days_since_heavy_rain
+  ORDER BY s.spine_date ASC;
+hints:
+  - 'Use LAST_VALUE(r.obs_date IGNORE NULLS) OVER (ORDER BY s.spine_date ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) inside a CTE to forward-fill last_heavy_rain_date.'
+  - "Calculate days_since_heavy_rain in the outer SELECT via DATE_DIFF('day', last_heavy_rain_date, spine_date)."
+  - 'Order by spine_date ASC.'
+expectedQuery: |
+  WITH date_spine AS (
+    SELECT CAST(gs AS DATE) AS spine_date
+    FROM GENERATE_SERIES(DATE '2024-01-01', DATE '2024-01-31', INTERVAL '1 day') AS t(gs)
+  ),
+  heavy_rain AS (
+    SELECT obs_date, precip_mm
+    FROM open_meteo_weather
+    WHERE city = 'London'
+      AND obs_date BETWEEN DATE '2024-01-01' AND DATE '2024-01-31'
+      AND precip_mm >= 5.0
+  ),
+  filled AS (
+    SELECT
+      s.spine_date,
+      r.obs_date IS NOT NULL AS is_heavy_rain,
+      COALESCE(r.precip_mm, 0.0) AS heavy_rain_mm,
+      LAST_VALUE(r.obs_date IGNORE NULLS) OVER (
+        ORDER BY s.spine_date ASC
+        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+      ) AS last_heavy_rain_date
+    FROM date_spine s
+    LEFT JOIN heavy_rain r
+      ON s.spine_date = r.obs_date
+  )
+  SELECT
+    spine_date,
+    is_heavy_rain,
+    heavy_rain_mm,
+    last_heavy_rain_date,
+    DATE_DIFF('day', last_heavy_rain_date, spine_date) AS days_since_heavy_rain
+  FROM filled
+  ORDER BY spine_date ASC;
+orderByMatters: true
+solution: |
+  WITH date_spine AS (
+    SELECT CAST(gs AS DATE) AS spine_date
+    FROM GENERATE_SERIES(DATE '2024-01-01', DATE '2024-01-31', INTERVAL '1 day') AS t(gs)
+  ),
+  heavy_rain AS (
+    SELECT obs_date, precip_mm
+    FROM open_meteo_weather
+    WHERE city = 'London'
+      AND obs_date BETWEEN DATE '2024-01-01' AND DATE '2024-01-31'
+      AND precip_mm >= 5.0
+  ),
+  filled AS (
+    SELECT
+      s.spine_date,
+      r.obs_date IS NOT NULL AS is_heavy_rain,
+      COALESCE(r.precip_mm, 0.0) AS heavy_rain_mm,
+      LAST_VALUE(r.obs_date IGNORE NULLS) OVER (
+        ORDER BY s.spine_date ASC
+        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+      ) AS last_heavy_rain_date
+    FROM date_spine s
+    LEFT JOIN heavy_rain r
+      ON s.spine_date = r.obs_date
+  )
+  SELECT
+    spine_date,
+    is_heavy_rain,
+    heavy_rain_mm,
+    last_heavy_rain_date,
+    DATE_DIFF('day', last_heavy_rain_date, spine_date) AS days_since_heavy_rain
+  FROM filled
+  ORDER BY spine_date ASC;
+explanation: Combining GENERATE_SERIES gap-filling with LAST_VALUE(... IGNORE NULLS) forward-filling reconstructs dense daily time series and tracks dry spells from sparse event streams.
+---
+
+Sparse event logs record rows only when threshold events happen. Analytics and ML pipelines rebuild continuous daily tables using **calendar spines** (`GENERATE_SERIES`) plus **Last-Observation-Carried-Forward** (`LAST_VALUE(... IGNORE NULLS)`).
+
+1. Generate all 31 dates from `2024-01-01` to `2024-01-31`.
+2. `LEFT JOIN` London heavy-rain days (`precip_mm >= 5.0`) from `open_meteo_weather`.
+3. Zero-fill `heavy_rain_mm = COALESCE(r.precip_mm, 0.0)`, forward-fill `last_heavy_rain_date`, and compute `days_since_heavy_rain`.
+
+Order by `spine_date ASC`.

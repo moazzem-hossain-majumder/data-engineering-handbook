@@ -1,0 +1,318 @@
+---
+title: Embeddings and Vector Pipelines
+description: Design incremental document chunking, content-hash deduplication, embedding generation, and hybrid vector plus metadata indexing pipelines for RAG and semantic search.
+track: career
+module: serving-and-analytics-engineering
+moduleNumber: 18
+order: 5
+difficulty: advanced
+estimatedMinutes: 25
+prerequisites:
+  - feature-stores-offline-and-online
+  - batch-vs-incremental-loads
+tags:
+  - embeddings
+  - vector-search
+  - rag
+  - cosine-similarity
+  - pipelines
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Retrieval-Augmented Generation (RAG), semantic catalog search, and duplicate ticket clustering have turned unstructured text into a first-class data engineering workload. Yet many teams build vector pipelines as fragile one-off scripts: every night they re-embed all 5 million PDFs from scratch at huge GPU/API cost, forget to delete chunks belonging to expired documents, or embed raw text without metadata filters so a customer query retrieves another tenant's records. Treating embeddings as an **incremental, versioned data pipeline** cuts API spend by 90% and keeps search indexes accurate.
+
+## Core idea
+
+An **embeddings and vector pipeline** transforms mutable source records (docs, product catalogs, support threads) into immutable, searchable vector chunks stored alongside structured metadata:
+
+1. **Deterministic Chunking & Lineage IDs:**
+   Split long documents into bounded chunks (for example, 300 to 500 tokens with 10% to 15% overlap so sentences straddling boundaries remain searchable). Assign each chunk a deterministic ID (`doc_id#chunk_index`) and track `source_version` and `acl_tenant_id`.
+2. **Content-Hash Deduplication (Incremental Embedding):**
+   Calling an embedding model is the slowest, most expensive step. Compute `chunk_sha256 = sha256(embedding_model_version + normalized_text)` and store it in your Silver metadata table. On incremental runs, skip API calls whenever `chunk_sha256` already exists in the target vector index, re-embedding _only_ new or modified chunks (or when `embedding_model_version` upgrades).
+3. **L2 Normalization & Cosine Similarity:**
+   Vectors from embedding models are typically compared with **cosine similarity**: `(a . b) / (||a|| * ||b||)`. Pre-normalizing every stored vector to unit length (`||v|| = 1.0`) lets the vector index compute exact cosine similarity via a fast dot product (`a . b`).
+4. **Hybrid Indexing (Vector ANN + Metadata Pre/Post-Filtering):**
+   Approximate Nearest Neighbor (ANN) indexes such as **HNSW** (Hierarchical Navigable Small World graphs, fast in-memory recall) or **IVF-PQ** (quantized inverted lists, lower RAM footprint) retrieve Top-K candidates. Pairing vector search with structured metadata columns (`genre_name`, `tenant_id`, `updated_at`) supports **pre-filtering** or **filtered HNSW** so authorization and business rules apply before returning results.
+5. **Tombstones and Deletion Sync:**
+   When a source document is updated with fewer chunks or deleted under GDPR, delete orphaned `doc_id#chunk_index` vectors from the vector index rather than leaving ghost passages behind.
+
+```mermaid
+flowchart LR
+  Src["Source Records (Docs / Catalog / Tickets)"] --> Chunk["Chunker & Normalizer (300-500 Tokens)"]
+  Chunk --> Hash["SHA-256 Content Hash Check"]
+  Hash -->|"Unchanged Hash"| Skip["Skip Embedding Call"]
+  Hash -->|"New or Modified Chunk"| Embed["Embedding Worker (Batched + Normalized)"]
+  Embed --> Upsert["Upsert Vector + Metadata (HNSW / pgvector / Qdrant)"]
+  Src -->|"Deleted Source IDs"| Delete["Tombstone Vector Purge"]
+  Delete --> Upsert
+```
+
+## Worked example
+
+First, inspect and prepare structured text payloads with deterministic content hashes over `retail_tracks` in DuckDB, simulating how an incremental embedding pipeline detects which catalog entries actually need embedding computation:
+
+```sql
+SELECT
+  track_id,
+  genre_name,
+  track_name || ' | ' || artist_name || ' | ' || album_title || ' | ' || genre_name AS embed_text,
+  LEFT(sha256('v1-embed:' || track_name || '|' || artist_name || '|' || genre_name), 16) AS content_hash
+FROM retail_tracks
+WHERE genre_name IN ('Rock', 'Jazz', 'Blues')
+ORDER BY track_id ASC
+LIMIT 6;
+```
+
+DuckDB output:
+
+```text
+track_id | genre_name | embed_text                                                                              | content_hash
+---------+------------+-----------------------------------------------------------------------------------------+-----------------
+       1 | Rock       | For Those About To Rock (We Salute You) | AC/DC | For Those About To Rock We Salute You | Rock | c1837b0ce0374bdd
+       2 | Rock       | Balls to the Wall | Accept | Balls to the Wall | Rock                           | 1fc275d0dec692de
+       3 | Rock       | Fast As a Shark | Accept | Restless and Wild | Rock                             | 844aa7da2f18f6cf
+       4 | Rock       | Restless and Wild | Accept | Restless and Wild | Rock                           | 571e8d040318a689
+       5 | Rock       | Princess of the Dawn | Accept | Restless and Wild | Rock                        | e078a650cdacc23b
+       6 | Rock       | Put The Finger On You | AC/DC | For Those About To Rock We Salute You | Rock          | b4df18e0ae337192
+```
+
+Notice the `v1-embed:` prefix inside `sha256(...)`: bumping the prefix to `v2-embed:` automatically invalidates all hashes and triggers a clean backfill whenever you upgrade your embedding model.
+
+Second, build a self-contained Python semantic search pipeline over `retail_tracks.parquet` (via `DATA_DIR`) that generates deterministic normalized character-trigram embedding vectors, applies a metadata filter (`genre_name = 'Rock'`), and ranks Top-K results by cosine similarity:
+
+```python
+import math
+import os
+from collections import Counter
+from pathlib import Path
+import duckdb
+
+
+def embed_trigrams(text: str, dims: int = 64) -> list[float]:
+    clean = f" {text.lower()} "
+    vec = [0.0] * dims
+    for i in range(max(len(clean) - 2, 1)):
+        gram = clean[i : i + 3]
+        bucket = sum(ord(ch) * (idx + 1) for idx, ch in enumerate(gram)) % dims
+        vec[bucket] += 1.0
+    norm = math.sqrt(sum(v * v for v in vec))
+    return [v / norm for v in vec] if norm > 0 else vec
+
+
+def cosine_sim(a: list[float], b: list[float]) -> float:
+    return sum(x * y for x, y in zip(a, b))
+
+
+data_dir = Path(os.environ.get("DATA_DIR", "public/data"))
+con = duckdb.connect()
+tracks_path = (data_dir / "retail_tracks.parquet").as_posix()
+
+rows = con.execute(
+    f"""
+    SELECT track_id, track_name, artist_name, genre_name
+    FROM read_parquet('{tracks_path}')
+    WHERE genre_name IN ('Rock', 'Jazz')
+    ORDER BY track_id ASC
+    """
+).fetchall()
+
+index = [
+    {
+        "track_id": tid,
+        "title": f"{name} - {artist}",
+        "genre": genre,
+        "vec": embed_trigrams(f"{name} {artist} {genre}"),
+    }
+    for tid, name, artist, genre in rows
+]
+
+query_vec = embed_trigrams("thunder rock ac/dc salute")
+filtered = [item for item in index if item["genre"] == "Rock"]
+scored = sorted(
+    ((round(cosine_sim(query_vec, item["vec"]), 4), item["track_id"], item["title"]) for item in filtered),
+    reverse=True,
+)[:5]
+
+print("Indexed vectors:", len(index), "| Rock pre-filtered:", len(filtered))
+for rank, (score, tid, title) in enumerate(scored, start=1):
+    print(f"#{rank}: score={score:.4f} track_id={tid} ({title})")
+```
+
+Python output:
+
+```text
+Indexed vectors: 1427 | Rock pre-filtered: 1297
+#1: score=0.7119 track_id=2971 (Crumbs From Your Table - U2)
+#2: score=0.7034 track_id=1 (For Those About To Rock (We Salute You) - AC/DC)
+#3: score=0.6889 track_id=3036 (Dirty Day - U2)
+#4: score=0.6719 track_id=17 (Let There Be Rock - AC/DC)
+#5: score=0.6679 track_id=1161 (Don't Cry (Original) - Guns N' Roses)
+```
+
+Pre-filtering by `genre == "Rock"` shrinks the candidate set before scoring, and unit-normalized vectors allow cosine similarity to execute as a pure dot product. (In production, swap `embed_trigrams` with batched neural model inference and replace the linear scan with an HNSW index such as pgvector, Qdrant, or FAISS.)
+
+## Common mistakes
+
+- **Re-embedding the entire corpus on every nightly batch run:** Symptom: 99% of documents never changed since yesterday, yet embedding API bills and GPU hours grow linearly with total corpus size. Fix: persist `(chunk_id, content_hash, model_version)` and skip inference whenever the hash and model version match.
+- **Forgetting to include `model_version` in the vector index metadata and content hash:** Symptom: upgrading from a 384-dim model to a 1536-dim model mixes incompatible vector spaces in the same table or silently compares vectors from two different models. Fix: version vector collections (`idx_docs_v2`) or include `model_version` in the dedup hash and run a blue-green index backfill.
+- **Applying tenant or permission filters only after Top-K ANN retrieval (naive post-filtering):** Symptom: asking for `k=5` returns 5 global hits, post-filtering removes 4 belonging to other tenants, and the user sees only 1 result (or zero!). Fix: use vector databases with native **pre-filtering** or filtered HNSW traversal, and isolate strict multi-tenant partitions.
+- **Leaving stale chunk vectors behind when source documents shrink or delete:** Symptom: a deleted policy or shortened contract still surfaces in RAG citations weeks later. Fix: emit explicit `DELETE WHERE doc_id = ... AND chunk_index >= new_chunk_count` tombstones on every update and deletion event.
+
+## Practice
+
+Implement exact normalized vector cosine-similarity Top-K retrieval in Python:
+
+- <a href={withBase('/problems/py-65-vector-cosine-similarity-topk/')}>Vector Cosine Similarity Top-K Retrieval</a>: normalize embeddings, handle zero-norm edge cases, apply metadata filters, and
+  return deterministic Top-K matches.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="serving-vector-pipelines"
+  questions={[
+    {
+      id: 'q1-content-hash',
+      prompt: 'How does storing a SHA-256 content hash alongside embedding_model_version reduce pipeline cost and runtime?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'It compresses 1536-dimensional floats into 16 bytes for ANN search.',
+          explanation: 'Hashes are for equality checks, not semantic similarity search.',
+        },
+        {
+          label: 'B',
+          text: 'It lets incremental pipelines skip expensive embedding API calls for unchanged chunks while still triggering full re-embedding when the model version changes.',
+          explanation: 'Hashing model_version + chunk_text handles both incremental edits and model upgrades cleanly.',
+        },
+        {
+          label: 'C',
+          text: 'It eliminates the need to delete removed documents.',
+          explanation: 'Deletions still require tombstone tracking against source IDs.',
+        },
+        {
+          label: 'D',
+          text: 'It converts HNSW graphs into relational foreign keys.',
+          explanation: 'Content hashes do not change vector index structures.',
+        },
+      ],
+    },
+    {
+      id: 'q2-post-filter',
+      prompt: 'What failure occurs when a RAG pipeline fetches Top-5 ANN vector hits globally and filters out unauthorized tenant_id records afterward?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'All 5 global hits might belong to other tenants, leaving the caller with 0 results even though matching authorized documents exist.',
+          explanation: 'Strict metadata constraints like tenant_id or ACLs require pre-filtering or filtered index traversal.',
+        },
+        {
+          label: 'B',
+          text: 'Cosine similarity automatically turns negative.',
+          explanation: 'Filtering does not alter vector math.',
+        },
+        {
+          label: 'C',
+          text: 'Embedding dimensions double.',
+          explanation: 'Vector dimensionality is fixed by the model.',
+        },
+        {
+          label: 'D',
+          text: 'Chunk overlap increases to 100%.',
+          explanation: 'Chunk overlap is determined at ingestion, not query time.',
+        },
+      ],
+    },
+    {
+      id: 'q3-unit-norm',
+      prompt: 'Why do production vector pipelines L2-normalize embedding vectors before inserting them into a vector index?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'To remove stop words from JSON metadata.',
+          explanation: 'Normalization scales numeric vector magnitudes, not text strings.',
+        },
+        {
+          label: 'B',
+          text: 'To prevent floating-point numbers from containing decimals.',
+          explanation: 'Normalized unit vectors still consist of floating-point components.',
+        },
+        {
+          label: 'C',
+          text: 'When ||a|| = ||b|| = 1, cosine similarity equals the dot product (a . b), avoiding per-candidate norm divisions at query time.',
+          explanation: 'Pre-normalization turns cosine ranking into fast inner-product hardware instructions.',
+        },
+        {
+          label: 'D',
+          text: 'Because SQL forbids ORDER BY DESC on floats.',
+          explanation: 'SQL orders floats natively.',
+        },
+      ],
+    },
+    {
+      id: 'q4-orphaned-chunks',
+      prompt: 'A 10-page document originally split into 25 chunks is edited down to 12 chunks. What happens if the pipeline only runs UPSERT on the 12 new chunks?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Chunks 13 through 25 expire automatically after 1 minute.',
+          explanation: 'Vector stores retain upserted points indefinitely unless explicitly deleted or TTL-expired.',
+        },
+        {
+          label: 'B',
+          text: 'HNSW merges chunks 13 through 25 into chunk 1.',
+          explanation: 'Indexes store each chunk ID independently.',
+        },
+        {
+          label: 'C',
+          text: 'Cosine similarity ignores orphaned chunks automatically.',
+          explanation: 'Stale chunks remain active search candidates.',
+        },
+        {
+          label: 'D',
+          text: 'Stale chunks 13 through 25 remain searchable in the index as ghost citations unless explicitly deleted by doc_id.',
+          explanation: 'Always delete prior chunks for a modified doc_id (or chunk_index >= new_count) during updates.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (hash model_version + text for incremental skipping), 2-A (naive post-filtering starves Top-K results), 3-C (unit
+    normalization makes dot product equal cosine similarity), 4-D (delete trailing chunks when documents shrink).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Pinecone: Chunking Strategies for LLM & RAG Pipelines',
+      url: 'https://www.pinecone.io/learn/chunking-strategies/',
+      note: 'Practical guide to token window sizing, overlap ratios, and metadata preservation.',
+    },
+    {
+      title: 'pgvector: HNSW & IVFFlat Indexing Guide',
+      url: 'https://github.com/pgvector/pgvector#indexing',
+      note: 'Reference documentation on cosine distance, L2 normalization, and filtered vector queries in Postgres.',
+    },
+    {
+      title: 'Qdrant: Filtering & Hybrid Vector Search Internals',
+      url: 'https://qdrant.tech/documentation/concepts/filtering/',
+      note: 'Explanation of how filterable HNSW avoids Top-K starvation under strict metadata predicates.',
+    },
+  ]}
+/>

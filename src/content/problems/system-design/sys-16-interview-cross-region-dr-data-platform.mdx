@@ -1,0 +1,58 @@
+---
+id: sys-16-interview-cross-region-dr-data-platform
+title: Active-Passive Cross-Region Disaster Recovery for a Lakehouse Platform
+type: system-design
+difficulty: advanced
+module: interview-prep
+tags:
+  - interview-prep
+  - disaster-recovery
+  - multi-region
+  - iceberg
+  - rpo-rto
+prompt: 'Design an active-passive multi-region disaster recovery (DR) architecture for a business-critical data platform (500 TB Iceberg lakehouse, Kafka streaming, Airflow/Dagster orchestrator, and BI warehouse) targeting RPO <= 5 minutes and RTO <= 30 minutes during a full cloud region outage.'
+starterCode: |
+  1. Failure domains, RPO/RTO budget & data volume sizing:
+     - ...
+  2. Multi-region Kafka replication & offset translation:
+     - ...
+  3. Cross-region S3 Iceberg data + catalog metadata synchronization:
+     - ...
+  4. Automated failover runbook, split-brain prevention & failback:
+     - ...
+hints:
+  - 'Copying Iceberg Parquet files to Region B via S3 Cross-Region Replication (CRR) is NOT enough! Iceberg metadata JSON and manifest files hardcode absolute s3://region-a-bucket/... paths and catalog pointers.'
+  - 'To meet RPO <= 5 minutes, use S3 Replication Time Control (RTC, 15-minute SLA for 99.99% of objects, typically <60s) or dual-write raw Kafka events via MirrorMaker 2 / Cluster Linking plus Iceberg catalog metadata sync with relative paths or path-rewriting hooks.'
+  - 'Remember consumer offsets when failing over Kafka: Kafka consumer group offsets differ between Primary and DR clusters; replicate __consumer_offsets via MirrorMaker 2 offset-sync translation or track high-watermark event timestamps.'
+solution: |
+  1. RPO/RTO Targets & Volume Sizing:
+     - Platform Footprint: 500 TB Apache Iceberg tables on S3, 50 MB/sec sustained Kafka ingestion (~4.3 TB/day new data), 400 Airflow/Dagster pipelines, and BI query warehouse.
+     - Targets: RPO <= 5 minutes (maximum acceptable data loss if `us-east-1` vanishes), RTO <= 30 minutes (time to restore streaming ingestion, pipelines, and executive dashboards in `us-west-2`).
+
+  2. Streaming Replication & Offset Continuity (Kafka):
+     - Active Kafka in `us-east-1` replicates continuously to warm-standby Kafka in `us-west-2` via Confluent Cluster Linking (byte-for-byte offset preservation!) or MirrorMaker 2 (with `OffsetSyncs` topic translating consumer offsets every 10s).
+     - Edge collectors in `us-east-1` fail over via Route53 health checks (<60s DNS/Anycast switch) to `us-west-2` collectors; Flink jobs in `us-west-2` sit pre-deployed in standby and launch from replicated S3 Flink savepoints/checkpoints mapped to translated Kafka offsets within 3 minutes.
+
+  3. Lakehouse Storage & Catalog Metadata Sync (The Iceberg Trap):
+     - S3 Replication Time Control (RTC) replicates new Parquet objects from `s3://lakehouse-east` to `s3://lakehouse-west` (99.99% within minutes).
+     - Critical Iceberg Fix: Because Iceberg `metadata.json` and Avro manifests store absolute bucket URIs, either configure Iceberg `write.object-storage.enabled=true` + catalog-level location mapping (`s3://lakehouse-east` -> `s3://lakehouse-west` via custom FileIO / Polaris/Nessie federated mirror) OR replicate metadata snapshots through an Iceberg metadata-sync daemon every 60 seconds that rewrites URI prefixes cleanly into the `us-west-2` Glue/Polaris catalog.
+     - Orchestrator state DB (Postgres RDS/Aurora Global Database) replicates asynchronously to `us-west-2` with <2s lag so Airflow/Dagster knows exactly which daily partitions completed before the outage.
+
+  4. Failover Runbook, Split-Brain Guard & Failback:
+     - Split-Brain Prevention: Before promoting `us-west-2`, the failover automation fences `us-east-1` write credentials/IAM roles and forces read-only mode on any surviving `us-east-1` writers.
+     - Warm Standby Compute: Pre-provisioned minimal Kubernetes node pools and a paused/extra-small Snowflake/Trino warehouse auto-scale on promotion, hitting <30-minute RTO without burning 2x full production compute 24/7.
+     - Monthly Chaos Drills: Automated 1-hour game-day tests validate `us-west-2` Iceberg queries and Flink failover every month so RPO/RTO assumptions never rot.
+tradeoffs:
+  - 'Using byte-identical Kafka Cluster Linking (or MM2 offset translation) avoids reprocessing 7 days of Kafka data on failover, trading cross-region WAN egress charges (~0.02 USD/GB = ~2.6k USD/month at 50 MB/sec) for <5-minute RPO.'
+  - 'Running active-passive warm standby with auto-scaling Kubernetes/Snowflake compute saves ~75% of compute cost compared to full active-active dual processing, while keeping RTO within 15-25 minutes.'
+  - 'Automating Iceberg catalog URI translation between primary and DR S3 buckets adds operational complexity, but prevents unusable metadata pointers when S3 CRR finishes copying raw Parquet files.'
+explanation: 'Disaster recovery for a lakehouse fails most often on hidden metadata coupling: S3 replicates Parquet bytes while Iceberg manifests still point to the dead region, and Kafka consumer offsets do not match. Replicating Kafka offsets, Aurora orchestrator state, S3 RTC buckets, and Iceberg catalog metadata together makes a <5m RPO and <30m RTO repeatable under real outages.'
+---
+
+In a senior data platform interview, you are asked to design disaster recovery for a 500 TB Iceberg lakehouse, 50 MB/sec Kafka streaming backbone, orchestrator (Airflow/Dagster), and analytical warehouse currently running only in `us-east-1`.
+
+Design an active-passive multi-region DR architecture into `us-west-2` that:
+
+- Achieves `RPO <= 5 minutes` and `RTO <= 30 minutes` during a complete primary region outage.
+- Solves Iceberg absolute S3 URI metadata pitfalls and Kafka consumer offset mismatches.
+- Avoids paying 2x full-scale production compute costs while idle.

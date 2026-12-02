@@ -1,0 +1,80 @@
+---
+id: py-68-interview-merge-overlapping-backfill-windows
+title: Merge Overlapping and Adjacent Backfill Windows
+type: python
+difficulty: intermediate
+module: interview-prep
+tags:
+  - interview-prep
+  - intervals
+  - backfill
+  - orchestration
+prompt: Implement merge_backfill_windows(windows, max_gap_seconds=0) to coalesce overlapping, adjacent, or closely spaced half-open [start, end) backfill windows into minimal sorted ranges.
+starterCode: |
+  def merge_backfill_windows(
+      windows: list[tuple[int, int]],
+      max_gap_seconds: int = 0,
+  ) -> list[tuple[int, int]]:
+      # Validate start < end and max_gap_seconds >= 0, sort by (start, end), and merge when nxt_start <= cur_end + max_gap_seconds
+      raise NotImplementedError
+hints:
+  - 'Validate max_gap_seconds >= 0 and start < end for every (start, end) tuple, raising ValueError otherwise.'
+  - 'Sort windows by (start, end) ascending before scanning linearly.'
+  - 'Merge (ns, ne) into the last merged window (cs, ce) whenever ns <= ce + max_gap_seconds by updating ce = max(ce, ne).'
+solution: |
+  def merge_backfill_windows(
+      windows: list[tuple[int, int]],
+      max_gap_seconds: int = 0,
+  ) -> list[tuple[int, int]]:
+      if max_gap_seconds < 0:
+          raise ValueError(f"max_gap_seconds must be >= 0, got {max_gap_seconds}")
+      for start, end in windows:
+          if start >= end:
+              raise ValueError(f"Invalid half-open interval ({start}, {end}): require start < end")
+
+      if not windows:
+          return []
+
+      ordered = sorted(windows, key=lambda w: (w[0], w[1]))
+      merged: list[tuple[int, int]] = [ordered[0]]
+
+      for start, end in ordered[1:]:
+          prev_start, prev_end = merged[-1]
+          if start <= prev_end + max_gap_seconds:
+              merged[-1] = (prev_start, max(prev_end, end))
+          else:
+              merged.append((start, end))
+
+      return merged
+tests: |
+  def test_merges_overlapping_adjacent_and_bridged_gaps():
+      raw = [(1000, 2000), (1500, 2500), (2500, 3000), (3100, 3600), (5000, 5500)]
+      assert merge_backfill_windows(raw, max_gap_seconds=0) == [
+          (1000, 3000),
+          (3100, 3600),
+          (5000, 5500),
+      ]
+      assert merge_backfill_windows(raw, max_gap_seconds=100) == [
+          (1000, 3600),
+          (5000, 5500),
+      ]
+
+
+  def test_handles_empty_and_rejects_invalid_windows():
+      assert merge_backfill_windows([]) == []
+      raised = False
+      try:
+          merge_backfill_windows([(100, 100)])
+      except ValueError:
+          raised = True
+      assert raised
+explanation: Coalescing fragmented or overlapping backfill windows prevents duplicate partition rewrites and cuts Spark or warehouse cluster spin-up overhead during incident recovery.
+---
+
+Implement `merge_backfill_windows(windows: list[tuple[int, int]], max_gap_seconds: int = 0) -> list[tuple[int, int]]`.
+
+Requirements:
+
+- Validate `max_gap_seconds >= 0` and `start < end` for every half-open `[start, end)` window (`ValueError` otherwise).
+- Sort intervals by `(start, end)` and merge consecutive windows whenever `next_start <= current_end + max_gap_seconds`.
+- Return the minimal sorted list of merged `(start, end)` tuples.

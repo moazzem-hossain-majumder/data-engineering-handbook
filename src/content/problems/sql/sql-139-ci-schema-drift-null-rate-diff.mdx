@@ -1,0 +1,117 @@
+---
+id: sql-139-ci-schema-drift-null-rate-diff
+title: CI Data-Diff Null Rate Drift Gate
+type: sql
+difficulty: intermediate
+module: dataops
+tags:
+  - dataops
+  - ci-cd
+  - data-diff
+  - world-bank
+datasets:
+  - world_bank_indicators
+prompt: "Implement a DataOps CI data-diff check on world_bank_indicators comparing a baseline period (year BETWEEN 2015 AND 2019) against a current branch period (year BETWEEN 2020 AND 2023) grouped by region. For each region compute baseline_rows (COUNT(*) FILTER (WHERE year <= 2019)), current_rows (COUNT(*) FILTER (WHERE year >= 2020)), baseline_null_pct (ROUND(100.0 * COUNT(*) FILTER (WHERE year <= 2019 AND internet_users_pct IS NULL) / COUNT(*) FILTER (WHERE year <= 2019), 2)), current_null_pct (ROUND(100.0 * COUNT(*) FILTER (WHERE year >= 2020 AND internet_users_pct IS NULL) / COUNT(*) FILTER (WHERE year >= 2020), 2)), null_rate_diff_pp (ROUND(current_null_pct - baseline_null_pct, 2)), and ci_gate_status ('FAIL_DRIFT' when current_null_pct - baseline_null_pct > 5.0 else 'PASS'). Order by null_rate_diff_pp DESC, region ASC."
+starterCode: |
+  WITH region_rates AS (
+    SELECT
+      region,
+      COUNT(*) FILTER (WHERE year <= 2019) AS baseline_rows,
+      COUNT(*) FILTER (WHERE year >= 2020) AS current_rows,
+      ROUND(
+        100.0 * COUNT(*) FILTER (WHERE year <= 2019 AND internet_users_pct IS NULL)
+          / COUNT(*) FILTER (WHERE year <= 2019),
+        2
+      ) AS baseline_null_pct
+    FROM world_bank_indicators
+    GROUP BY region
+  )
+  SELECT
+    region,
+    baseline_rows,
+    current_rows,
+    baseline_null_pct
+  FROM region_rates
+  -- Add current_null_pct, null_rate_diff_pp, and ci_gate_status ('FAIL_DRIFT' when > 5.0 pp)
+  ORDER BY region ASC;
+hints:
+  - 'Compute both baseline_null_pct and current_null_pct inside the region_rates CTE using COUNT(*) FILTER (WHERE ...) for numerator and denominator.'
+  - 'In the outer SELECT, derive ROUND(current_null_pct - baseline_null_pct, 2) AS null_rate_diff_pp.'
+  - "Gate regressions with CASE WHEN current_null_pct - baseline_null_pct > 5.0 THEN 'FAIL_DRIFT' ELSE 'PASS' END and order by null_rate_diff_pp DESC, region ASC."
+expectedQuery: |
+  WITH region_rates AS (
+    SELECT
+      region,
+      COUNT(*) FILTER (WHERE year <= 2019) AS baseline_rows,
+      COUNT(*) FILTER (WHERE year >= 2020) AS current_rows,
+      ROUND(
+        100.0 * COUNT(*) FILTER (WHERE year <= 2019 AND internet_users_pct IS NULL)
+          / COUNT(*) FILTER (WHERE year <= 2019),
+        2
+      ) AS baseline_null_pct,
+      ROUND(
+        100.0 * COUNT(*) FILTER (WHERE year >= 2020 AND internet_users_pct IS NULL)
+          / COUNT(*) FILTER (WHERE year >= 2020),
+        2
+      ) AS current_null_pct
+    FROM world_bank_indicators
+    GROUP BY region
+  )
+  SELECT
+    region,
+    baseline_rows,
+    current_rows,
+    baseline_null_pct,
+    current_null_pct,
+    ROUND(current_null_pct - baseline_null_pct, 2) AS null_rate_diff_pp,
+    CASE
+      WHEN current_null_pct - baseline_null_pct > 5.0 THEN 'FAIL_DRIFT'
+      ELSE 'PASS'
+    END AS ci_gate_status
+  FROM region_rates
+  ORDER BY null_rate_diff_pp DESC, region ASC;
+orderByMatters: true
+solution: |
+  WITH region_rates AS (
+    SELECT
+      region,
+      COUNT(*) FILTER (WHERE year <= 2019) AS baseline_rows,
+      COUNT(*) FILTER (WHERE year >= 2020) AS current_rows,
+      ROUND(
+        100.0 * COUNT(*) FILTER (WHERE year <= 2019 AND internet_users_pct IS NULL)
+          / COUNT(*) FILTER (WHERE year <= 2019),
+        2
+      ) AS baseline_null_pct,
+      ROUND(
+        100.0 * COUNT(*) FILTER (WHERE year >= 2020 AND internet_users_pct IS NULL)
+          / COUNT(*) FILTER (WHERE year >= 2020),
+        2
+      ) AS current_null_pct
+    FROM world_bank_indicators
+    GROUP BY region
+  )
+  SELECT
+    region,
+    baseline_rows,
+    current_rows,
+    baseline_null_pct,
+    current_null_pct,
+    ROUND(current_null_pct - baseline_null_pct, 2) AS null_rate_diff_pp,
+    CASE
+      WHEN current_null_pct - baseline_null_pct > 5.0 THEN 'FAIL_DRIFT'
+      ELSE 'PASS'
+    END AS ci_gate_status
+  FROM region_rates
+  ORDER BY null_rate_diff_pp DESC, region ASC;
+explanation: DataOps CI/CD data-diff gates compare null rates between production baselines and pull-request slices per region, blocking merges when missingness spikes more than 5 percentage points.
+---
+
+Before merging a model PR, DataOps CI pipelines run **data-diff** checks comparing column null rates between a baseline window and the incoming branch window.
+
+Compare `world_bank_indicators` baseline (`year <= 2019`) against current (`year >= 2020`) per `region`:
+
+1. Compute `baseline_rows`, `current_rows`, `baseline_null_pct`, and `current_null_pct` for `internet_users_pct IS NULL` (rounded to 2 decimals).
+2. Calculate `null_rate_diff_pp = ROUND(current_null_pct - baseline_null_pct, 2)`.
+3. Classify `ci_gate_status` as `'FAIL_DRIFT'` when `current_null_pct - baseline_null_pct > 5.0`, otherwise `'PASS'`.
+
+Order by `null_rate_diff_pp DESC, region ASC`.

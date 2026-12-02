@@ -1,0 +1,371 @@
+---
+title: Terraform IaC for Buckets and IAM
+description: Provision encrypted, versioned cloud object storage buckets with public access blocks and least-privilege IAM roles using Terraform HCL, remote state locking, and automated plan gates.
+track: production
+module: infrastructure-and-cloud
+moduleNumber: 15
+order: 2
+difficulty: intermediate
+estimatedMinutes: 25
+prerequisites:
+  - docker-and-compose-for-data-stacks
+tags:
+  - terraform
+  - iac
+  - s3
+  - iam
+  - kms
+  - least-privilege
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Creating cloud storage buckets and IAM roles manually through a web console ("ClickOps") guarantees security drift: someone forgets encryption on staging, leaves public ACLs open on an S3 bucket, omits multipart cleanup lifecycle policies, or attaches `Action = "s3:*"` on `Resource = "*"` just to make a pipeline work before Friday. When that bucket leaks PII or an engineer deletes a production prefix, there is no diff history and no reproducible rollback. **Terraform Infrastructure-as-Code (IaC)** turns buckets, KMS encryption keys, lifecycle tiering, and least-privilege IAM policies into peer-reviewed, testable Git pull requests.
+
+## Core idea
+
+Terraform declares desired cloud state in `.tf` HCL files and manages safe incremental changes through a deterministic workflow:
+
+1. **Plan-First Workflow (`fmt -> init -> validate -> plan -> apply`):** `terraform plan -out=tfplan` computes an exact diff against live state before changing a single cloud resource. Converting plans with `terraform show -json tfplan` allows automated Python/OPA policy gates to block dangerous IAM wildcards or missing public-access blocks **before** `apply` runs.
+2. **Remote State & Locking:** Never commit `terraform.tfstate` (which can contain sensitive resource attributes) to Git, and never store state solely on a laptop. Configure a remote backend (such as S3 with native lockfile / DynamoDB locking or GCS) so concurrent CI runs never corrupt shared infrastructure state.
+3. **Hardened S3 Bucket Composition (AWS Provider 5.x):** Separate core bucket identity (`aws_s3_bucket`) from dedicated sub-resources:
+   - `aws_s3_bucket_public_access_block` (all 4 booleans set to `true`)
+   - `aws_s3_bucket_versioning` (`status = "Enabled"`)
+   - `aws_s3_bucket_server_side_encryption_configuration` (`aws:kms` + `bucket_key_enabled = true`)
+   - `aws_s3_bucket_lifecycle_configuration` (transition `raw/` to cold tiers + `abort_incomplete_multipart_upload`)
+4. **Least-Privilege IAM Policy Design:** Separate the **trust policy** (`assume_role_policy` defining _who_ can assume the role) from the **permission policy** (`data.aws_iam_policy_document`). Scope `s3:ListBucket` to the bucket ARN with a `Condition` restricting `s3:prefix` to `["raw/*", "staging/*"]`, scope `s3:GetObject` and `s3:PutObject` strictly to `${bucket.arn}/raw/*` and `staging/*`, and bind `kms:Decrypt` and `kms:GenerateDataKey` strictly to the dedicated `aws_kms_key` ARN.
+
+```hcl
+resource "aws_s3_bucket_public_access_block" "data_lake" {
+  bucket                  = aws_s3_bucket.data_lake.id
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+data "aws_iam_policy_document" "lake_ingestor" {
+  statement {
+    actions   = ["s3:ListBucket"]
+    resources = [aws_s3_bucket.data_lake.arn]
+    condition {
+      test     = "StringLike"
+      variable = "s3:prefix"
+      values   = ["raw/*", "staging/*"]
+    }
+  }
+  statement {
+    actions   = ["s3:GetObject", "s3:PutObject", "s3:AbortMultipartUpload"]
+    resources = ["${aws_s3_bucket.data_lake.arn}/raw/*", "${aws_s3_bucket.data_lake.arn}/staging/*"]
+  }
+}
+```
+
+```mermaid
+flowchart LR
+  HCL["Terraform .tf Files (Bucket, KMS, IAM)"] -->|"terraform plan -out=tfplan"| JSON["Plan JSON Diff"]
+  JSON -->|"CI Security Gate (OPA / pytest)"| Check{"Public Block = True & No s3:*?"}
+  Check -->|"Fail"| Reject["Block Merge (Fix Least Privilege)"]
+  Check -->|"Pass"| Apply["Remote State Lock + terraform apply"]
+```
+
+## Worked example
+
+First, inspect logical data-lake prefix boundaries across `retail_customers`, `retail_orders`, and `wikimedia_pageviews` in DuckDB to see why least-privilege IAM policies separate restricted PII/finance zones (`raw/retail/*`) from open analytics zones (`curated/analytics/*`):
+
+```sql
+SELECT
+  'raw/retail/customers' AS bucket_prefix,
+  COUNT(*) AS row_count,
+  'restricted_pii_role' AS required_iam_zone
+FROM retail_customers
+UNION ALL
+SELECT
+  'raw/retail/orders',
+  COUNT(*),
+  'restricted_finance_role'
+FROM retail_orders
+UNION ALL
+SELECT
+  'curated/analytics/wikimedia',
+  COUNT(*),
+  'open_analytics_role'
+FROM wikimedia_pageviews
+ORDER BY row_count DESC;
+```
+
+DuckDB output:
+
+```text
+bucket_prefix               | row_count | required_iam_zone
+----------------------------+-----------+------------------------
+curated/analytics/wikimedia |     25000 | open_analytics_role
+raw/retail/orders           |       412 | restricted_finance_role
+raw/retail/customers        |        59 | restricted_pii_role
+```
+
+Second, implement a Python **Terraform Plan JSON Security Gate** modeling the exact assertions run in CI before `terraform apply`: verifying KMS key rotation, all four S3 public access block flags, versioning, and zero `s3:*` or `Resource = "*"` wildcards inside planned IAM policies:
+
+```python
+import json
+
+
+def audit_terraform_plan(plan: dict) -> tuple[bool, list[str]]:
+    by_type: dict[str, list[dict]] = {}
+    for ch in plan.get("resource_changes", []):
+        by_type.setdefault(ch["type"], []).append(ch["change"]["after"])
+
+    failures: list[str] = []
+    if not by_type.get("aws_kms_key") or not by_type["aws_kms_key"][0].get("enable_key_rotation"):
+        failures.append("Missing KMS key or enable_key_rotation=true")
+
+    pab_list = by_type.get("aws_s3_bucket_public_access_block", [])
+    if not pab_list:
+        failures.append("Missing aws_s3_bucket_public_access_block")
+    else:
+        pab = pab_list[0]
+        for flag in ("block_public_acls", "block_public_policy", "ignore_public_acls", "restrict_public_buckets"):
+            if pab.get(flag) is not True:
+                failures.append(f"Public access flag {flag} must be True")
+
+    for pol in by_type.get("aws_iam_policy", []):
+        doc = json.loads(pol["policy"])
+        for stmt in doc.get("Statement", []):
+            actions = stmt.get("Action", [])
+            actions = [actions] if isinstance(actions, str) else actions
+            resources = stmt.get("Resource", [])
+            resources = [resources] if isinstance(resources, str) else resources
+            if any(a in ("*", "s3:*") for a in actions) or "*" in resources:
+                failures.append(f"Overbroad IAM statement: actions={actions} resources={resources}")
+
+    return len(failures) == 0, failures
+
+
+hardened_plan = {
+    "resource_changes": [
+        {"type": "aws_kms_key", "change": {"after": {"enable_key_rotation": True}}},
+        {
+            "type": "aws_s3_bucket_public_access_block",
+            "change": {
+                "after": {
+                    "block_public_acls": True,
+                    "block_public_policy": True,
+                    "ignore_public_acls": True,
+                    "restrict_public_buckets": True,
+                }
+            },
+        },
+        {
+            "type": "aws_iam_policy",
+            "change": {
+                "after": {
+                    "policy": json.dumps(
+                        {
+                            "Statement": [
+                                {
+                                    "Effect": "Allow",
+                                    "Action": ["s3:GetObject", "s3:PutObject"],
+                                    "Resource": ["arn:aws:s3:::prod-lake/raw/*"],
+                                }
+                            ]
+                        }
+                    )
+                }
+            },
+        },
+    ]
+}
+
+insecure_plan = {
+    "resource_changes": [
+        {"type": "aws_kms_key", "change": {"after": {"enable_key_rotation": False}}},
+        {
+            "type": "aws_iam_policy",
+            "change": {
+                "after": {
+                    "policy": json.dumps({"Statement": [{"Effect": "Allow", "Action": "s3:*", "Resource": "*"}]})
+                }
+            },
+        },
+    ]
+}
+
+print("Hardened plan:", audit_terraform_plan(hardened_plan))
+print("Insecure plan:", audit_terraform_plan(insecure_plan))
+```
+
+Python output:
+
+```text
+Hardened plan: (True, [])
+Insecure plan: (False, ['Missing KMS key or enable_key_rotation=true', 'Missing aws_s3_bucket_public_access_block', "Overbroad IAM statement: actions=['s3:*'] resources=['*']"])
+```
+
+Running automated plan-JSON checks inside CI catches overly permissive IAM policies and unencrypted buckets before cloud APIs ever receive an `apply` call.
+
+## Common mistakes
+
+- **Omitting `kms:GenerateDataKey` on an IAM role writing to an SSE-KMS encrypted bucket:** Symptom: S3 `ListBucket` works, yet `PutObject` fails with `AccessDenied` because S3 needs permission to generate data encryption keys on behalf of the uploader! Fix: grant `kms:Decrypt`, `kms:GenerateDataKey`, and `kms:DescribeKey` strictly on the bucket's specific KMS key ARN.
+- **Writing `Resource = "arn:aws:s3:::my-bucket/*"` for `s3:ListBucket` (or vice versa for `GetObject`):** Symptom: AWS rejects `PutObject` or denies bucket listing because `ListBucket` operates on the **bucket ARN** (`arn:aws:s3:::my-bucket`) while `GetObject`/`PutObject` operate on **object ARNs** (`arn:aws:s3:::my-bucket/raw/*`). Fix: keep bucket-level actions and object-level actions in separate policy statements.
+- **Committing `terraform.tfstate` into Git or skipping remote locking:** Symptom: two simultaneous PR merges run `terraform apply` over stale local state, creating duplicate orphan resources or deleting live buckets! Fix: configure an encrypted remote backend with state locking and keep `.tfstate` in `.gitignore`.
+- **Granting `Action = "s3:*"` and `Resource = "*"` temporarily "just to debug" and leaving it in `main`:** Symptom: a compromised worker role can read PII buckets and delete production backups across the entire AWS account. Fix: enforce automated plan-JSON or tfsec/Checkov CI checks rejecting wildcard IAM actions and resources.
+
+## Practice
+
+Author an offline Terraform S3 + KMS + IAM plan, inspect plan JSON with pytest, and calculate multipart storage costs:
+
+- <a href={withBase('/labs/07-terraform-s3-iam-plan/')}>Lab 07: Terraform S3 Data Lake and IAM Plan</a>: build encrypted, versioned buckets with lifecycle tiering and least-privilege IAM policies
+  tested via `terraform show -json`.
+- <a href={withBase('/problems/py-59-s3-multipart-storage-cost-calculator/')}>Calculate S3 Multipart and Storage Tier Costs</a>: model monthly S3 bucket spend across storage classes and multipart
+  cleanup policies.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="infra-terraform-buckets-iam"
+  questions={[
+    {
+      id: 'q1-arn-bucket-vs-object',
+      prompt: 'In an AWS IAM policy for an S3 data lake ingestor, why must s3:ListBucket and s3:PutObject use different Resource ARN patterns?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 's3:ListBucket requires Resource = "*" globally.',
+          explanation: 'Never use Resource = "*"; ListBucket targets the specific bucket ARN.',
+        },
+        {
+          label: 'B',
+          text: 's3:ListBucket targets the bucket ARN (arn:aws:s3:::bucket) optionally scoped via s3:prefix condition, while s3:PutObject targets object ARNs (arn:aws:s3:::bucket/raw/*).',
+          explanation: 'Matching bucket vs object ARN syntax avoids silent AccessDenied errors while restricting prefix access tightly.',
+        },
+        {
+          label: 'C',
+          text: 's3:PutObject ignores prefix paths completely.',
+          explanation: 'Object ARN path wildcards precisely enforce which prefixes an IAM role may write.',
+        },
+        {
+          label: 'D',
+          text: 'Terraform merges both ARNs into KMS automatically.',
+          explanation: 'KMS key permissions require their own statement referencing the KMS key ARN.',
+        },
+      ],
+    },
+    {
+      id: 'q2-kms-putobject',
+      prompt: 'An ingestion role has s3:PutObject on arn:aws:s3:::lake/raw/* yet receives AccessDenied when uploading to an aws:kms encrypted bucket. What permission is missing?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 's3:DeleteBucket.',
+          explanation: 'Deleting buckets is unrelated to object encryption.',
+        },
+        {
+          label: 'B',
+          text: 'block_public_acls = false.',
+          explanation: 'Public access blocks protect against anonymous public reads and must remain true.',
+        },
+        {
+          label: 'C',
+          text: 'kms:GenerateDataKey and kms:Decrypt on the bucket specific customer-managed KMS key ARN.',
+          explanation: 'SSE-KMS uploads call KMS to generate a data encryption key; omitting KMS key permissions causes AccessDenied.',
+        },
+        {
+          label: 'D',
+          text: 'ec2:RunInstances.',
+          explanation: 'EC2 permissions have no effect on S3 SSE-KMS uploads.',
+        },
+      ],
+    },
+    {
+      id: 'q3-remote-state-lock',
+      prompt: 'Why should teams store Terraform state in a remote backend with locking instead of committing terraform.tfstate to Git?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Remote locking serializes concurrent applies so two engineers cannot corrupt infrastructure simultaneously, and avoids storing sensitive state outputs inside Git history.',
+          explanation: 'State locking prevents race conditions while keeping secret attributes out of source repositories.',
+        },
+        {
+          label: 'B',
+          text: 'Git refuses to store JSON files.',
+          explanation: 'Git stores JSON easily, yet state files pose concurrency and security risks.',
+        },
+        {
+          label: 'C',
+          text: 'Local state automatically runs terraform apply every hour.',
+          explanation: 'Terraform executes only when invoked by a user or CI runner.',
+        },
+        {
+          label: 'D',
+          text: 'Remote backends disable terraform plan.',
+          explanation: 'terraform plan reads and locks the remote backend reliably to compute diffs.',
+        },
+      ],
+    },
+    {
+      id: 'q4-plan-json-gate',
+      prompt: 'What security benefit comes from inspecting terraform show -json tfplan in CI before running terraform apply?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'It bypasses cloud provider authentication permanently.',
+          explanation: 'Apply still requires authenticated cloud credentials.',
+        },
+        {
+          label: 'B',
+          text: 'It compresses Parquet objects inside S3.',
+          explanation: 'Terraform manages infrastructure resources rather than Parquet encoding.',
+        },
+        {
+          label: 'C',
+          text: 'It deletes existing IAM roles automatically.',
+          explanation: 'Plan inspection is read-only verification.',
+        },
+        {
+          label: 'D',
+          text: 'Automated tests can assert public access blocks, KMS rotation, and zero wildcard IAM actions on the resolved infrastructure graph before provisioning anything.',
+          explanation: 'Policy-as-code checks catch misconfigurations pre-deploy with zero live blast radius.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (ListBucket targets bucket ARN with s3:prefix condition while PutObject targets object /* ARNs), 2-C (SSE-KMS
+    uploads require kms:GenerateDataKey on the CMK ARN), 3-A (remote locked state prevents race conditions and secret leaks in Git), 4-D (plan JSON enables pre-apply automated security gates).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'HashiCorp Terraform AWS Provider: aws_s3_bucket Resource Guide',
+      url: 'https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/s3_bucket',
+      note: 'Provider 5.x modular S3 bucket resources for versioning, KMS encryption, public access blocks, and lifecycle rules.',
+    },
+    {
+      title: 'AWS IAM User Guide: Bucket Policy & IAM Prefix Conditions',
+      url: 'https://docs.aws.amazon.com/AmazonS3/latest/userguide/walkthrough1.html',
+      note: 'Exact ARN patterns and s3:prefix conditions for least-privilege multi-tenant data lake buckets.',
+    },
+    {
+      title: 'HashiCorp Terraform: State Locking & Remote Backends',
+      url: 'https://developer.hashicorp.com/terraform/language/state/locking',
+      note: 'How remote backends prevent concurrent state corruption across CI pipelines.',
+    },
+  ]}
+/>

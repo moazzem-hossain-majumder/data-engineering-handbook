@@ -1,0 +1,144 @@
+---
+id: py-61-openlineage-impact-graph-analyzer
+title: OpenLineage Impact Graph Analyzer
+type: python
+difficulty: intermediate
+module: dataops
+tags:
+  - openlineage
+  - lineage
+  - impact-analysis
+  - dataops
+prompt: Implement analyze_lineage_impact(events, target_dataset) to build a directed lineage graph from COMPLETE OpenLineage RunEvents and return upstream datasets, downstream blast-radius datasets, and impacted jobs.
+starterCode: |
+  def analyze_lineage_impact(
+      events: list[dict[str, object]],
+      target_dataset: str,
+  ) -> dict[str, object]:
+      # Parse COMPLETE RunEvents into dataset/job edges and traverse upstream & downstream from target_dataset
+      raise NotImplementedError
+hints:
+  - 'Filter to events with eventType == "COMPLETE"; canonicalize each dataset as f"{ds[\x27namespace\x27]}/{ds[\x27name\x27]}" and each job as f"{job[\x27namespace\x27]}/{job[\x27name\x27]}".'
+  - 'For each COMPLETE event, link every input dataset -> every output dataset (and reverse edge output -> input), and record dataset -> consuming jobs.'
+  - 'Use BFS from target_dataset (excluding target_dataset itself) to collect sorted upstream_datasets, downstream_datasets, impacted_jobs (jobs reading target or any downstream dataset), and blast_radius_count.'
+solution: |
+  from collections import deque
+
+
+  def _ds_id(ds: dict[str, object]) -> str:
+      return f"{ds['namespace']}/{ds['name']}"
+
+
+  def _bfs(start: str, adj: dict[str, set[str]]) -> set[str]:
+      visited: set[str] = set()
+      queue: deque[str] = deque(adj.get(start, set()))
+      while queue:
+          node = queue.popleft()
+          if node == start or node in visited:
+              continue
+          visited.add(node)
+          for nxt in adj.get(node, set()):
+              if nxt not in visited and nxt != start:
+                  queue.append(nxt)
+      return visited
+
+
+  def analyze_lineage_impact(
+      events: list[dict[str, object]],
+      target_dataset: str,
+  ) -> dict[str, object]:
+      downstream_adj: dict[str, set[str]] = {}
+      upstream_adj: dict[str, set[str]] = {}
+      consumers_by_dataset: dict[str, set[str]] = {}
+
+      for ev in events:
+          if ev.get("eventType") != "COMPLETE":
+              continue
+          job = ev.get("job") or {}
+          job_id = f"{job['namespace']}/{job['name']}"  # type: ignore[index]
+          inputs = [_ds_id(d) for d in (ev.get("inputs") or [])]  # type: ignore[arg-type]
+          outputs = [_ds_id(d) for d in (ev.get("outputs") or [])]  # type: ignore[arg-type]
+
+          for inp in inputs:
+              consumers_by_dataset.setdefault(inp, set()).add(job_id)
+              for out in outputs:
+                  downstream_adj.setdefault(inp, set()).add(out)
+                  upstream_adj.setdefault(out, set()).add(inp)
+
+      downstream = sorted(_bfs(target_dataset, downstream_adj))
+      upstream = sorted(_bfs(target_dataset, upstream_adj))
+
+      affected_sources = {target_dataset, *downstream}
+      impacted_jobs = sorted(
+          {
+              job
+              for ds in affected_sources
+              for job in consumers_by_dataset.get(ds, set())
+          }
+      )
+
+      return {
+          "target": target_dataset,
+          "upstream_datasets": upstream,
+          "downstream_datasets": downstream,
+          "impacted_jobs": impacted_jobs,
+          "blast_radius_count": len(downstream),
+      }
+tests: |
+  def test_traverses_upstream_downstream_and_ignores_incomplete_runs():
+      events = [
+          {
+              "eventType": "COMPLETE",
+              "job": {"namespace": "airflow", "name": "ingest_orders"},
+              "inputs": [{"namespace": "pg", "name": "orders_raw"}],
+              "outputs": [{"namespace": "wh", "name": "stg_orders"}],
+          },
+          {
+              "eventType": "COMPLETE",
+              "job": {"namespace": "dbt", "name": "build_fct_revenue"},
+              "inputs": [{"namespace": "wh", "name": "stg_orders"}],
+              "outputs": [{"namespace": "wh", "name": "fct_revenue"}],
+          },
+          {
+              "eventType": "COMPLETE",
+              "job": {"namespace": "reverse_etl", "name": "sync_crm"},
+              "inputs": [{"namespace": "wh", "name": "fct_revenue"}],
+              "outputs": [{"namespace": "saas", "name": "crm_accounts"}],
+          },
+          {
+              "eventType": "FAIL",
+              "job": {"namespace": "ml", "name": "broken_train"},
+              "inputs": [{"namespace": "wh", "name": "stg_orders"}],
+              "outputs": [{"namespace": "wh", "name": "ghost_table"}],
+          },
+      ]
+      res = analyze_lineage_impact(events, "wh/stg_orders")
+      assert res == {
+          "target": "wh/stg_orders",
+          "upstream_datasets": ["pg/orders_raw"],
+          "downstream_datasets": ["saas/crm_accounts", "wh/fct_revenue"],
+          "impacted_jobs": ["dbt/build_fct_revenue", "reverse_etl/sync_crm"],
+          "blast_radius_count": 2,
+      }
+
+
+  def test_isolated_dataset_has_zero_blast_radius():
+      assert analyze_lineage_impact([], "wh/orphan") == {
+          "target": "wh/orphan",
+          "upstream_datasets": [],
+          "downstream_datasets": [],
+          "impacted_jobs": [],
+          "blast_radius_count": 0,
+      }
+explanation: Building a graph from COMPLETE OpenLineage RunEvents lets DataOps teams quantify exact downstream blast radius and notify affected job owners before schema changes ship.
+---
+
+Implement `analyze_lineage_impact(events: list[dict[str, object]], target_dataset: str) -> dict[str, object]`.
+
+Requirements:
+
+- Only process events with `eventType == "COMPLETE"` (ignoring `START`, `FAIL`, `ABORT`).
+- Canonicalize datasets and jobs as `"{namespace}/{name}"`.
+- Traverse transitive upstream and downstream dependencies of `target_dataset` (excluding `target_dataset` itself).
+- Collect `impacted_jobs` as all jobs consuming `target_dataset` or any downstream dataset.
+- Return `{"target": target_dataset, "upstream_datasets": sorted list, "downstream_datasets": sorted list, "impacted_jobs": sorted list, "blast_radius_count": int}`.

@@ -1,0 +1,338 @@
+---
+title: Source-to-Target Reconciliation
+description: Verify end-to-end pipeline completeness and monetary accuracy by pairing synchronized watermarks with row-count, financial sum parity, year-over-year gap, and key-level set diffs.
+track: production
+module: data-quality-and-testing
+moduleNumber: 14
+order: 5
+difficulty: intermediate
+estimatedMinutes: 20
+prerequisites:
+  - warehouse-testing-with-dbt-and-sql
+tags:
+  - reconciliation
+  - completeness
+  - parity
+  - financial-data
+  - audit
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+An ingestion DAG reports green exit status `0` every night for a month. Then finance closes the quarter and discovers warehouse revenue is `$148,200` lower than Stripe and PostgreSQL order headers. Investigation uncovers an off-by-one API cursor page bug that silently skipped the final 50 transactions on busy nights, plus a timezone conversion discrepancy where UTC midnight split late-evening US orders across mismatched dates. Checking only whether rows inside the warehouse look valid cannot prove whether **all** source records arrived intact. **Source-to-target reconciliation** closes that blind spot systematically.
+
+## Core idea
+
+Reconciliation verifies parity across two or more systems (`OLTP Source -> Raw Bronze -> Gold Mart`, or `Order Header -> Line Items`) in four escalating tiers:
+
+1. **Tier 1: Synchronized Row-Count Parity:** Compare `COUNT(*)` and `COUNT(DISTINCT pk)` across source and target slices. Never compare an actively mutating source at `14:05:12` against a warehouse snapshot loaded at `14:00:00`: pin both queries to the **same upper watermark cutoff** (`updated_at <= '2024-01-15 14:00:00'`) so in-flight writes never trigger false alerts.
+2. **Tier 2: Aggregate & Financial Sum Parity:** Compare `SUM(total_amount)`, `SUM(quantity)`, and per-segment subtotals (`GROUP BY billing_country` or `region`) within an explicit currency epsilon (`ABS(diff) <= 0.01`) to catch dropped line items, duplicate joins, or decimal rounding truncation.
+3. **Tier 3: Period-over-Period Completeness Gaps:** Track entity coverage across time (`2022 vs 2023` countries in `world_bank_indicators`, or `366` expected city-days per city) to detect partial upstream reporting delays before analysts publish skewed year-over-year trends.
+4. **Tier 4: Key-Level Anti-Join Diff (`FULL OUTER JOIN` / `EXCEPT`):** When Tier 1 or Tier 2 detects drift, isolate the exact missing, extra, or amount-divergent primary keys cleanly in SQL for targeted replay.
+
+```mermaid
+flowchart LR
+  Src["Source Snapshot (ts <= cutoff)"] -->|"Compare Count & Sum"| Check{"Tier 1-2 Parity Match?"}
+  Tgt["Target Mart / Detail Table (ts <= cutoff)"] --> Check
+  Check -->|"ABS(diff) <= 0.01 and count_diff = 0"| Ok["RECONCILED (Commit Audit Log)"]
+  Check -->|"Drift Detected"| Diff["Tier 4 Key Diff (FULL OUTER JOIN / EXCEPT)"]
+  Diff -->|"Isolate Missing or Mismatched IDs"| Replay["Targeted Backfill & Incident Alert"]
+```
+
+**Scaling Reconciliation Across Large Cross-Database Tables:** Fetching 500 million full rows across networks to compare Postgres against Snowflake directly saturates network links and times out. Instead, run **hierarchical checksum bisection** (`data-diff` style): compute deterministic `COUNT(*)` and `SUM(CAST(amount AS DECIMAL(18,2)))` (or `BIT_XOR` of row MD5 hashes) grouped by coarse buckets (`DATE_TRUNC('day', created_at)` or modulo key ranges) on both engines first. Drill down to Tier 4 key-level `EXCEPT` / `FULL OUTER JOIN` queries _only_ inside the specific date slices where bucket hashes diverge, pinpointing exact broken records in seconds at minimal egress cost.
+
+## Worked example
+
+First, run a two-part source-to-target reconciliation audit in DuckDB. Part A reconciles every country's `retail_orders` invoice header total against summed `retail_order_items` (`unit_price * quantity`), and Part B audits `world_bank_indicators` year-over-year `gdp_usd` and `internet_users_pct` completeness gaps between `2022` and `2023` per `region`:
+
+```sql
+WITH item_totals AS (
+  SELECT
+    invoice_id,
+    ROUND(SUM(unit_price * quantity), 2) AS items_total
+  FROM retail_order_items
+  GROUP BY invoice_id
+),
+country_parity AS (
+  SELECT
+    o.billing_country AS scope,
+    COUNT(*) AS order_rows,
+    ROUND(SUM(o.total), 2) AS header_sum,
+    ROUND(SUM(COALESCE(i.items_total, 0)), 2) AS items_sum,
+    COUNT(*) FILTER (
+      WHERE ABS(ROUND(o.total, 2) - COALESCE(i.items_total, 0)) > 0.01
+    ) AS mismatched_keys
+  FROM retail_orders o
+  LEFT JOIN item_totals i
+    ON o.invoice_id = i.invoice_id
+  GROUP BY o.billing_country
+  ORDER BY header_sum DESC
+  LIMIT 5
+),
+wb_yoy AS (
+  SELECT
+    region AS scope,
+    COUNT(*) FILTER (WHERE year = 2022 AND gdp_usd IS NOT NULL) AS gdp_2022,
+    COUNT(*) FILTER (WHERE year = 2023 AND gdp_usd IS NOT NULL) AS gdp_2023,
+    COUNT(*) FILTER (WHERE year = 2022 AND internet_users_pct IS NOT NULL) AS net_2022,
+    COUNT(*) FILTER (WHERE year = 2023 AND internet_users_pct IS NOT NULL) AS net_2023
+  FROM world_bank_indicators
+  WHERE year IN (2022, 2023)
+  GROUP BY region
+)
+SELECT
+  'RETAIL_PARITY' AS audit_type,
+  scope,
+  order_rows AS metric_a,
+  mismatched_keys AS metric_b,
+  header_sum - items_sum AS dollar_diff
+FROM country_parity
+UNION ALL
+SELECT
+  'WB_YOY_GDP_GAP',
+  scope,
+  gdp_2022,
+  gdp_2023,
+  gdp_2023 - gdp_2022
+FROM wb_yoy
+WHERE gdp_2023 != gdp_2022
+ORDER BY audit_type, metric_a DESC;
+```
+
+DuckDB output:
+
+```text
+audit_type     | scope                     | metric_a | metric_b | dollar_diff
+---------------+---------------------------+----------+----------+------------
+RETAIL_PARITY  | USA                       |       91 |        0 |         0.0
+RETAIL_PARITY  | Canada                    |       56 |        0 |         0.0
+RETAIL_PARITY  | France                    |       35 |        0 |         0.0
+RETAIL_PARITY  | Brazil                    |       35 |        0 |         0.0
+RETAIL_PARITY  | Germany                   |       28 |        0 |         0.0
+WB_YOY_GDP_GAP | Latin America & Caribbean |       39 |       38 |        -1.0
+WB_YOY_GDP_GAP | East Asia & Pacific       |       36 |       33 |        -3.0
+WB_YOY_GDP_GAP | Middle East & North Africa|       22 |       21 |        -1.0
+```
+
+Notice the sharp operational insight: all top retail countries reconcile cleanly with `0` mismatched keys and `$0.00` dollar drift, whereas `world_bank_indicators` reveals a `-3` country `gdp_usd` reporting gap in `East Asia & Pacific` (`36 -> 33`) plus `-1` drops in `Latin America & Caribbean` and `Middle East & North Africa` in `2023`. Publishing a naive YoY regional GDP sum without checking completeness gaps would misreport regional economic growth as shrinking!
+
+Second, implement a key-level Python reconciliation engine simulating `FULL OUTER JOIN` key matching and floating-point epsilon verification between an upstream source extract and a warehouse target slice:
+
+```python
+def reconcile_batches(
+    source_rows: dict[int, float],
+    target_rows: dict[int, float],
+    tol: float = 0.01,
+) -> dict[str, object]:
+    missing_in_target = sorted(k for k in source_rows if k not in target_rows)
+    extra_in_target = sorted(k for k in target_rows if k not in source_rows)
+    amount_mismatches = sorted(
+        (k, round(source_rows[k], 2), round(target_rows[k], 2))
+        for k in (set(source_rows) & set(target_rows))
+        if abs(source_rows[k] - target_rows[k]) > tol
+    )
+    src_sum = round(sum(source_rows.values()), 2)
+    tgt_sum = round(sum(target_rows.values()), 2)
+    is_reconciled = (
+        not missing_in_target
+        and not extra_in_target
+        and not amount_mismatches
+        and abs(src_sum - tgt_sum) <= tol
+    )
+    return {
+        "reconciled": is_reconciled,
+        "source_sum": src_sum,
+        "target_sum": tgt_sum,
+        "missing_in_target": missing_in_target,
+        "extra_in_target": extra_in_target,
+        "amount_mismatches": amount_mismatches,
+    }
+
+
+source = {101: 19.90, 102: 45.00, 103: 12.50, 104: 8.99}
+target = {101: 19.90, 102: 44.50, 104: 8.99, 105: 5.00}
+
+report = reconcile_batches(source, target)
+for k, v in report.items():
+    print(f"{k}: {v}")
+```
+
+Python output:
+
+```text
+reconciled: False
+source_sum: 86.39
+target_sum: 78.39
+missing_in_target: [103]
+extra_in_target: [105]
+amount_mismatches: [(102, 45.0, 44.5)]
+```
+
+Row-level reconciliation isolates every discrepancy in one run: missing invoice `103`, unexpected orphan `105` (e.g., an unpropagated hard delete), and `$0.50` drift on invoice `102`.
+
+## Common mistakes
+
+- **Comparing live source counts against a warehouse table without a shared `cutoff_ts`:** Symptom: source OLTP keeps inserting orders while the 8-minute batch runs, so reconciliation flags fake mismatches every single run until engineers start ignoring alerts. Fix: filter both source and target checks with `updated_at <= batch_cutoff_ts` (or query a consistent snapshot/replica).
+- **Checking only aggregate `COUNT(*)` and skipping `SUM(amount)` or key-level `EXCEPT`:** Symptom: dropping 1 row of `$500` while duplicating 1 row of `$10` yields identical row counts (`1,000 == 1,000`) while distorting financial totals by `$490`. Fix: always pair count parity with `SUM` parity and key-level diff diagnostics.
+- **Using exact floating-point equality (`a = b`) on `DOUBLE` financial columns:** Symptom: binary floating-point rounding (`19.899999999999998 != 19.90`) fails valid batches constantly. Fix: compare monetary parity using `ABS(ROUND(a, 2) - ROUND(b, 2)) > 0.01` or store exact `DECIMAL(18, 2)` types.
+- **Ignoring partial period completeness in Year-over-Year metrics:** Symptom: comparing 2023 vs 2022 global sums when 5% of countries have not yet reported 2023 values produces a fake economic crash on executive scorecards. Fix: monitor entity completeness year-over-year and require balanced cohorts (`same country set across both years`) for YoY benchmarks.
+
+## Practice
+
+Reconcile invoice headers against line items and detect year-over-year completeness regressions in DuckDB:
+
+- <a href={withBase('/problems/sql-130-reconciliation-orders-vs-line-items/')}>Reconcile Retail Orders Against Line Item Totals</a>: catch header-to-detail monetary mismatches and missing line items
+  across `retail_orders` and `retail_order_items`.
+- <a href={withBase('/problems/sql-134-worldbank-yoy-completeness-gap/')}>Detect World Bank Year-over-Year Completeness Gaps</a>: quantify country reporting dropouts across consecutive years in
+  `world_bank_indicators`.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="dq-source-to-target-reconciliation"
+  questions={[
+    {
+      id: 'q1-cutoff-alignment',
+      prompt: 'Why do reconciliation jobs fail spuriously when comparing a live OLTP source table against a newly loaded warehouse partition without a shared timestamp cutoff?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'OLTP databases do not support COUNT(*).',
+          explanation: 'COUNT(*) works in OLTP; the mismatch comes from concurrent writes landing after extraction began.',
+        },
+        {
+          label: 'B',
+          text: 'New source transactions commit while the batch is in flight, causing source counts to exceed the extracted warehouse slice unless both pin updated_at <= cutoff_ts.',
+          explanation: 'Aligning both queries to the exact extraction watermark removes false positives from concurrent traffic.',
+        },
+        {
+          label: 'C',
+          text: 'Parquet drops the last 10 rows randomly.',
+          explanation: 'Parquet stores deterministic written rows cleanly.',
+        },
+        {
+          label: 'D',
+          text: 'Warehouse timestamps run in reverse order.',
+          explanation: 'Time flows monotonically forward; extraction lag creates the drift window.',
+        },
+      ],
+    },
+    {
+      id: 'q2-count-vs-sum',
+      prompt: 'Suppose a bug drops 1 high-value order while duplicating 1 low-value order in the same daily load. Which reconciliation tier catches the error first?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Tier 1 total row COUNT(*) alone.',
+          explanation: '1 drop + 1 duplicate leaves total row count unchanged.',
+        },
+        {
+          label: 'B',
+          text: 'Freshness lag timestamp check.',
+          explanation: 'Both timestamps sit inside today window.',
+        },
+        {
+          label: 'C',
+          text: 'Tier 1 COUNT(DISTINCT primary_key) and Tier 2 SUM(total_amount) parity, followed by Tier 4 key-level EXCEPT diff.',
+          explanation: 'Distinct key counts expose duplicates and SUM parity exposes financial drift before FULL OUTER JOIN pinpoints both IDs.',
+        },
+        {
+          label: 'D',
+          text: 'Schema type verification.',
+          explanation: 'Column data types remain completely valid.',
+        },
+      ],
+    },
+    {
+      id: 'q3-double-tolerance',
+      prompt: 'Why should monetary reconciliation over DOUBLE columns test ABS(header - items_sum) <= 0.01 instead of header = items_sum?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'IEEE-754 binary floating-point arithmetic introduces tiny representation rounding errors (e.g. 1e-13) across summed fractions.',
+          explanation: 'Using an explicit cent-level epsilon (or DECIMAL types) prevents false failures from IEEE-754 representation drift.',
+        },
+        {
+          label: 'B',
+          text: 'SQL prohibits comparing two numeric columns with =.',
+          explanation: 'Exact = is valid SQL syntax, just brittle on binary floats.',
+        },
+        {
+          label: 'C',
+          text: 'Line items never add up to order headers in retail.',
+          explanation: 'Reconciled invoices should match header totals within rounding precision.',
+        },
+        {
+          label: 'D',
+          text: 'ABS() converts strings into timestamps.',
+          explanation: 'ABS() computes numeric absolute value.',
+        },
+      ],
+    },
+    {
+      id: 'q4-yoy-completeness',
+      prompt: 'In world_bank_indicators, 3 countries in East Asia & Pacific have non-null GDP in 2022 yet NULL GDP in 2023. What happens if a dashboard plots raw SUM(gdp_usd) by year?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'SQL automatically imputes missing countries from 2022.',
+          explanation: 'SQL SUM skips NULLs silently without carrying forward prior-year values.',
+        },
+        {
+          label: 'B',
+          text: 'DuckDB throws a divide-by-zero exception.',
+          explanation: 'SUM skips NULL values cleanly without throwing an error.',
+        },
+        {
+          label: 'C',
+          text: 'The 2023 total exceeds the true GDP.',
+          explanation: 'Missing non-null entries understate the regional sum rather than overstating it.',
+        },
+        {
+          label: 'D',
+          text: 'The 2023 regional total appears artificially lower solely due to reporting lag, misrepresenting completeness gaps as real economic decline.',
+          explanation: 'Always pair YoY aggregate KPIs with completeness-gap checks and balanced entity cohorts.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (pin both source and target reconciliation queries to a shared cutoff watermark), 2-C (combine COUNT DISTINCT, SUM
+    parity, and key-level EXCEPT diffs), 3-A (guard against IEEE-754 float rounding with decimal types or cent tolerance), 4-D (audit YoY completeness gaps before comparing multi-year sums).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'datafold/data-diff: Cross-Database Table Diffing Concepts',
+      url: 'https://github.com/datafold/data-diff',
+      note: 'Efficient checksum bisection and primary-key reconciliation patterns across heterogeneous SQL engines.',
+    },
+    {
+      title: 'DuckDB Documentation: Set Operations (EXCEPT / INTERSECT)',
+      url: 'https://duckdb.org/docs/sql/query_syntax/setops.html',
+      note: 'Exact SQL semantics for identifying symmetric row-level differences across source and target snapshots.',
+    },
+    {
+      title: 'dbt-audit-helper Package',
+      url: 'https://github.com/dbt-labs/dbt-audit-helper',
+      note: 'Battle-tested SQL macros for comparing row counts, column values, and full relation parity during migrations.',
+    },
+  ]}
+/>

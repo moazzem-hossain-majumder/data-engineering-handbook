@@ -1,0 +1,63 @@
+---
+title: 'Lab 05: Kafka Windowed Aggregation and Watermarks'
+labNumber: 5
+module: streaming
+difficulty: intermediate
+estimatedMinutes: 55
+prerequisites:
+  - kafka-architecture-topics-and-partitions
+  - windowing-tumbling-sliding-session
+  - watermarks-and-late-data-handling
+folder: labs/05-kafka-windowed-aggregation
+stack:
+  - Redpanda (Kafka API)
+  - Python 3.11
+  - confluent-kafka
+  - PyArrow
+  - pytest
+summary: Produce keyed NYC Yellow Taxi events to a real Kafka-compatible Redpanda broker, compute 5-minute event-time tumbling aggregations with bounded watermarks, and route stragglers to a dead-letter topic.
+lastReviewed: '2026-12-02'
+---
+
+## Goal
+
+Run an end-to-end streaming pipeline against a real Kafka-compatible broker (`redpanda`) where messages are partitioned deterministically by pickup zone, aggregated into 5-minute event-time tumbling windows, checked against a advancing watermark, and safely committed via manual offset commits.
+
+## Architecture Overview
+
+1. `redpanda` runs a single-broker KRaft Kafka-compatible cluster with zero external ZooKeeper dependency.
+2. `solution/stream_agg.py` creates partitioned topics (`taxi.pickups.v1` and `taxi.pickups.dlq`), publishes NYC Yellow Taxi events keyed by `pu_location_id` with `enable.idempotence=True`, and polls records with `enable.auto.commit=False`.
+3. Events arriving past the bounded out-of-orderness watermark (`T_max - max_lateness_seconds`) are forwarded to the DLQ topic instead of corrupting already-emitted window sums, and consumer offsets commit synchronously only after window aggregation finishes.
+
+## Workspace Layout
+
+```text
+labs/05-kafka-windowed-aggregation/
+  README.md
+  Dockerfile
+  docker-compose.yml
+  requirements.txt
+  starter/
+    stream_agg.py
+  solution/
+    stream_agg.py
+  tests/
+    test_kafka_lab.py
+```
+
+## Quick Start Commands
+
+Bring up Redpanda, run the integration test suite comparing starter bugs against the keyed solution, and clean up containers:
+
+```bash
+cd labs/05-kafka-windowed-aggregation
+docker compose up -d redpanda
+docker compose run --rm worker pytest -q tests/test_kafka_lab.py
+docker compose down -v
+```
+
+## Acceptance Criteria
+
+- Window counts and revenues in `solution/stream_agg.py` match the exact event-time reference computation for all on-time events.
+- Late events behind `watermark` are captured in `dlq_count` and routed to the dead-letter topic.
+- Synchronous manual offset commits (`commit(asynchronous=False)`) prevent duplicate reprocessing when a consumer rejoins the same `group.id`.

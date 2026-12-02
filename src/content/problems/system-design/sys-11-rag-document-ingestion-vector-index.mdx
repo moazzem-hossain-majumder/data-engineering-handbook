@@ -1,0 +1,59 @@
+---
+id: sys-11-rag-document-ingestion-vector-index
+title: Enterprise RAG Document Ingestion and Incremental Vector Index Pipeline
+type: system-design
+difficulty: intermediate
+module: data-engineering-system-design
+tags:
+  - vector-search
+  - rag
+  - embeddings
+  - incremental
+  - governance
+prompt: 'Design an incremental unstructured document ingestion and vector indexing pipeline syncing 50 million enterprise files (PDFs, Confluence, Slack, Google Docs; 500k file updates/day) into a hybrid dense+BM25 vector store within 5 minutes of source edit while enforcing document-level ACL permissions.'
+starterCode: |
+  1. Back-of-envelope sizing (corpus docs, chunks, 1536-d vector RAM/disk, daily embedding throughput):
+     - ...
+  2. Incremental change detection, parsing & deterministic chunking:
+     - ...
+  3. GPU embedding batching & atomic vector upsert/delete:
+     - ...
+  4. Document-level ACL synchronization & evaluation guardrails:
+     - ...
+hints:
+  - '50M docs * ~20 chunks/doc = 1B vectors! At 1536 float32 dimensions (6 KB/vector), raw vectors take 6 TB RAM; apply scalar int8 or binary quantization (4x-32x smaller) + disk-backed HNSW/DiskANN so query nodes stay affordable.'
+  - 'Never re-embed unchanged chunks on a minor doc edit: hash each chunk text (SHA-256) and diff against stored chunk_hashes so editing 1 paragraph of a 100-page PDF re-embeds only 1-2 chunks.'
+  - 'Enforce source ACLs at retrieval time (pre-filtering or metadata filter on allowed_principal_ids) AND sync permission changes on a separate fast lane (<60s) without waiting for document re-embedding.'
+solution: |
+  1. Back-of-Envelope Sizing:
+     - Corpus: 50M documents * avg 15 chunks = 750M chunks (plus 500k modified docs/day = ~7.5M chunk mutations/day, ~87 chunks/sec sustained, ~500 chunks/sec burst).
+     - Vector Memory/Storage: 750M vectors * 1536 dims * 4 bytes (FP32) = 4.6 TB raw vectors (plus ~1.5x HNSW graph overhead = ~6.9 TB RAM!). Applying int8 scalar quantization (1.5 KB/vector) + DiskANN/Qdrant mmap NVMe cuts RAM footprint to ~450 GB hot graph pointers + 1.5 TB NVMe SSD.
+     - Metadata & Chunk Text Store: 750M chunks * 1.5 KB text/metadata = ~1.12 TB in Iceberg/S3 + PostgreSQL/Qdrant payload index.
+
+  2. Incremental CDC, Parsing & Content-Addressed Chunking:
+     - Source connectors (Google Drive webhooks, Slack Events API, Confluence incremental polling) push `doc_updated` / `doc_deleted` events into Kafka `rag.doc.events.v1` (32 partitions, keyed by `doc_id`).
+     - Stateless parser workers (Rust/Python + Unstructured/PyMuPDF + OCR queue for scanned PDFs) extract Markdown, split into overlapping 512-token semantic chunks, and compute `chunk_hash = sha256(normalized_text)` with deterministic `chunk_id = sha256(doc_id + ":" + chunk_index)`.
+     - Workers check the `chunk_manifest` state table (DynamoDB/Postgres): unchanged `chunk_hash` values are skipped immediately (~85% embedding API/GPU savings on document edits), while obsolete trailing chunks are tombstoned for deletion.
+
+  3. Embedding Pipeline & Atomic Index Upsert:
+     - Modified chunks route to `rag.chunks.to_embed.v1`, consumed by micro-batched GPU workers (batch size 128, vLLM/TEI running BGE/E5 or OpenAI/Vertex batch endpoint with token-bucket rate limiting and DLQ for corrupt files).
+     - Workers write `(vector_int8, sparse_bm25_tokens, doc_id, acl_group_ids, updated_at)` atomically to Qdrant/Milvus/OpenSearch hybrid index, then commit the updated `chunk_manifest` version in Iceberg/Postgres so search never returns stale orphan chunks.
+
+  4. ACL Fast-Lane & Quality Controls:
+     - Permission changes (e.g., employee leaves a Slack channel or Drive folder flips from Private to Restricted) flow on a dedicated high-priority Kafka topic `rag.acl.updates.v1` updating vector payload `acl_group_ids` in <30 seconds without re-computing embeddings.
+     - Retrieval queries always inject the caller's `user_principals` filter *inside* the vector DB search (`filter: acl_group_ids IN caller_principals`) rather than post-filtering top-K results (which leaks empty results or unauthorized snippets).
+     - Nightly automated RAG evaluation runs golden Q&A recall@10 checks against Iceberg chunk snapshots before promoting new chunking or embedding model versions via blue-green alias swap.
+tradeoffs:
+  - 'Using int8 scalar quantization plus NVMe-backed DiskANN/mmap instead of pure in-memory FP32 HNSW cuts vector cluster RAM costs by ~10x, adding ~3-8ms disk seek latency while preserving >98% recall@10.'
+  - 'Content-addressing chunks by SHA-256 hash avoids re-embedding unchanged sections when a large document is edited, requiring a chunk_manifest lookup table per document.'
+  - 'Separating ACL metadata updates onto a fast-lane topic guarantees revoked permissions take effect within 30 seconds without burning GPU cycles re-embedding text.'
+explanation: 'Production RAG pipelines fail silently on stale deleted chunks, skyrocketing FP32 memory bills, and leaked permissions. Combining content-addressed incremental chunk diffing, quantized hybrid vector storage, and a dedicated ACL metadata fast lane keeps retrieval fresh, secure, and cost-effective.'
+---
+
+An enterprise AI assistant indexes 50 million internal documents across Google Drive, Confluence, Jira, and Slack, receiving 500,000 document creates, edits, permission changes, and deletions per day.
+
+Design a RAG document ingestion and vector indexing pipeline that:
+
+- Reflects text edits and deletions in search results within 5 minutes and permission revocations within 60 seconds.
+- Avoids re-embedding unchanged pages when a large document is lightly edited.
+- Fits 750 million vectors into a cost-efficient serving cluster while enforcing strict document-level ACLs.

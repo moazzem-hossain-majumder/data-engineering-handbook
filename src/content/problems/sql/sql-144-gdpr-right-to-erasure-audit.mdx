@@ -1,0 +1,137 @@
+---
+id: sql-144-gdpr-right-to-erasure-audit
+title: GDPR Right-to-Erasure Anonymization and Ledger Audit
+type: sql
+difficulty: advanced
+module: governance-and-security
+tags:
+  - governance
+  - gdpr
+  - anonymization
+  - retail
+datasets:
+  - retail_customers
+  - retail_orders
+prompt: "Implement a GDPR Article 17 Right-to-Erasure view over retail_customers (WHERE customer_id <= 20) joined with retail_orders so personal identifiers are scrubbed for erasure requests while accounting totals remain exact. Define erasure_requests(customer_id) with rows (3), (7), (12), and (18). Pre-aggregate retail_orders by customer_id (orders_count, lifetime_spend), LEFT JOIN from filtered retail_customers c and erasure_requests e. For erased customers set erasure_status = 'ERASED', display_name = 'REDACTED', city = 'REDACTED', and audit_receipt = sha256(CAST(c.customer_id AS VARCHAR) || ':gdpr-erased'); for remaining customers set erasure_status = 'ACTIVE', display_name = c.first_name || ' ' || c.last_name, city = c.city, and audit_receipt = NULL. Return customer_id, erasure_status, display_name, city, country, orders_count (COALESCE(o.orders_count, 0)), lifetime_spend (ROUND(COALESCE(o.lifetime_spend, 0.0), 2)), and audit_receipt, ordered by c.customer_id ASC."
+starterCode: |
+  WITH erasure_requests(customer_id) AS (
+    VALUES (3), (7), (12), (18)
+  ),
+  customer_orders AS (
+    SELECT
+      customer_id,
+      COUNT(*) AS orders_count,
+      SUM(total) AS lifetime_spend
+    FROM retail_orders
+    GROUP BY customer_id
+  )
+  SELECT
+    c.customer_id,
+    CASE WHEN e.customer_id IS NOT NULL THEN 'ERASED' ELSE 'ACTIVE' END AS erasure_status,
+    c.country,
+    COALESCE(o.orders_count, 0) AS orders_count
+  FROM retail_customers c
+  LEFT JOIN erasure_requests e
+    ON e.customer_id = c.customer_id
+  LEFT JOIN customer_orders o
+    ON o.customer_id = c.customer_id
+  WHERE c.customer_id <= 20
+  -- Add scrubbed display_name, city, lifetime_spend, and audit_receipt
+  ORDER BY c.customer_id ASC;
+hints:
+  - 'Pre-aggregate retail_orders by customer_id before joining so every customer remains at 1 row.'
+  - "Use CASE WHEN e.customer_id IS NOT NULL THEN 'REDACTED' ELSE ... END for both display_name and city."
+  - "Generate audit_receipt = CASE WHEN e.customer_id IS NOT NULL THEN sha256(CAST(c.customer_id AS VARCHAR) || ':gdpr-erased') ELSE NULL END and order by c.customer_id ASC."
+expectedQuery: |
+  WITH erasure_requests(customer_id) AS (
+    VALUES (3), (7), (12), (18)
+  ),
+  customer_orders AS (
+    SELECT
+      customer_id,
+      COUNT(*) AS orders_count,
+      SUM(total) AS lifetime_spend
+    FROM retail_orders
+    GROUP BY customer_id
+  )
+  SELECT
+    c.customer_id,
+    CASE
+      WHEN e.customer_id IS NOT NULL THEN 'ERASED'
+      ELSE 'ACTIVE'
+    END AS erasure_status,
+    CASE
+      WHEN e.customer_id IS NOT NULL THEN 'REDACTED'
+      ELSE c.first_name || ' ' || c.last_name
+    END AS display_name,
+    CASE
+      WHEN e.customer_id IS NOT NULL THEN 'REDACTED'
+      ELSE c.city
+    END AS city,
+    c.country,
+    COALESCE(o.orders_count, 0) AS orders_count,
+    ROUND(COALESCE(o.lifetime_spend, 0.0), 2) AS lifetime_spend,
+    CASE
+      WHEN e.customer_id IS NOT NULL THEN sha256(CAST(c.customer_id AS VARCHAR) || ':gdpr-erased')
+      ELSE NULL
+    END AS audit_receipt
+  FROM retail_customers c
+  LEFT JOIN erasure_requests e
+    ON e.customer_id = c.customer_id
+  LEFT JOIN customer_orders o
+    ON o.customer_id = c.customer_id
+  WHERE c.customer_id <= 20
+  ORDER BY c.customer_id ASC;
+orderByMatters: true
+solution: |
+  WITH erasure_requests(customer_id) AS (
+    VALUES (3), (7), (12), (18)
+  ),
+  customer_orders AS (
+    SELECT
+      customer_id,
+      COUNT(*) AS orders_count,
+      SUM(total) AS lifetime_spend
+    FROM retail_orders
+    GROUP BY customer_id
+  )
+  SELECT
+    c.customer_id,
+    CASE
+      WHEN e.customer_id IS NOT NULL THEN 'ERASED'
+      ELSE 'ACTIVE'
+    END AS erasure_status,
+    CASE
+      WHEN e.customer_id IS NOT NULL THEN 'REDACTED'
+      ELSE c.first_name || ' ' || c.last_name
+    END AS display_name,
+    CASE
+      WHEN e.customer_id IS NOT NULL THEN 'REDACTED'
+      ELSE c.city
+    END AS city,
+    c.country,
+    COALESCE(o.orders_count, 0) AS orders_count,
+    ROUND(COALESCE(o.lifetime_spend, 0.0), 2) AS lifetime_spend,
+    CASE
+      WHEN e.customer_id IS NOT NULL THEN sha256(CAST(c.customer_id AS VARCHAR) || ':gdpr-erased')
+      ELSE NULL
+    END AS audit_receipt
+  FROM retail_customers c
+  LEFT JOIN erasure_requests e
+    ON e.customer_id = c.customer_id
+  LEFT JOIN customer_orders o
+    ON o.customer_id = c.customer_id
+  WHERE c.customer_id <= 20
+  ORDER BY c.customer_id ASC;
+explanation: Anonymizing personal fields and issuing a SHA-256 compliance receipt for erased customers fulfills GDPR Article 17 without breaking historical revenue reconciliation in retail_orders.
+---
+
+GDPR Right-to-Erasure pipelines must remove directly identifying attributes (`first_name`, `last_name`, `city`) upon deletion request without deleting statutory financial invoices (`retail_orders`).
+
+Given `erasure_requests` for `customer_id IN (3, 7, 12, 18)` across `retail_customers` (`WHERE customer_id <= 20`):
+
+1. Pre-aggregate `retail_orders` by `customer_id` (`orders_count`, `lifetime_spend`).
+2. `LEFT JOIN` `erasure_requests` and `customer_orders` onto `retail_customers`.
+3. Scrub `display_name` and `city` to `'REDACTED'` for erased customers while emitting `audit_receipt = sha256(CAST(c.customer_id AS VARCHAR) || ':gdpr-erased')` and retaining exact `orders_count` and `lifetime_spend`.
+
+Order by `customer_id ASC`.

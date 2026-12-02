@@ -1,0 +1,193 @@
+---
+id: mod-19-semantic-layer-metrics-model
+title: Semantic Layer Metrics Model and Fan-Out Prevention
+type: modeling
+difficulty: intermediate
+module: serving-and-analytics-engineering
+tags:
+  - semantic-layer
+  - metrics
+  - metricflow
+  - fan-out
+  - analytics-engineering
+datasets:
+  - retail_orders
+  - retail_order_items
+  - retail_customers
+prompt: 'Design a warehouse semantic layer model (base dimensional tables plus metric definition registry and fan-out-safe rollup views) for retail_orders, retail_order_items, and retail_customers so BI tools compute AOV, net revenue, and repeat-customer rate identically without join fan-out.'
+starterCode: |
+  -- 1. Core dimensional models (semantic entities & grains):
+  CREATE TABLE mart_customers (
+    ...
+  );
+
+  CREATE TABLE mart_orders (
+    ...
+  );
+
+  CREATE TABLE mart_order_items (
+    ...
+  );
+
+  -- 2. Semantic metric catalog & dimension governance tables:
+  CREATE TABLE semantic_metric_catalog (
+    ...
+  );
+
+  -- 3. Fan-out-safe semantic query patterns (order-grain vs line-grain metrics):
+hints:
+  - 'Separate order-grain measures (order_count, shipping_fee, discount_amount) in mart_orders from line-grain measures (gross_item_revenue, unit_quantity) in mart_order_items instead of joining both before aggregating.'
+  - 'Compute ratio metrics such as Average Order Value (AOV = SUM(net_order_revenue) / COUNT(DISTINCT order_id)) and Repeat Customer Rate only after pre-aggregating each base table to a common entity grain (customer_id, order_month).'
+  - 'Register canonical SQL expressions, grain, additive behavior, and owner metadata in semantic_metric_catalog so BI dashboards, reverse ETL, and LLM tools consume one governed definition.'
+solution: |
+  -- Entity: Customer (1 row per customer_id)
+  CREATE TABLE mart_customers (
+    customer_id VARCHAR(64) PRIMARY KEY,
+    acquisition_channel VARCHAR(64) NOT NULL,
+    country_code CHAR(2) NOT NULL,
+    first_order_date DATE NOT NULL,
+    customer_segment VARCHAR(32) NOT NULL
+  );
+
+  -- Entity: Order (1 row per order_id; holds order-level measures to prevent fan-out)
+  CREATE TABLE mart_orders (
+    order_id VARCHAR(64) PRIMARY KEY,
+    customer_id VARCHAR(64) NOT NULL REFERENCES mart_customers(customer_id),
+    order_date DATE NOT NULL,
+    order_status VARCHAR(32) NOT NULL,
+    shipping_fee NUMERIC(12, 2) NOT NULL DEFAULT 0,
+    order_discount_amount NUMERIC(12, 2) NOT NULL DEFAULT 0,
+    is_first_order BOOLEAN NOT NULL
+  );
+
+  -- Entity: Order Line Item (1 row per order_item_id; holds item-level measures)
+  CREATE TABLE mart_order_items (
+    order_item_id VARCHAR(64) PRIMARY KEY,
+    order_id VARCHAR(64) NOT NULL REFERENCES mart_orders(order_id),
+    product_id VARCHAR(64) NOT NULL,
+    category_name VARCHAR(64) NOT NULL,
+    quantity INTEGER NOT NULL CHECK (quantity > 0),
+    unit_price NUMERIC(12, 2) NOT NULL CHECK (unit_price >= 0),
+    item_gross_revenue NUMERIC(12, 2) NOT NULL
+  );
+
+  -- Semantic Layer Governance Catalog (mirrors MetricFlow / dbt Semantic Layer definitions)
+  CREATE TABLE semantic_metric_catalog (
+    metric_name VARCHAR(100) PRIMARY KEY,
+    metric_type VARCHAR(32) NOT NULL CHECK (metric_type IN ('simple', 'ratio', 'derived', 'cumulative')),
+    entity_grain VARCHAR(64) NOT NULL,
+    numerator_expression TEXT NOT NULL,
+    denominator_expression TEXT,
+    filter_predicate TEXT,
+    is_additive_across_dimensions BOOLEAN NOT NULL,
+    owner_team VARCHAR(64) NOT NULL,
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
+
+  INSERT INTO semantic_metric_catalog (
+    metric_name, metric_type, entity_grain, numerator_expression,
+    denominator_expression, filter_predicate, is_additive_across_dimensions, owner_team
+  ) VALUES
+  (
+    'net_order_revenue',
+    'derived',
+    'order_id',
+    'SUM(item_gross_revenue) - MAX(order_discount_amount)',
+    NULL,
+    'order_status = ''completed''',
+    TRUE,
+    'analytics-engineering'
+  ),
+  (
+    'average_order_value',
+    'ratio',
+    'order_id',
+    'SUM(net_order_revenue)',
+    'COUNT(DISTINCT order_id)',
+    'order_status = ''completed''',
+    FALSE,
+    'analytics-engineering'
+  ),
+  (
+    'repeat_customer_rate',
+    'ratio',
+    'customer_id',
+    'COUNT(DISTINCT CASE WHEN completed_orders >= 2 THEN customer_id END)',
+    'COUNT(DISTINCT customer_id)',
+    NULL,
+    FALSE,
+    'growth-analytics'
+  );
+
+  -- Verification Query 1: Fan-out-safe AOV and Net Revenue by Acquisition Channel and Month
+  -- Pre-aggregate line items to order_id BEFORE joining order-level shipping/discounts
+  WITH order_line_totals AS (
+    SELECT
+      order_id,
+      SUM(item_gross_revenue) AS gross_item_revenue,
+      SUM(quantity) AS total_units
+    FROM mart_order_items
+    GROUP BY order_id
+  ),
+  order_facts AS (
+    SELECT
+      o.order_id,
+      o.customer_id,
+      DATE_TRUNC('month', o.order_date)::DATE AS order_month,
+      COALESCE(l.gross_item_revenue, 0) - o.order_discount_amount AS net_order_revenue,
+      o.shipping_fee,
+      COALESCE(l.total_units, 0) AS total_units
+    FROM mart_orders o
+    LEFT JOIN order_line_totals l
+      ON o.order_id = l.order_id
+    WHERE o.order_status = 'completed'
+  )
+  SELECT
+    of.order_month,
+    c.acquisition_channel,
+    COUNT(DISTINCT of.order_id) AS completed_orders,
+    SUM(of.net_order_revenue) AS net_revenue,
+    SUM(of.shipping_fee) AS total_shipping_fee,
+    ROUND(SUM(of.net_order_revenue) / NULLIF(COUNT(DISTINCT of.order_id), 0), 2) AS average_order_value
+  FROM order_facts of
+  JOIN mart_customers c
+    ON of.customer_id = c.customer_id
+  GROUP BY of.order_month, c.acquisition_channel
+  ORDER BY of.order_month DESC, net_revenue DESC;
+
+  -- Verification Query 2: Repeat Customer Rate by Acquisition Cohort
+  WITH customer_monthly_orders AS (
+    SELECT
+      o.customer_id,
+      DATE_TRUNC('month', o.order_date)::DATE AS activity_month,
+      COUNT(DISTINCT o.order_id) AS completed_orders
+    FROM mart_orders o
+    WHERE o.order_status = 'completed'
+    GROUP BY o.customer_id, DATE_TRUNC('month', o.order_date)::DATE
+  )
+  SELECT
+    cmo.activity_month,
+    c.acquisition_channel,
+    COUNT(DISTINCT cmo.customer_id) AS active_customers,
+    COUNT(DISTINCT CASE WHEN cmo.completed_orders >= 2 THEN cmo.customer_id END) AS repeat_customers,
+    ROUND(
+      100.0 * COUNT(DISTINCT CASE WHEN cmo.completed_orders >= 2 THEN cmo.customer_id END)
+      / NULLIF(COUNT(DISTINCT cmo.customer_id), 0),
+      2
+    ) AS repeat_customer_rate_pct
+  FROM customer_monthly_orders cmo
+  JOIN mart_customers c
+    ON cmo.customer_id = c.customer_id
+  GROUP BY cmo.activity_month, c.acquisition_channel
+  ORDER BY cmo.activity_month DESC, c.acquisition_channel;
+rubric:
+  - 'Declares distinct physical tables per entity grain (mart_customers, mart_orders, mart_order_items) with explicit primary and foreign keys.'
+  - 'Includes a semantic metric catalog/registry defining metric type, entity grain, filter predicates, and additivity rules.'
+  - 'Pre-aggregates line-item measures to order_id before combining with order-level discounts or shipping fees to eliminate join fan-out.'
+  - 'Computes non-additive ratio metrics (AOV and repeat customer rate) from summed numerators and denominators rather than averaging pre-computed ratios.'
+explanation: 'Joining order headers directly to order line items multiplies order-level fields like shipping_fee and order_discount_amount by the number of items in the basket. A semantic layer resolves this by binding every measure to its native entity grain, pre-aggregating each grain independently, and assembling ratio metrics only at the final grouping level.'
+---
+
+Finance reports one number for Average Order Value (AOV) in Looker, while Marketing reports a 14% higher figure in Tableau using `retail_orders` and `retail_order_items`. Investigation reveals that Marketing joined `retail_orders` directly to `retail_order_items`, causing order-level discounts and shipping fees to multiply per line item, and averaged daily AOV ratios instead of weighting by order volume.
+
+Design the warehouse dimensional models, semantic metric catalog table, and fan-out-safe verification SQL queries so every downstream BI dashboard and reverse ETL consumer computes `net_order_revenue`, `average_order_value`, and `repeat_customer_rate` identically.

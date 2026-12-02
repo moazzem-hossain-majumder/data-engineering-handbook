@@ -1,0 +1,312 @@
+---
+title: Case Study E-Commerce Ledger and Inventory
+description: Architect an auditable e-commerce order, inventory reservation, and double-entry financial ledger pipeline with transactional outbox CDC and ACID reconciliation.
+track: career
+module: data-engineering-system-design
+moduleNumber: 19
+order: 5
+difficulty: advanced
+estimatedMinutes: 30
+prerequisites:
+  - batch-streaming-lambda-and-kappa-tradeoffs
+  - acid-and-isolation-levels
+tags:
+  - case-study
+  - ecommerce
+  - ledger
+  - transactional-outbox
+  - reconciliation
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+In clickstream analytics, losing `0.1%` of page views is a minor statistical footnote. In an e-commerce checkout and financial ledger system, losing a single `order_paid` event, double-charging a customer on retry, or overselling the last unit of inventory triggers chargebacks, negative cash balances, and failed external financial audits. Designing an e-commerce order, inventory, and ledger lakehouse requires **strict ACID boundaries on OLTP writes**, **dual-write prevention via the transactional outbox**, **idempotent event consumers**, and **automated double-entry reconciliation** in the warehouse.
+
+## Core idea
+
+An e-commerce ledger and inventory architecture separates **authoritative transactional state** from **analytical reporting and backfills** without dropping a single cent:
+
+1. **OLTP Atomic Checkout + Transactional Outbox:**
+   Never commit a database `INSERT INTO orders` and then fire an independent `kafka.send(...)` call; if the process crashes between the two calls, the database and stream diverge permanently (**dual-write bug**). Instead, inside a single PostgreSQL ACID transaction, update `inventory_stock` (`WHERE available >= qty`), insert `orders`, append balanced **double-entry ledger lines** (`DEBIT buyer_receivable`, `CREDIT merchant_revenue`, `CREDIT tax_payable`), and insert an event row into `outbox_events`.
+2. **Debezium WAL Tail -> Kafka -> Lakehouse:**
+   Debezium tails Postgres Write-Ahead Log (WAL) changes on `outbox_events` (or core order/ledger tables) into Kafka with at-least-once delivery. Downstream consumers deduplicate strictly using an immutable `idempotency_key` (`transaction_id` or `lsn + table_pk`).
+3. **Immutable Double-Entry Ledger (No In-Place Overwrites):**
+   Financial ledgers NEVER execute `UPDATE ledger_entries SET amount = ...` when a refund or chargeback occurs. Instead, append a compensating **reversal entry** (`CREDIT buyer_receivable`, `DEBIT merchant_revenue`) referencing `parent_entry_id`. Every snapshot balance is reproducible by summing signed entries (`SUM(debit) - SUM(credit) == 0`).
+4. **Accumulating Snapshot + Automated Reconciliation Gates:**
+   In the lakehouse (Iceberg/Delta), model orders cleanly across `order_created`, `payment_captured`, `shipped`, and `refunded` milestones while running automated reconciliation assertions comparing order headers (`retail_orders.total`) against line-item totals (`SUM(unit_price * quantity)`).
+
+```mermaid
+flowchart LR
+  App["Checkout Service"] -->|"Single ACID Tx"| PG["Postgres (Orders + Inventory + Ledger + Outbox)"]
+  PG -->|"WAL Logical Replication"| Deb["Debezium CDC Connector"]
+  Deb -->|"Keyed by order_id"| Kafka["Kafka Ledger & Inventory Topics"]
+  Kafka -->|"Idempotent MERGE"| Iceberg["Iceberg Lakehouse (Silver/Gold Ledger)"]
+  Iceberg --> Recon["Automated Double-Entry & Header Reconciliation"]
+```
+
+## Worked example
+
+First, run an automated **header-to-line-item financial reconciliation check** across `retail_orders` and `retail_order_items` in DuckDB, verifying that every single invoice header matches the sum of its line items to the cent:
+
+```sql
+WITH line_totals AS (
+  SELECT
+    invoice_id,
+    COUNT(*) AS line_count,
+    SUM(quantity) AS total_units,
+    ROUND(SUM(unit_price * quantity), 2) AS computed_line_total
+  FROM retail_order_items
+  GROUP BY invoice_id
+),
+reconciled AS (
+  SELECT
+    o.invoice_id,
+    o.billing_country,
+    ROUND(o.total, 2) AS header_total,
+    lt.computed_line_total,
+    ROUND(o.total - lt.computed_line_total, 2) AS variance_amount
+  FROM retail_orders o
+  JOIN line_totals lt
+    ON lt.invoice_id = o.invoice_id
+)
+SELECT
+  COUNT(*) AS audited_invoices,
+  COUNT(*) FILTER (WHERE ABS(variance_amount) > 0.001) AS mismatched_invoices,
+  ROUND(SUM(header_total), 2) AS total_header_revenue,
+  ROUND(SUM(computed_line_total), 2) AS total_line_revenue
+FROM reconciled;
+```
+
+DuckDB output:
+
+```text
+audited_invoices | mismatched_invoices | total_header_revenue | total_line_revenue
+-----------------+---------------------+----------------------+-------------------
+             412 |                   0 |              2328.60 |            2328.60
+```
+
+All `412` invoices reconcile with `0` mismatched invoices and identical `2328.60` totals across order headers and line items.
+
+Second, implement a Python **idempotent double-entry ledger & inventory reservation processor** that enforces atomic stock bounds, blocks duplicate replay via `idempotency_key`, handles partial refunds via compensating entries, and verifies the zero-sum double-entry accounting invariant (`SUM(debits) == SUM(credits)`):
+
+```python
+class OrderLedgerSystem:
+    def __init__(self, initial_stock: dict[str, int]) -> None:
+        self.stock = dict(initial_stock)
+        self.seen_keys: set[str] = set()
+        self.ledger: list[dict] = []
+
+    def process_order(self, idempotency_key: str, order_id: str, sku: str, qty: int, amount_cents: int) -> str:
+        if idempotency_key in self.seen_keys:
+            return "SKIPPED_DUPLICATE"
+        if self.stock.get(sku, 0) < qty:
+            return "REJECTED_OUT_OF_STOCK"
+
+        # Atomic reservation + balanced double-entry postings
+        self.stock[sku] -= qty
+        self.ledger.append({"order_id": order_id, "account": "cash_clearing", "debit": amount_cents, "credit": 0})
+        self.ledger.append({"order_id": order_id, "account": "merchant_revenue", "debit": 0, "credit": amount_cents})
+        self.seen_keys.add(idempotency_key)
+        return "POSTED"
+
+    def refund_order(self, idempotency_key: str, order_id: str, sku: str, qty: int, amount_cents: int) -> str:
+        if idempotency_key in self.seen_keys:
+            return "SKIPPED_DUPLICATE"
+        self.stock[sku] += qty
+        # Append compensating reversal instead of mutating historical rows
+        self.ledger.append({"order_id": order_id, "account": "merchant_revenue", "debit": amount_cents, "credit": 0})
+        self.ledger.append({"order_id": order_id, "account": "cash_clearing", "debit": 0, "credit": amount_cents})
+        self.seen_keys.add(idempotency_key)
+        return "REFUNDED"
+
+
+sys = OrderLedgerSystem({"SKU-ROCK-01": 5})
+print("Order 1:", sys.process_order("idem-ord-1", "ORD-100", "SKU-ROCK-01", 2, 1980))
+print("Order 1 retry:", sys.process_order("idem-ord-1", "ORD-100", "SKU-ROCK-01", 2, 1980))
+print("Order 2 oversell:", sys.process_order("idem-ord-2", "ORD-101", "SKU-ROCK-01", 4, 3960))
+print("Order 1 refund:", sys.refund_order("idem-ref-1", "ORD-100", "SKU-ROCK-01", 1, 990))
+
+total_debits = sum(e["debit"] for e in sys.ledger)
+total_credits = sum(e["credit"] for e in sys.ledger)
+net_revenue = sum(e["credit"] - e["debit"] for e in sys.ledger if e["account"] == "merchant_revenue")
+print("Remaining stock:", sys.stock, "| Debits == Credits:", total_debits == total_credits, "| Net revenue cents:", net_revenue)
+```
+
+Python output:
+
+```text
+Order 1: POSTED
+Order 1 retry: SKIPPED_DUPLICATE
+Order 2 oversell: REJECTED_OUT_OF_STOCK
+Order 1 refund: REFUNDED
+Remaining stock: {'SKU-ROCK-01': 4} | Debits == Credits: True | Net revenue cents: 990
+```
+
+Retrying `idem-ord-1` returns `SKIPPED_DUPLICATE` without touching inventory or ledger totals, overselling `4` units when only `3` remain rejects cleanly, and refunding `1` unit appends reversing ledger lines while preserving `total_debits == total_credits` (`2970 == 2970`).
+
+## Common mistakes
+
+- **Dual-writing directly to PostgreSQL and Kafka inside application code without an outbox:** Symptom: 1 out of every 5,000 orders succeeds in Postgres right before a pod OOM-kills, leaving Kafka and the data lake missing the paid order forever. Fix: write the domain row and an `outbox_events` record inside the _same_ database ACID transaction and stream via WAL CDC.
+- **Updating or deleting original ledger rows when a refund or dispute arrives:** Symptom: last month's closed financial statement no longer matches today's rerun of the ledger table, failing SOX/audit checks. Fix: treat financial ledgers as strictly append-only; record refunds, fees, and adjustments as compensating entries with explicit timestamps.
+- **Storing monetary totals as IEEE-754 `FLOAT` instead of integer minor units (`cents`) or `DECIMAL(18, 2)`:** Symptom: `0.1 + 0.2 = 0.30000000000000004` introduces penny discrepancies across millions of ledger lines. Fix: store exact integer cents (`BIGINT`) or fixed-point `DECIMAL`.
+- **Running inventory checks via `SELECT stock` then `UPDATE stock` without row locking or atomic predicates:** Symptom: two concurrent checkout threads both read `stock = 1`, both sell the final unit, and inventory drops to `-1`. Fix: use atomic conditional updates (`UPDATE inventory SET available = available - qty WHERE sku = $1 AND available >= qty`) or serializable transactions.
+
+## Practice
+
+Architect an end-to-end e-commerce order and inventory lakehouse plus high-throughput billing backfill engine:
+
+- <a href={withBase('/problems/sys-03-ecommerce-order-inventory-lakehouse/')}>E-Commerce Order, Inventory, and Ledger Lakehouse</a>: design transactional outbox CDC, double-entry ledger modeling, and
+  ACID reconciliation gates.
+- <a href={withBase('/problems/sys-14-high-throughput-billing-backfill-engine/')}>High-Throughput Billing Backfill Engine</a>: design idempotent replay, checkpointing, and invariant checks for
+  large-scale financial recomputation.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="sysdesign-ecommerce-ledger"
+  questions={[
+    {
+      id: 'q1-outbox',
+      prompt: 'How does the Transactional Outbox pattern eliminate the dual-write failure between Postgres and Kafka?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'It replaces Postgres with CSV files.',
+          explanation: 'Postgres remains the ACID OLTP database.',
+        },
+        {
+          label: 'B',
+          text: 'The service writes the business entity and an outbox event row inside one local ACID transaction, and a CDC connector (Debezium) reliably tails the WAL into Kafka.',
+          explanation: 'Either both rows commit or both roll back, guaranteeing zero lost events.',
+        },
+        {
+          label: 'C',
+          text: 'It sends Kafka messages first and ignores database rollbacks.',
+          explanation: 'Publishing before commit produces phantom events whenever the database rolls back.',
+        },
+        {
+          label: 'D',
+          text: 'It disables Kafka acknowledgments (acks=0).',
+          explanation: 'acks=0 increases message loss rather than preventing dual-write drift.',
+        },
+      ],
+    },
+    {
+      id: 'q2-append-ledger',
+      prompt: 'When a customer receives a partial refund three weeks after purchase, how should an auditable financial ledger record it?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'DELETE the original purchase row from the ledger.',
+          explanation: 'Deleting history destroys auditability and alters past closed periods.',
+        },
+        {
+          label: 'B',
+          text: 'Overwrite the original row amount with SQL UPDATE.',
+          explanation: 'Mutating historical rows breaks period-over-period financial reconciliation.',
+        },
+        {
+          label: 'C',
+          text: 'Append new compensating reversal debit/credit entries referencing the original transaction ID.',
+          explanation: 'Append-only double-entry reversals preserve historical snapshots while reflecting exact current balances.',
+        },
+        {
+          label: 'D',
+          text: 'Store refunds only in Redis.',
+          explanation: 'Financial records require durable ACID storage.',
+        },
+      ],
+    },
+    {
+      id: 'q3-money-type',
+      prompt: 'Which data type should store currency amounts inside financial ledger pipelines to prevent binary rounding drift?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Fixed-point DECIMAL(18, 2) or integer minor currency units (BIGINT cents).',
+          explanation: 'Exact decimal or integer arithmetic prevents floating-point penny drift across aggregations.',
+        },
+        {
+          label: 'B',
+          text: '32-bit IEEE FLOAT (REAL).',
+          explanation: 'Binary floats cannot represent base-10 fractions like 0.01 or 0.20 accurately.',
+        },
+        {
+          label: 'C',
+          text: '64-bit IEEE DOUBLE without rounding.',
+          explanation: 'DOUBLE still accumulates representation drift over millions of additions.',
+        },
+        {
+          label: 'D',
+          text: 'Unparsed VARCHAR strings with currency symbols.',
+          explanation: 'Strings cannot be summed reliably without parsing.',
+        },
+      ],
+    },
+    {
+      id: 'q4-idempotency',
+      prompt: 'Debezium guarantees at-least-once delivery into Kafka. How do downstream warehouse consumers avoid double-counting an order after a consumer restart?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Drop every second Kafka message.',
+          explanation: 'Arbitrarily dropping messages loses real orders.',
+        },
+        {
+          label: 'B',
+          text: 'Restart PostgreSQL daily.',
+          explanation: 'Database restarts do not deduplicate Kafka offsets.',
+        },
+        {
+          label: 'C',
+          text: 'Disable Iceberg ACID snapshots.',
+          explanation: 'ACID commits are essential for atomic merges.',
+        },
+        {
+          label: 'D',
+          text: 'Deduplicate and upsert via Iceberg MERGE keyed on a deterministic event_id / idempotency_key.',
+          explanation: 'Idempotent upserts turn at-least-once delivery into effectively-once table state.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (outbox commits business + event rows in one ACID tx), 2-C (append compensating reversal rows instead of mutating
+    history), 3-A (use BIGINT minor units or DECIMAL), 4-D (deduplicate at-least-once streams via idempotency keys and MERGE).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Debezium: Outbox Event Router Pattern',
+      url: 'https://debezium.io/documentation/reference/stable/transformations/outbox-event-router.html',
+      note: 'Production guide to capturing transactional outbox tables from PostgreSQL WAL into Kafka.',
+    },
+    {
+      title: 'Martin Fowler: Event Sourcing & Double-Entry Ledger Patterns',
+      url: 'https://martinfowler.com/eaaDev/AccountingNarrative.html',
+      note: 'Classic software engineering patterns for immutable, auditable accounting ledgers.',
+    },
+    {
+      title: 'Uber Engineering: Ledger & Payment Consistency',
+      url: 'https://www.uber.com/blog/engineering/',
+      note: 'Case studies on idempotent payment processing, reconciliation, and high-throughput ledger storage.',
+    },
+  ]}
+/>

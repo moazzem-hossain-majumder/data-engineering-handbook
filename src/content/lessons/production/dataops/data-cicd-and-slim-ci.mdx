@@ -1,0 +1,332 @@
+---
+title: Data CI/CD and Slim CI
+description: Combine static SQL linting and unit tests with Slim CI state deferral, data-diff canary gates, and atomic blue-green swaps to deploy pipelines safely.
+track: production
+module: dataops
+moduleNumber: 16
+order: 2
+difficulty: intermediate
+estimatedMinutes: 25
+prerequisites:
+  - git-workflows-and-staging-environments
+tags:
+  - cicd
+  - slim-ci
+  - github-actions
+  - schema-drift
+  - canary
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+A data team wires up a CI job that triggers `dbt build` on every pull request commit across all 850 models in their warehouse. Each push burns 40 minutes of warehouse credits, stalls five engineers waiting in the merge queue, and still misses a bug where an altered `LEFT JOIN` multiplies daily order rows by 3x because the PR only checked `NOT NULL` and `UNIQUE` on an already broken surrogate key. Fast, trustworthy Data CI/CD requires layered checks: cheap static checks first, **Slim CI** to build only modified models and downstream impacts, **data-diff canary gates** comparing staging against production, and **atomic blue-green swaps** on deployment.
+
+## Core idea
+
+A mature Data CI/CD pipeline runs progressively deeper verification stages from seconds to minutes before touching production:
+
+1. **Stage 1: Static and Unit Gates (Seconds, Zero Warehouse Cost):**
+   - Run **SQLFluff** (`sqlfluff lint`) to enforce consistent formatting, explicit column lists, and dialect hygiene.
+   - Run **Python unit tests (`pytest`)** on ingestion extractors, UDFs, and custom parsers using tiny local fixtures or in-memory DuckDB tables.
+   - Validate orchestrator DAG files (`airflow dags list` / `dagster asset check`) so circular dependencies or syntax typos fail before merge.
+2. **Stage 2: Slim CI (`state:modified+ --defer`):**
+   - Compare the PR's compiled `manifest.json` against the latest production `manifest.json` saved from the last `main` deploy.
+   - Build only modified models plus their downstream descendants (`state:modified+`), while `--defer` points unmodified upstream `ref()` calls straight at existing production tables instead of rebuilding unchanged Bronze and Silver layers.
+3. **Stage 3: Data-Diff and Canary Variance Gates:**
+   - Even when SQL tests pass, logic edits can silently shift row counts, null rates, or metric sums. Automated **canary diff gates** compare the PR staging table against production for overlapping dates, flagging schema changes, unexpected null-rate spikes (`> 0.5%`), or row-count variance (`> 2%`) directly in a PR comment.
+4. **Stage 4: Continuous Deployment with Atomic Blue-Green Swaps:**
+   - On merge to `main`, build updated models into a shadow schema or Write-Audit-Publish (WAP) branch, run post-load reconciliation tests, and execute an atomic pointer swap (`ALTER TABLE ... SWAP WITH` or Iceberg snapshot fast-forward) so BI users never query half-written tables.
+   - Immediately after the swap succeeds, upload the fresh production `target/manifest.json` and `run_results.json` to object storage so the very next pull request diffs against current production state.
+5. **Stage 5: Ephemeral PR Schema Teardown and Cost Bounds:**
+   - Trigger an automated `pull_request` `closed` workflow that drops `pr_<number>` schemas and deletes temporary staging prefixes so closed pull requests never leak orphan storage bills.
+   - Restrict CI warehouse sessions with explicit `statement_timeout` limits and smaller CI compute tiers (`X-Small` / bounded worker threads) so runaway SQL edits fail safely without burning monthly budgets.
+
+```mermaid
+flowchart TD
+  Push["PR Commit Pushed"] --> Static["Static Gate (SQLFluff + Pytest + DAG Parse)"]
+  Static -->|"Pass"| Slim["Slim CI (state:modified+ --defer)"]
+  Slim -->|"Build PR Schema"| Diff["Canary Data Diff (Null Rate + Row Variance)"]
+  Diff -->|"Within Threshold"| Merge["Merge to main"]
+  Merge --> WAP["Build Shadow / WAP Snapshot"]
+  WAP -->|"Verify Quality"| Swap["Atomic Pointer Swap to Prod"]
+```
+
+```yaml
+# Illustrative GitHub Actions workflow for Data CI
+name: data-ci
+on:
+  pull_request:
+    paths: ['models/**', 'pipelines/**', 'tests/**']
+
+jobs:
+  static-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install sqlfluff pytest duckdb
+      - run: sqlfluff lint models/
+      - run: pytest -q tests/
+
+  slim-ci-and-diff:
+    needs: static-checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download prod manifest artifact
+        run: aws s3 cp s3://corp-artifacts/prod/manifest.json prod_state/manifest.json
+      - name: Run modified models against deferred prod
+        run: dbt build --select state:modified+ --defer --state prod_state/ --target pr_ci
+      - name: Check row count and null-rate diff
+        run: python scripts/canary_diff.py --pr-schema pr_${{ github.event.number }} --prod-schema prod
+```
+
+## Worked example
+
+First, run a CI schema-drift and null-rate diff audit in DuckDB over `nyc_yellow_taxi`. Treat the first half of January (`< 2024-01-16`) as the production baseline and the second half (`>= 2024-01-16`) as a PR candidate partition, measuring whether `passenger_count` null rate or non-positive fare rate drifted beyond a `0.50` percentage-point CI gate:
+
+```sql
+WITH prod_baseline AS (
+  SELECT
+    COUNT(*) AS total_rows,
+    ROUND(100.0 * COUNT(*) FILTER (WHERE passenger_count IS NULL) / COUNT(*), 2) AS null_passenger_pct,
+    ROUND(100.0 * COUNT(*) FILTER (WHERE fare_amount <= 0) / COUNT(*), 2) AS nonpos_fare_pct
+  FROM nyc_yellow_taxi
+  WHERE pickup_at < TIMESTAMP '2024-01-16 00:00:00'
+),
+pr_candidate AS (
+  SELECT
+    COUNT(*) AS total_rows,
+    ROUND(100.0 * COUNT(*) FILTER (WHERE passenger_count IS NULL) / COUNT(*), 2) AS null_passenger_pct,
+    ROUND(100.0 * COUNT(*) FILTER (WHERE fare_amount <= 0) / COUNT(*), 2) AS nonpos_fare_pct
+  FROM nyc_yellow_taxi
+  WHERE pickup_at >= TIMESTAMP '2024-01-16 00:00:00'
+)
+SELECT
+  p.total_rows AS prod_rows,
+  c.total_rows AS pr_rows,
+  p.null_passenger_pct AS prod_null_pax_pct,
+  c.null_passenger_pct AS pr_null_pax_pct,
+  ROUND(c.null_passenger_pct - p.null_passenger_pct, 2) AS null_rate_diff_pct,
+  ROUND(c.nonpos_fare_pct - p.nonpos_fare_pct, 2) AS bad_fare_diff_pct,
+  CASE
+    WHEN ABS(c.null_passenger_pct - p.null_passenger_pct) > 0.50 THEN 'WARN_NULL_DRIFT'
+    ELSE 'PASS'
+  END AS ci_gate_status
+FROM prod_baseline p
+CROSS JOIN pr_candidate c;
+```
+
+DuckDB output:
+
+```text
+prod_rows | pr_rows | prod_null_pax_pct | pr_null_pax_pct | null_rate_diff_pct | bad_fare_diff_pct | ci_gate_status
+----------+---------+-------------------+-----------------+--------------------+-------------------+----------------
+    18281 |   21197 |              4.34 |            4.97 |               0.63 |              0.06 | WARN_NULL_DRIFT
+```
+
+Even though `bad_fare_diff_pct` shifted by only `0.06` percentage points, `passenger_count` nulls climbed by `0.63` points (`4.34%` to `4.97%`), tripping `WARN_NULL_DRIFT` so a reviewer checks why downstream rides lack passenger counts before promoting.
+
+Second, implement a canary merge-gate script in Python that queries `retail_orders.parquet` from `DATA_DIR`, comparing production totals against a staging filter that accidentally drops small orders (`total <= 1.00`):
+
+```python
+import os
+import pathlib
+import duckdb
+
+data_dir = pathlib.Path(os.environ["DATA_DIR"])
+orders_path = (data_dir / "retail_orders.parquet").as_posix()
+
+con = duckdb.connect()
+prod_stats = con.execute(
+    f"SELECT COUNT(*), ROUND(SUM(total), 2) FROM read_parquet('{orders_path}')"
+).fetchone()
+stg_stats = con.execute(
+    f"SELECT COUNT(*), ROUND(SUM(total), 2) FROM read_parquet('{orders_path}') WHERE total > 1.00"
+).fetchone()
+con.close()
+
+row_diff_pct = abs(stg_stats[0] - prod_stats[0]) / prod_stats[0] * 100
+rev_diff_pct = abs(stg_stats[1] - prod_stats[1]) / prod_stats[1] * 100
+gate = "PASS" if row_diff_pct <= 2.0 and rev_diff_pct <= 2.0 else "BLOCK_MERGE"
+print(f"prod={prod_stats} stg={stg_stats} row_diff={row_diff_pct:.2f}% rev_diff={rev_diff_pct:.2f}% gate={gate}")
+```
+
+Python output:
+
+```text
+prod=(412, 2328.6) stg=(357, 2274.15) row_diff=13.35% rev_diff=2.34% gate=BLOCK_MERGE
+```
+
+Because dropping 55 orders shifts row count by `13.35%` and revenue by `2.34%` (both exceeding the `2.0%` tolerance), the automated gate returns `BLOCK_MERGE` until an engineer either fixes the filter or explicitly documents the expected metric shift.
+
+Key CI/CD release safeguards shown across both gates:
+
+- **Quantitative regression catching:** Standard `unique` and `not_null` assertions pass on the filtered `357` rows, whereas the canary diff catches the `13.35%` volume regression immediately.
+- **Fast local feedback:** Running DuckDB/Parquet parity assertions inside CI runners completes in milliseconds before spinning up heavier production warehouse clusters.
+- **Explicit override audits:** When an intentional business filter shifts metrics beyond `2%`, reviewers record an explicit tolerance override label on the PR rather than bypassing CI altogether.
+
+## Common mistakes
+
+- **Skipping `prod/manifest.json` upload after `main` deployments:** Symptom: Slim CI compares PR commits against an outdated manifest from last month, either rebuilding dozens of unrelated models or missing changes merged yesterday. Fix: publish `target/manifest.json` atomically at the end of every production CD run.
+- **Treating `dbt test` (not_null/unique) as sufficient without quantitative canary diffs:** Symptom: a refactor drops 15% of rows via an accidental `INNER JOIN`, all schema tests pass on the remaining rows, and executive dashboards silently under-report revenue. Fix: add automated row-count and numeric sum variance checks comparing PR staging tables against production.
+- **Using long-lived warehouse credentials inside GitHub Actions secrets:** Symptom: a static admin password or AWS access key leaks in build logs or stays unrotated for years. Fix: authenticate CI runners via short-lived OIDC federation tokens scoped strictly to staging schemas and artifact buckets.
+- **Rebuilding production tables in place with `CREATE OR REPLACE TABLE` before tests finish:** Symptom: a model writes broken rows into `prod.mart_revenue`, subsequent tests fail 3 minutes later, and BI dashboards already served corrupted metrics during that window. Fix: build into a staging/WAP snapshot first, validate all tests, and swap atomically only after checks succeed.
+
+## Practice
+
+Build CI schema-drift diffs, canary variance checks, and manifest impact selection in these exercises:
+
+- <a href={withBase('/problems/sql-139-ci-schema-drift-null-rate-diff/')}>CI Schema Drift and Null Rate Diff</a>: measure column null-rate shifts between production and candidate releases.
+- <a href={withBase('/problems/sql-141-canary-deploy-row-count-variance/')}>Canary Deploy Row Count Variance Check</a>: detect unexpected row-count and total variance before promoting staging builds.
+- <a href={withBase('/problems/py-43-dbt-jinja-manifest-stale-models/')}>Compute dbt Slim CI Stale Model Impact</a>: identify modified models and downstream impacts from manifest hashes.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="dataops-cicd-slim-ci"
+  questions={[
+    {
+      id: 'q1-slim-ci-defer',
+      prompt: 'What does combining state:modified+ with --defer achieve in a PR CI run?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'It skips running tests on modified models.',
+          explanation: 'Slim CI runs tests on all selected modified and downstream models.',
+        },
+        {
+          label: 'B',
+          text: 'It builds only modified models and their downstream descendants in the PR schema while resolving unmodified upstream refs directly to production tables.',
+          explanation: 'Deferral avoids rebuilding unchanged Bronze and Silver tables in every PR.',
+        },
+        {
+          label: 'C',
+          text: 'It defers CI execution until after merge to main.',
+          explanation: 'Slim CI runs on every pull request commit before merge.',
+        },
+        {
+          label: 'D',
+          text: 'It writes modified models straight into the production schema.',
+          explanation: 'PR builds isolate outputs into a dedicated PR schema.',
+        },
+      ],
+    },
+    {
+      id: 'q2-canary-diff',
+      prompt: 'Why do teams pair schema tests (unique, not_null) with canary row-count and aggregate variance diffs in CI?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Canary diffs replace SQL linting.',
+          explanation: 'Static linting and runtime data diffs catch completely different classes of errors.',
+        },
+        {
+          label: 'B',
+          text: 'Unique tests fail whenever row counts decrease.',
+          explanation: 'Unique and not_null tests pass even when an accidental filter drops half the table.',
+        },
+        {
+          label: 'C',
+          text: 'An accidental filter or INNER JOIN can drop 20% of valid rows while remaining unique and non-null, which only quantitative prod-vs-staging diffs expose.',
+          explanation: 'Comparing row counts and revenue sums catches silent logic regressions immediately.',
+        },
+        {
+          label: 'D',
+          text: 'Canary diffs bypass the need for manifest artifacts.',
+          explanation: 'Manifests select what to build; canary diffs validate the resulting data values.',
+        },
+      ],
+    },
+    {
+      id: 'q3-atomic-swap',
+      prompt: 'Why is the Write-Audit-Publish (or blue-green table swap) pattern critical during continuous deployment to production?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'It ensures all quality gates pass on a shadow copy before downstream BI queries ever see the new table state.',
+          explanation: 'Atomic swaps eliminate windows where dashboards read incomplete or failed intermediate builds.',
+        },
+        {
+          label: 'B',
+          text: 'It eliminates storage costs for historical snapshots.',
+          explanation: 'Atomic swaps focus on consistency and isolation, not storage compression.',
+        },
+        {
+          label: 'C',
+          text: 'It allows SQL queries to skip WHERE clauses.',
+          explanation: 'Query semantics are unchanged.',
+        },
+        {
+          label: 'D',
+          text: 'It converts batch SQL into Kafka streams.',
+          explanation: 'WAP applies to batch and lakehouse table commits.',
+        },
+      ],
+    },
+    {
+      id: 'q4-static-first',
+      prompt: 'Why should SQLFluff linting and pytest unit tests run before Slim CI warehouse execution?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'SQLFluff generates production Parquet files.',
+          explanation: 'SQLFluff only lints SQL text.',
+        },
+        {
+          label: 'B',
+          text: 'Warehouse engines refuse queries with trailing whitespace.',
+          explanation: 'Warehouses ignore whitespace; linting improves maintainability.',
+        },
+        {
+          label: 'C',
+          text: 'Pytest compiles dbt manifests.',
+          explanation: 'dbt compiles manifests; pytest validates Python logic.',
+        },
+        {
+          label: 'D',
+          text: 'Static and local unit checks fail in seconds at zero warehouse compute cost, preventing broken commits from spinning up expensive cloud clusters.',
+          explanation: 'Failing fast on cheap runners saves both developer time and warehouse credits.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (state:modified+ with --defer reuses unmodified production tables), 2-C (quantitative canary diffs catch silent row
+    drops that pass uniqueness tests), 3-A (atomic swaps verify shadow builds before exposing changes to BI), 4-D (fast static checks prevent wasting warehouse compute on broken PRs).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'dbt Labs: Continuous Integration and Slim CI',
+      url: 'https://docs.getdbt.com/docs/deploy/continuous-integration',
+      note: 'Reference setup for state:modified+ selection, deferral, and PR schema lifecycle.',
+    },
+    {
+      title: 'SQLFluff Documentation',
+      url: 'https://docs.sqlfluff.com/en/stable/',
+      note: 'Configurable SQL linter and formatter with Jinja and dbt templater support.',
+    },
+    {
+      title: 'Bauplan / Nessie: Write-Audit-Publish for Lakehouses',
+      url: 'https://iceberg.apache.org/docs/latest/branching/',
+      note: 'Validating data branches cleanly before fast-forwarding the production main reference.',
+    },
+  ]}
+/>

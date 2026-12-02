@@ -1,0 +1,62 @@
+---
+id: sys-17-interview-ab-experimentation-assignment-metrics
+title: Large-Scale A/B Experimentation Assignment and Metrics Pipeline
+type: system-design
+difficulty: advanced
+module: interview-prep
+tags:
+  - interview-prep
+  - experimentation
+  - ab-testing
+  - srm
+  - statistical-metrics
+prompt: 'Design an online A/B experimentation data platform handling 300,000 assignment exposures/sec and 150,000 conversion/metric events/sec across 500 concurrent experiments, delivering Sample Ratio Mismatch (SRM) alerts within 5 minutes and daily experiment scorecards without memory blowups.'
+starterCode: |
+  1. Back-of-envelope sizing (exposures/sec, metric events/sec, 500-experiment join explosion):
+     - ...
+  2. Deterministic assignment logging & early SRM health alerting (<5m):
+     - ...
+  3. Join-explosion prevention (exposure-metric attribution at 300k/sec):
+     - ...
+  4. CUPED variance reduction, metric catalog & cost controls:
+     - ...
+hints:
+  - 'If one user is enrolled in 50 concurrent experiments, naively joining 100M user conversions to 50 experiments explodes into 5 billion rows! Aggregate metrics to user_id FIRST (1 row per user per metric per day), then join to a compact user_experiment_assignments table.'
+  - 'Log exposure events ONLY when a user actually reaches the randomized code path (trigger-point exposure), deduplicating repeated identical (user_id, exp_id, variant) exposures at the edge or in Flink to slash log volume by 80%.'
+  - 'Compute chi-square Sample Ratio Mismatch (SRM) on distinct deduplicated user_ids every 5 minutes in Flink/ClickHouse so broken client randomization halts a bad rollout immediately.'
+solution: |
+  1. Back-of-Envelope Sizing:
+     - Raw Exposure Rate: 300,000 feature-flag evaluations/sec (~25.9B/day); after client/edge per-session deduplication (~80% reduction), 60,000 unique `(user_id, exp_id)` exposures/sec (~200 B Protobuf = 12 MB/sec, ~1.04 TB/day raw, ~210 GB/day Parquet).
+     - Metric Events: 150,000 clicks/orders/latency events/sec (~350 B = 52.5 MB/sec, ~4.5 TB/day raw, ~900 GB/day Parquet).
+     - Concurrent Load: 500 active experiments, avg 20 experiments/active user across 40M DAU.
+
+  2. Deterministic Assignment & Early SRM Detection (<5m SLA):
+     - SDKs evaluate deterministic MurmurHash3(`user_id + ":" + salt`) locally in <0.1ms (zero network dependency on a central assignment server for bucketing) and emit exposure beacons asynchronously to Kafka `exp.exposures.v1` (64 partitions keyed by `user_id`).
+     - Streaming Health Path (Flink, 1-hour RocksDB deduplication state on `(user_id, exp_id, variant_id)` = ~25 GB state): emits first-seen user counts per `(exp_id, variant_id)` into ClickHouse every 60 seconds.
+     - An automated SRM monitor runs Pearson's chi-square test every 5 minutes against expected traffic splits (e.g., 50/50); p-value < 0.001 triggers an immediate Slack/PagerDuty alert and auto-pauses the rollout flag.
+
+  3. Scalable Metric Computation (Avoiding the 500x Join Explosion):
+     - Anti-Pattern Avoided: Never join raw `fact_metric_events` (13B rows/day) directly to `fact_exposures` (5B rows/day).
+     - Two-Stage Pre-Aggregation in Spark/Iceberg:
+       * Stage 1 (Assignment Spine): Compact `exposures` to `silver_user_first_exposure` (Grain: 1 row per `(user_id, exp_id)`, storing `first_exposed_at`, `variant_id`, and `is_multi_variant_dirty` flag; ~800M active user-exp pairs/day = ~25 GB Parquet).
+       * Stage 2 (User-Day Metric Rollup): Aggregate each metric event stream independently to `silver_user_daily_metrics` (Grain: 1 row per `(user_id, metric_date)`, ~40M rows/day = ~2 GB Parquet!) including pre-experiment 14-day baseline values for CUPED variance reduction.
+       * Stage 3 (Scorecard Join): Joining `silver_user_first_exposure` (800M rows) against `silver_user_daily_metrics` (40M rows, only keeping metrics after `first_exposed_at`) produces exact per-variant `mean`, `variance`, `N`, and CUPED-adjusted lift across all 500 experiments in <12 minutes on a modest 40-node Spark job!
+
+  4. Statistical Rigor, Replay & Cost Controls:
+     - Metric definitions (conversion, revenue, p95 latency) pull from one governed semantic metric registry so experiment scorecards match executive BI reports.
+     - Users exposed to multiple variants due to mid-experiment targeting bugs are flagged `is_multi_variant_dirty = TRUE` and excluded from final scorecard p-values while surfacing in the SRM dashboard.
+     - Cost control: Edge/SDK session-level exposure caching cuts Kafka ingress and Iceberg Bronze volume by ~80%, saving >4 TB/day of redundant exposure storage.
+tradeoffs:
+  - 'Pre-aggregating metrics to (user_id, metric_date) before joining experiment assignments eliminates a catastrophic 500x many-to-many join explosion, at the cost of enforcing day-level boundary alignment unless sub-day hourly user rollups are kept for first-day exposures.'
+  - 'Evaluating experiment assignments via local deterministic hashing removes a critical runtime network SPOF, requiring fast CDN/config push propagation (<30s) when an experiment is halted.'
+  - 'Deduplicating repeated user exposures before writing long-term Iceberg tables cuts exposure storage by 80% while retaining exact first_exposed_at timestamps for post-exposure metric attribution.'
+explanation: 'Experimentation platforms collapse under N-to-M join explosions when thousands of events per user are joined directly to dozens of active experiments. Deduplicating exposures at the user-experiment grain, pre-aggregating daily user metrics with pre-period baselines for CUPED, and streaming 5-minute SRM chi-square checks delivers fast, trustworthy experiment decisions at scale.'
+---
+
+In a senior data engineering interview, you are asked to design an internal A/B experimentation platform supporting 500 concurrent experiments across 40 million daily active users. Feature flags emit 300,000 exposure checks/sec while product metrics emit 150,000 conversion and engagement events/sec.
+
+Design an experimentation data pipeline that:
+
+- Detects Sample Ratio Mismatch (SRM) or broken client randomization within 5 minutes.
+- Computes daily statistical scorecards (lift, variance, CUPED, p-values) across all 500 experiments without a massive many-to-many join explosion.
+- Prevents pre-exposure user activity from polluting post-exposure experiment results.

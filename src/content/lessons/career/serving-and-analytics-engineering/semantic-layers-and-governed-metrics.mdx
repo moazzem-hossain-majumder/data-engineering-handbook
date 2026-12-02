@@ -1,0 +1,319 @@
+---
+title: Semantic Layers and Governed Metrics
+description: Centralize business metric definitions in a version-controlled semantic layer so BI dashboards, notebooks, and operational APIs compute identical KPIs without metric drift.
+track: career
+module: serving-and-analytics-engineering
+moduleNumber: 18
+order: 1
+difficulty: intermediate
+estimatedMinutes: 25
+prerequisites:
+  - kimball-dimensional-modeling
+  - dbt-docs-contracts-and-ci
+tags:
+  - semantic-layer
+  - metrics
+  - governance
+  - analytics-engineering
+  - metricflow
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+During a quarterly board review, Finance reports monthly churn rate at `4.2%` in their spreadsheet, Product reports `3.8%` in Looker, and Marketing reports `5.1%` in Tableau. All three teams queried the same Gold warehouse table, yet each analyst silently applied different filters for trial accounts, paused subscriptions, and denominator timing. When business logic lives inside dozens of isolated BI workbooks and ad-hoc notebooks, metric drift is inevitable. A **semantic layer** eliminates this duplication by moving metric formulas, join paths, and time grains into one version-controlled model that compiles deterministic SQL for every downstream consumer.
+
+## Core idea
+
+A **semantic layer** sits between your curated Gold warehouse models and every consumption surface (BI tools, notebooks, Reverse ETL jobs, and AI assistants). Rather than letting consumers hand-write `SUM(revenue) / COUNT(DISTINCT customer_id)` differently in ten places, analytics engineers declare **semantic models**, **entities**, **dimensions**, and **metrics** once in code (using tools such as dbt MetricFlow, Cube, or LookML).
+
+Every metric definition separates four building blocks:
+
+1. **Measures (Aggregatable Primitives):** Base numerical aggregations bound to a specific model grain, such as `total_monthly_charges` (`SUM(monthly_charges)`), `active_subscribers` (`COUNT(customer_id)`), and `churned_subscribers` (`COUNT(customer_id) FILTER (WHERE churned)`).
+2. **Entities and Join Paths:** Explicit primary (`primary`) and foreign (`foreign`) keys declared on each semantic model so the compiler generates safe joins without fan-out duplication.
+3. **Dimensions and Time Spine:** Governed slice attributes (`contract_type`, `internet_service`, `billing_country`) plus a canonical calendar spine that enforces consistent day, week, and month boundaries.
+4. **Derived and Ratio Metrics:** Composed expressions built strictly from governed measures, such as `arpu = total_monthly_charges / active_subscribers` and `churn_rate_pct = 100.0 * churned_subscribers / active_subscribers`. Computing ratios _after_ aggregation avoids the classic "average of averages" bug when consumers slice by arbitrary dimensions.
+
+```mermaid
+flowchart LR
+  Gold["Gold Warehouse Tables (Star Schema)"] --> Spec["Semantic Layer YAML (Measures, Entities, Metrics)"]
+  Spec --> Compiler["Metric Compiler (SQL + Fan-Out Guard)"]
+  Compiler --> BI["BI Dashboards (Tableau / Superset)"]
+  Compiler --> NB["Notebooks & Ad-Hoc SQL"]
+  Compiler --> RETL["Reverse ETL & Data APIs"]
+```
+
+Defining metrics declaratively also prevents **join fan-out** (chasm traps). Suppose `retail_orders` sits at order grain while `retail_order_items` sits at line-item grain. If a BI user joins both tables directly and runs `SUM(retail_orders.total)`, each order's header total is multiplied by its number of line items! A semantic compiler detects that `total` belongs to the `orders` entity and `quantity` belongs to `order_items`, then aggregates each fact at its native grain in separate CTEs before joining on shared dimensions.
+
+## Worked example
+
+First, compute governed subscription KPIs over `telco_customer_churn` in DuckDB by separating base measures from derived ratios (`arpu`, `churn_rate_pct`, `retained_mrr`, and `churned_mrr`) across `contract_type` and `internet_service`:
+
+```sql
+WITH base_measures AS (
+  SELECT
+    contract_type,
+    internet_service,
+    COUNT(*) AS total_customers,
+    COUNT(*) FILTER (WHERE churned) AS churned_customers,
+    SUM(monthly_charges) AS total_mrr,
+    SUM(monthly_charges) FILTER (WHERE NOT churned) AS retained_mrr,
+    SUM(monthly_charges) FILTER (WHERE churned) AS churned_mrr
+  FROM telco_customer_churn
+  GROUP BY contract_type, internet_service
+)
+SELECT
+  contract_type,
+  internet_service,
+  total_customers,
+  churned_customers,
+  ROUND(100.0 * churned_customers / total_customers, 2) AS churn_rate_pct,
+  ROUND(total_mrr / total_customers, 2) AS arpu,
+  ROUND(retained_mrr, 2) AS retained_mrr,
+  ROUND(churned_mrr, 2) AS churned_mrr
+FROM base_measures
+ORDER BY churned_mrr DESC, contract_type ASC, internet_service ASC;
+```
+
+DuckDB output (first 5 rows):
+
+```text
+contract_type  | internet_service | total_customers | churned_customers | churn_rate_pct |  arpu | retained_mrr | churned_mrr
+---------------+------------------+-----------------+-------------------+----------------+-------+--------------+------------
+Month-to-month | Fiber optic      |            2128 |              1162 |          54.61 | 87.02 |     84699.10 |   100482.00
+Month-to-month | DSL              |            1223 |               394 |          32.22 | 50.22 |     43051.20 |    18367.25
+One year       | Fiber optic      |             539 |               104 |          19.29 | 98.78 |     42670.20 |    10571.95
+One year       | DSL              |             570 |                53 |           9.30 | 61.40 |     31639.90 |     3356.25
+Two year       | Fiber optic      |             429 |                31 |           7.23 | 104.57|     41615.05 |     3246.10
+```
+
+Notice how `arpu` (`total_mrr / total_customers`) and `churn_rate_pct` are evaluated cleanly at the grouped semantic grain rather than averaged per row or per sub-segment.
+
+Second, build a lightweight Python semantic metric compiler that validates requested dimensions against a declarative catalog and generates deterministic DuckDB SQL, verifying that total MRR stays identical across different dimensional slices:
+
+```python
+import os
+from pathlib import Path
+import duckdb
+
+SEMANTIC_CATALOG = {
+    "dataset": "telco_customer_churn",
+    "allowed_dimensions": {"contract_type", "internet_service", "payment_method"},
+    "measures": {
+        "total_customers": "COUNT(*)",
+        "churned_customers": "COUNT(*) FILTER (WHERE churned)",
+        "total_mrr": "ROUND(SUM(monthly_charges), 2)",
+    },
+    "metrics": {
+        "arpu": "ROUND(SUM(monthly_charges) / COUNT(*), 2)",
+        "churn_rate_pct": "ROUND(100.0 * COUNT(*) FILTER (WHERE churned) / COUNT(*), 2)",
+    },
+}
+
+
+def compile_metric_query(dimensions: list[str], metric_names: list[str]) -> str:
+    invalid_dims = set(dimensions) - SEMANTIC_CATALOG["allowed_dimensions"]
+    if invalid_dims:
+        raise ValueError(f"Ungoverned dimensions: {sorted(invalid_dims)}")
+    select_parts = list(dimensions)
+    for m in metric_names:
+        expr = SEMANTIC_CATALOG["measures"].get(m) or SEMANTIC_CATALOG["metrics"].get(m)
+        if not expr:
+            raise ValueError(f"Unknown metric: {m}")
+        select_parts.append(f"{expr} AS {m}")
+    group_clause = f"GROUP BY {', '.join(dimensions)}" if dimensions else ""
+    order_clause = f"ORDER BY {dimensions[0]} ASC" if dimensions else ""
+    return (
+        f"SELECT {', '.join(select_parts)} "
+        f"FROM {SEMANTIC_CATALOG['dataset']} {group_clause} {order_clause}"
+    ).strip()
+
+
+data_dir = Path(os.environ.get("DATA_DIR", "public/data"))
+con = duckdb.connect()
+con.execute(
+    f"CREATE VIEW telco_customer_churn AS SELECT * FROM read_parquet('{(data_dir / 'telco_customer_churn.parquet').as_posix()}')"
+)
+
+by_contract = con.execute(compile_metric_query(["contract_type"], ["total_customers", "total_mrr", "arpu", "churn_rate_pct"])).fetchall()
+overall = con.execute(compile_metric_query([], ["total_customers", "total_mrr", "arpu", "churn_rate_pct"])).fetchall()
+print("By contract:", by_contract)
+print("Overall:", overall)
+print("Sum of sliced MRR == Overall MRR:", round(sum(r[2] for r in by_contract), 2) == overall[0][1])
+```
+
+Python output:
+
+```text
+By contract: [('Month-to-month', 3875, 257294.15, 66.4, 42.71), ('One year', 1473, 95816.6, 65.05, 11.27), ('Two year', 1695, 103005.85, 60.77, 2.83)]
+Overall: [(7043, 456116.6, 64.76, 26.54)]
+Sum of sliced MRR == Overall MRR: True
+```
+
+Compiling both queries from the same semantic catalog guarantees that `total_mrr` (`456116.60`) and `total_customers` (`7043`) reconcile exactly across every slice.
+
+## Common mistakes
+
+- **Embedding business logic directly inside BI workbook calculated fields:** Symptom: Looker, Tableau, and Power BI each hold slightly different versions of `Net Revenue` or `Active User`, causing endless executive reconciliation meetings. Fix: define canonical measures and derived metrics in a single Git-tracked semantic layer and expose BI connectors directly to that layer.
+- **Averaging pre-computed ratios across segments:** Symptom: an analyst computes average `arpu` across three contract types by taking `(66.40 + 65.05 + 60.77) / 3 = 64.07` instead of `456116.60 / 7043 = 64.76`. Fix: store additive numerator and denominator measures (`total_mrr`, `total_customers`) and compute ratios only after summing at the target grain.
+- **Joining two fact tables of different grains before aggregating:** Symptom: joining `retail_orders` to `retail_order_items` inflates `SUM(retail_orders.total)` by the number of items per order. Fix: declare primary/foreign entities on each semantic model so the compiler pre-aggregates each fact independently before joining.
+- **Allowing unreviewed metric edits without CI checks:** Symptom: a well-meaning change to a filter silently alters historical ARR numbers across 40 dashboards. Fix: treat semantic definitions as code with pull requests, automated metric regression tests, and semantic version bumps.
+
+## Practice
+
+Apply semantic metric definitions and entity modeling in SQL and data modeling exercises:
+
+- <a href={withBase('/problems/sql-145-semantic-metric-arpu-and-churn-rate/')}>Semantic Metric: ARPU, Churn Rate, and MRR Breakdown</a>: compute governed additive measures and derived ratio metrics
+  over `telco_customer_churn`.
+- <a href={withBase('/problems/mod-19-semantic-layer-metrics-model/')}>Design a Semantic Layer Metrics Model</a>: structure entities, additive measures, and chasm-trap-safe ratio metrics across
+  multi-grain retail facts.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="serving-semantic-layers"
+  questions={[
+    {
+      id: 'q1-ratio-bug',
+      prompt: 'Why must a semantic layer store total_mrr and total_customers separately rather than materializing pre-computed ARPU in a rollup table and averaging it later?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'SQL engines cannot divide floating-point columns.',
+          explanation: 'SQL divides floats easily; the issue is mathematical non-additivity.',
+        },
+        {
+          label: 'B',
+          text: 'Ratios are non-additive; taking the average of segment ARPUs weights small and large segments equally and produces the wrong overall ARPU.',
+          explanation: 'Storing additive numerators and denominators allows accurate rollups across any dimension.',
+        },
+        {
+          label: 'C',
+          text: 'Materialized ratios double Parquet disk storage.',
+          explanation: 'A single float column adds minimal storage; correctness across slices is the real reason.',
+        },
+        {
+          label: 'D',
+          text: 'Semantic layers prohibit COUNT(*) expressions.',
+          explanation: 'Measures regularly rely on COUNT(*), COUNT(DISTINCT ...), and SUM(...).',
+        },
+      ],
+    },
+    {
+      id: 'q2-fan-out',
+      prompt: 'What happens when a dashboard joins retail_orders (order grain) to retail_order_items (line-item grain) and sums retail_orders.total directly?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Order totals are overstated because each order total is repeated once for every line item in that order.',
+          explanation: 'This join fan-out (chasm trap) is prevented by aggregating each fact at its native grain first.',
+        },
+        {
+          label: 'B',
+          text: 'DuckDB automatically divides retail_orders.total by the line count.',
+          explanation: 'SQL engines follow relational algebra literally and do not guess intent across grains.',
+        },
+        {
+          label: 'C',
+          text: 'NULL values replace all line-item quantities.',
+          explanation: 'Inner joins preserve values and multiply rows instead.',
+        },
+        {
+          label: 'D',
+          text: 'The query fails with a syntax error unless CUBE is used.',
+          explanation: 'The SQL executes without error, which makes silent fan-out especially dangerous.',
+        },
+      ],
+    },
+    {
+      id: 'q3-governance',
+      prompt: 'Which practice keeps semantic layer metrics aligned across Finance, Product, and Marketing?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Letting each team maintain private calculated fields inside their BI workbooks.',
+          explanation: 'Private workbook formulas are the primary source of metric drift.',
+        },
+        {
+          label: 'B',
+          text: 'Renaming columns in the raw Bronze layer daily.',
+          explanation: 'Changing raw column names breaks downstream contracts rather than governing metrics.',
+        },
+        {
+          label: 'C',
+          text: 'Versioning metric definitions in Git with PR review, explicit owner metadata, and automated CI checks before publishing to BI and APIs.',
+          explanation: 'Centralized code-reviewed definitions ensure every consumer queries the same formula.',
+        },
+        {
+          label: 'D',
+          text: 'Disabling GROUP BY queries in the warehouse.',
+          explanation: 'Semantic layers rely on dynamic GROUP BY compilation.',
+        },
+      ],
+    },
+    {
+      id: 'q4-components',
+      prompt: 'In a semantic layer specification, what role do declared entities (primary and foreign keys) play?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'They compress JSON payloads into Avro.',
+          explanation: 'Entities govern relational joins, not binary serialization formats.',
+        },
+        {
+          label: 'B',
+          text: 'They bypass warehouse role-based access control.',
+          explanation: 'Access policies remain enforced by the warehouse or semantic proxy.',
+        },
+        {
+          label: 'C',
+          text: 'They delete duplicate source rows during ingestion.',
+          explanation: 'Ingestion deduplication happens in pipelines before semantic serving.',
+        },
+        {
+          label: 'D',
+          text: 'They define valid join paths between semantic models so the compiler resolves multi-table dimensions without fan-out errors.',
+          explanation: 'Explicit entity relationships allow the compiler to plan safe multi-hop joins.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (ratios are non-additive and require additive numerators/denominators), 2-A (multi-grain joins fan out order
+    totals), 3-C (Git-tracked metric specs with CI prevent drift), 4-D (entities guide safe multi-table joins).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'dbt Semantic Layer & MetricFlow',
+      url: 'https://docs.getdbt.com/docs/build/about-metricflow',
+      note: 'Reference architecture for declarative semantic models, entities, measures, and fan-out-safe metric SQL generation.',
+    },
+    {
+      title: 'Cube Semantic Layer Architecture',
+      url: 'https://cube.dev/docs/product/introduction',
+      note: 'Documentation on data modeling, pre-aggregations, and serving unified metrics to BI, embedded apps, and AI agents.',
+    },
+    {
+      title: 'Airbnb Minerva: Metric Platform Case Study',
+      url: 'https://medium.com/airbnb-engineering/how-airbnb-achieved-metric-consistency-at-scale-f23cc53dea70',
+      note: 'Engineering case study on how standardized metric definitions eliminated dashboard inconsistencies at scale.',
+    },
+  ]}
+/>

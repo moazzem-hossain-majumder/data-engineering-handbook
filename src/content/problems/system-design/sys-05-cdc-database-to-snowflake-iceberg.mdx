@@ -1,0 +1,63 @@
+---
+id: sys-05-cdc-database-to-snowflake-iceberg
+title: Multi-Database CDC Replication to Snowflake and Iceberg Lakehouse
+type: system-design
+difficulty: intermediate
+module: data-engineering-system-design
+tags:
+  - cdc
+  - debezium
+  - iceberg
+  - snowflake
+  - schema-evolution
+datasets:
+  - retail_orders
+  - retail_customers
+prompt: 'Design a zero-downtime Change Data Capture (CDC) replication pipeline capturing 15,000 row mutations/sec across 40 sharded PostgreSQL/MySQL tables into both an Iceberg S3 lakehouse and Snowflake within a 2-minute freshness SLA, handling schema evolution and initial snapshots safely.'
+starterCode: |
+  1. Back-of-envelope sizing (mutations/sec, WAL bandwidth, snapshot volume):
+     - ...
+  2. Initial consistent snapshot + incremental WAL streaming:
+     - ...
+  3. Schema evolution, tombstones/deletes & Iceberg/Snowflake merge:
+     - ...
+  4. Offset management, lag alerting & cost controls:
+     - ...
+hints:
+  - 'Use Debezium incremental snapshotting (chunked primary-key reads interleaved with WAL events via signal tables) instead of locking large tables for hours during initial loads or re-syncs.'
+  - 'Configure Kafka Connect + Schema Registry with BACKWARD_TRANSITIVE compatibility so adding nullable columns flows into Iceberg/Snowflake via automatic schema evolution without breaking consumers.'
+  - 'Use Snowflake Dynamic Tables / Snowpipe Streaming over an Iceberg external catalog (or Polaris/Glue) to eliminate duplicate ETL storage and keep costs predictable.'
+solution: |
+  1. Back-of-Envelope Sizing:
+     - Steady State: 15,000 row mutations/sec across 40 tables (~1.2 KB Avro CDC envelope with before/after metadata = ~18 MB/sec, ~1.55 TB/day raw CDC events, ~280 GB/day compacted ZSTD Parquet).
+     - Peak Batch Jobs (nightly billing/settlement): 60,000 mutations/sec (~72 MB/sec) for 30 minutes.
+     - Initial Snapshot: 8 TB total across 40 source tables -> streamed in 6 hours at ~370 MB/sec throttled read replica throughput.
+     - Kafka Sizing: One topic per source table (`cdc.<db>.<table>.v1`), total 120 partitions across 40 tables (larger tables like `retail_orders` get 16 partitions keyed by `order_id`), 7-day retention (~11 TB broker disk with ZSTD topic compression -> ~3.5 TB).
+
+  2. Consistent Snapshot & WAL Streaming:
+     - Debezium runs in distributed Kafka Connect against PostgreSQL/MySQL read replicas (or primary with `pgoutput` logical replication slots and max WAL retention guardrails of 50 GB so stalled connectors cannot fill primary disk).
+     - Initial backfill and targeted table re-syncs use Debezium Incremental Snapshotting (DBLog algorithm): chunks of 8,192 primary keys are read while streaming live WAL events and deduplicated via watermark windows in the connector, avoiding long table locks or memory OOMs.
+
+  3. Schema Evolution, Deletes & Lakehouse/Snowflake Merge:
+     - Schema Registry enforces `BACKWARD_TRANSITIVE` Avro compatibility: nullable column additions automatically trigger `ALTER TABLE ... ADD COLUMN` in Iceberg; breaking column renames or type narrowing are blocked in CI/CD before DB migration merges.
+     - Flink Iceberg Sink writes append-only CDC changelogs every 60 seconds (`op IN ('c','u','d')`, `ts_ms`, `lsn`) into Bronze, and runs micro-batch Iceberg `MERGE INTO` (Snowflake Iceberg Tables sharing the Glue/Polaris catalog) every 2 minutes so `retail_orders` and `retail_customers` reflect hard deletes (`op = 'd'`) and updates within the 2-minute SLA.
+     - Snowflake queries the Iceberg Silver tables directly via Snowpipe Streaming / Iceberg REST catalog, avoiding duplicate ingestion into proprietary Snowflake storage.
+
+  4. Failure Recovery & Cost Controls:
+     - Debezium stores source LSN/binlog offsets in Kafka's `__connect-offsets` topic; connector restarts resume cleanly with at-least-once guarantees, and Iceberg `MERGE` deduplicates by `(pk, lsn)`.
+     - Monitoring alerts if replication slot lag exceeds 5 GB WAL or end-to-end CDC freshness exceeds 90s; a daily row-count and checksum diff against OLTP replicas verifies zero silent drops.
+     - Cost control: Iceberg `MERGE` uses merge-on-read during peak daytime traffic and compacts during off-peak hours (6x fewer compute credits than continuous copy-on-write rewrites).
+tradeoffs:
+  - 'Sharing a single Iceberg table format via Polaris/Glue catalog between Spark/Flink and Snowflake eliminates storing two separate copies of multi-terabyte tables, while slightly trailing native Snowflake micro-partition clustering on ultra-high-concurrency point lookups.'
+  - 'Debezium incremental snapshotting takes longer than a raw pg_dump, but prevents multi-hour WAL accumulation and replication slot disk exhaustion on busy OLTP databases.'
+  - 'Enforcing BACKWARD_TRANSITIVE schema compatibility prevents pipeline outages when product engineers run migrations, requiring a two-step expand-and-contract workflow for column renames.'
+explanation: 'Reliable multi-table CDC requires protecting source database WAL disks, absorbing schema changes without halting streams, and deduplicating at-least-once delivery at the sink. Pairing Debezium incremental snapshots with Schema Registry compatibility checks and shared Iceberg tables delivers a 2-minute freshness SLA across both open-table and Snowflake consumers.'
+---
+
+Your organization operates 40 sharded PostgreSQL and MySQL tables (including `retail_orders` and `retail_customers`) experiencing 15,000 row inserts, updates, and hard deletes per second (60,000/sec during nightly billing runs). Product engineers run schema migrations daily.
+
+Design a CDC pipeline that:
+
+- Replicates all 40 tables into an Iceberg lakehouse and Snowflake within a 2-minute freshness SLA.
+- Executes zero-lock initial snapshots and targeted table backfills without exhausting primary database WAL storage.
+- Handles schema additions and hard deletes safely without silent data corruption.

@@ -1,0 +1,111 @@
+---
+id: py-59-s3-multipart-storage-cost-calculator
+title: Calculate S3 Multipart and Storage Tier Costs
+type: python
+difficulty: intermediate
+module: infrastructure-and-cloud
+tags:
+  - s3
+  - finops
+  - storage-tiers
+  - cloud-costs
+prompt: Implement estimate_s3_monthly_cost(workload) to model monthly object storage tier charges, orphan multipart upload waste, PUT/GET request fees, KMS API fees, and internet egress spend.
+starterCode: |
+  def estimate_s3_monthly_cost(workload: dict[str, object]) -> dict[str, float]:
+      # Compute storage_cost, orphan_multipart_cost, api_cost, kms_cost, egress_cost, and total_cost
+      raise NotImplementedError
+hints:
+  - 'Use standard monthly per-GB rates: STANDARD=0.023, STANDARD_IA=0.0125, GLACIER_IR=0.004, DEEP_ARCHIVE=0.00099; orphan multipart GB is billed at STANDARD (0.023).'
+  - 'Bill PUT requests at $0.005 per 1,000, GET requests at $0.0004 per 1,000, KMS requests at $0.03 per 10,000, and egress_gb at $0.09 per GB.'
+  - 'Reject negative quantities or unknown storage tier names with ValueError, and round each output component to 4 decimal places.'
+solution: |
+  _TIER_RATES = {
+      "STANDARD": 0.023,
+      "STANDARD_IA": 0.0125,
+      "GLACIER_IR": 0.004,
+      "DEEP_ARCHIVE": 0.00099,
+  }
+
+
+  def _non_negative(val: object, label: str) -> float:
+      num = float(val)  # type: ignore[arg-type]
+      if num < 0:
+          raise ValueError(f"{label} cannot be negative: {num}")
+      return num
+
+
+  def estimate_s3_monthly_cost(workload: dict[str, object]) -> dict[str, float]:
+      tier_gb = workload.get("tier_gb", {})
+      if not isinstance(tier_gb, dict):
+          raise ValueError("tier_gb must be a mapping")
+
+      storage_cost = 0.0
+      for tier, gb in tier_gb.items():
+          if tier not in _TIER_RATES:
+              raise ValueError(f"Unknown storage tier: {tier!r}")
+          storage_cost += _non_negative(gb, f"tier_gb[{tier}]") * _TIER_RATES[tier]
+
+      orphan_gb = _non_negative(workload.get("orphan_multipart_gb", 0.0), "orphan_multipart_gb")
+      put_requests = _non_negative(workload.get("put_requests", 0), "put_requests")
+      get_requests = _non_negative(workload.get("get_requests", 0), "get_requests")
+      kms_requests = _non_negative(workload.get("kms_requests", 0), "kms_requests")
+      egress_gb = _non_negative(workload.get("egress_gb", 0.0), "egress_gb")
+
+      orphan_cost = orphan_gb * _TIER_RATES["STANDARD"]
+      api_cost = (put_requests / 1000.0) * 0.005 + (get_requests / 1000.0) * 0.0004
+      kms_cost = (kms_requests / 10000.0) * 0.03
+      egress_cost = egress_gb * 0.09
+      total_cost = storage_cost + orphan_cost + api_cost + kms_cost + egress_cost
+
+      return {
+          "storage_cost": round(storage_cost, 4),
+          "orphan_multipart_cost": round(orphan_cost, 4),
+          "api_cost": round(api_cost, 4),
+          "kms_cost": round(kms_cost, 4),
+          "egress_cost": round(egress_cost, 4),
+          "total_cost": round(total_cost, 4),
+      }
+tests: |
+  def test_calculates_tiered_storage_api_kms_and_egress():
+      workload = {
+          "tier_gb": {"STANDARD": 1000, "STANDARD_IA": 2000, "GLACIER_IR": 5000},
+          "orphan_multipart_gb": 500,
+          "put_requests": 200_000,
+          "get_requests": 1_000_000,
+          "kms_requests": 1_200_000,
+          "egress_gb": 100,
+      }
+      res = estimate_s3_monthly_cost(workload)
+      assert res == {
+          "storage_cost": 68.0,
+          "orphan_multipart_cost": 11.5,
+          "api_cost": 1.4,
+          "kms_cost": 3.6,
+          "egress_cost": 9.0,
+          "total_cost": 93.5,
+      }
+
+
+  def test_rejects_unknown_tier_or_negative_values():
+      for bad in [
+          {"tier_gb": {"UNKNOWN_TIER": 10}},
+          {"tier_gb": {"STANDARD": -5}},
+      ]:
+          raised = False
+          try:
+              estimate_s3_monthly_cost(bad)
+          except ValueError:
+              raised = True
+          assert raised
+explanation: Modeling request amplification, KMS calls without bucket keys, un-aborted multipart parts, and internet egress together reveals why small-file workloads often cost more in APIs than raw bytes.
+---
+
+Implement `estimate_s3_monthly_cost(workload: dict[str, object]) -> dict[str, float]`.
+
+Requirements:
+
+- `workload["tier_gb"]` maps storage tier names (`STANDARD` at `$0.023`/GB, `STANDARD_IA` at `$0.0125`/GB, `GLACIER_IR` at `$0.004`/GB, `DEEP_ARCHIVE` at `$0.00099`/GB) to gigabytes stored.
+- `orphan_multipart_gb` is billed at `STANDARD` (`$0.023`/GB).
+- `put_requests` cost `$0.005` per 1,000 requests; `get_requests` cost `$0.0004` per 1,000 requests.
+- `kms_requests` cost `$0.03` per 10,000 requests; `egress_gb` costs `$0.09` per GB.
+- Raise `ValueError` on unknown tier names or negative inputs. Return all six keys rounded to 4 decimal places.

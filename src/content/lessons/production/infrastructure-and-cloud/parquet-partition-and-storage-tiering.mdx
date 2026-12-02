@@ -1,0 +1,315 @@
+---
+title: Parquet Partitioning and Storage Tiering
+description: Combine Hive partition pruning and column projection byte reductions with bin-packed compaction before transitioning cold partitions into S3 Standard-IA and Glacier Instant Retrieval without hitting 128 KB billing traps.
+track: production
+module: infrastructure-and-cloud
+moduleNumber: 15
+order: 6
+difficulty: intermediate
+estimatedMinutes: 20
+prerequisites:
+  - cloud-object-storage-internals
+tags:
+  - parquet
+  - partition-pruning
+  - storage-tiering
+  - lifecycle
+  - compaction
+  - glacier
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+An engineer enables a bucket lifecycle policy to move every Parquet file older than 30 days into `S3 Standard-IA` (or `GCS Nearline`) expecting a 45% storage savings. Instead, the monthly cloud storage invoice **doubles**! Why? Streaming ingestion dropped millions of 15 KB Parquet files across hourly folders, and Infrequent Access classes enforce a **128 KB minimum billable object size** alongside **30-to-90-day minimum storage durations**. Meanwhile, analysts running `SELECT *` without partition filters scan entire historical cold tiers on pay-per-TB engines. Pairing **Parquet partition pruning** with **compaction-first lifecycle tiering** delivers genuine multi-tier savings safely.
+
+## Core idea
+
+Optimizing cloud lake storage and scan economics combines query-side pruning with storage-side tiering:
+
+1. **Double Byte Reduction (Partition Pruning + Column Projection):** Filtering a sargable partition key (`WHERE dt >= '2024-01-15' AND dt < '2024-01-18'`) skips `90%+` of object keys before opening a single Parquet footer. Selecting only 3 required columns instead of `SELECT *` prunes the remaining unused column chunks via Parquet metadata offsets, cutting pay-per-TB Athena/BigQuery bills by `10x` to `50x`.
+2. **Hot, Warm, and Cold Storage Classes (S3 / GCS):**
+   - **Hot (`S3 Standard`, `~$0.023/GB-mo`):** Zero retrieval fee, zero minimum duration, zero minimum object size. Keep active Gold marts and recent 0-to-30-day partitions here.
+   - **Warm (`S3 Standard-IA` / `GCS Nearline`, `~$0.0125/GB-mo`):** Saves ~45% on storage for 30-to-90-day data accessed less than once a month, **yet enforces a 128 KB minimum object charge, 30-day minimum duration, and `$0.01/GB` retrieval fee**.
+   - **Cold (`S3 Glacier Instant Retrieval` / `GCS Coldline`, `~$0.004/GB-mo`):** Millisecond first-byte latency for compliance audits and rare backfills after 90 days, with a **90-day minimum duration**, **128 KB object minimum**, and `$0.03/GB` retrieval fee.
+   - **Deep Archive (`Glacier Deep Archive`, `~$0.00099/GB-mo`):** 12-to-48-hour restore delay and 180-day minimum duration for multi-year regulatory retention.
+3. **The Compaction-Before-Tiering Rule:** Never tier uncompacted micro-batches! A `16 KB` Parquet file in `S3 Standard` bills `16 KB`; moving that same `16 KB` file into `S3 Standard-IA` bills **`128 KB`** (`8x` size inflation!), making Warm storage `4.3x` _more expensive_ than Hot! Always run bin-packing compaction into **128-512 MB** objects _before_ lifecycle rules transition objects to Warm or Cold tiers.
+
+```mermaid
+flowchart LR
+  Raw["Hourly Micro-Batches (Many 20 KB Files)"] -->|"Bin-Pack Compaction (128-512 MB)"| Hot["Days 0-30: S3 Standard (Hot, Active Queries)"]
+  Hot -->|"Lifecycle Day 30 (>= 128 KB Safe)"| Warm["Days 30-90: S3 Standard-IA (Warm, -45% Cost)"]
+  Warm -->|"Lifecycle Day 90 (Rare Backfills)"| Cold["Day 90+: Glacier Instant Retrieval (-82% Cost)"]
+```
+
+**Explicit Lifecycle Rules vs S3 Intelligent-Tiering:** Cloud providers offer automated `Intelligent-Tiering` classes that monitor object access frequency and shift untouched partitions automatically between Frequent, Infrequent, and Instant Archive Access tiers with zero retrieval fees. However, `Intelligent-Tiering` charges a monthly **per-object monitoring fee (`$0.0025` per 1,000 objects)** and skips objects under `128 KB`, meaning millions of tiny uncompacted JSON or Parquet drops pay substantial monitoring taxes without ever moving down a tier. For predictable append-only time-series lakes (`dt=YYYY-MM-DD/`), explicit **prefix-scoped lifecycle transitions** paired with compaction and `object_size_greater_than = 131072` guards eliminate monitoring overhead completely while delivering identical 45% to 82% storage reductions across AWS S3 and Google Cloud Storage (`Nearline`, `Coldline`, `Archive`).
+
+## Worked example
+
+First, quantify two cloud storage levers in DuckDB: (1) how 3-day partition pruning reduces scanned `nyc_yellow_taxi` rows by `90.61%`, and (2) how `wikimedia_pageviews` skews sharply between hot active pages (`>= 500` views), warm pages (`100-499` views), and the long cold tail (`< 100` views):
+
+```sql
+WITH taxi_pruning AS (
+  SELECT
+    COUNT(*) AS full_rows,
+    COUNT(*) FILTER (
+      WHERE pickup_at >= TIMESTAMP '2024-01-15'
+        AND TIMESTAMP '2024-01-18' > pickup_at
+    ) AS pruned_rows
+  FROM nyc_yellow_taxi
+),
+wiki_tiers AS (
+  SELECT
+    CASE
+      WHEN views >= 500 THEN 'HOT_STANDARD'
+      WHEN views >= 100 THEN 'WARM_STANDARD_IA'
+      ELSE 'COLD_GLACIER_IR'
+    END AS tier,
+    COUNT(*) AS pages,
+    SUM(views) AS total_views,
+    ROUND(100.0 * SUM(views) / SUM(SUM(views)) OVER (), 2) AS view_pct
+  FROM wikimedia_pageviews
+  GROUP BY 1
+)
+SELECT
+  'TAXI_3DAY_PRUNE' AS scope,
+  '2024-01-15..17' AS bucket,
+  pruned_rows AS metric_rows,
+  ROUND(100.0 * pruned_rows / full_rows, 2) AS pct_share
+FROM taxi_pruning
+UNION ALL
+SELECT
+  'WIKI_TIER',
+  tier,
+  pages,
+  view_pct
+FROM wiki_tiers
+ORDER BY scope, metric_rows DESC;
+```
+
+DuckDB output:
+
+```text
+scope           | bucket           | metric_rows | pct_share
+----------------+------------------+-------------+----------
+TAXI_3DAY_PRUNE | 2024-01-15..17   |        3707 |      9.39
+WIKI_TIER       | COLD_GLACIER_IR  |       15418 |     26.76
+WIKI_TIER       | WARM_STANDARD_IA |        8812 |     39.86
+WIKI_TIER       | HOT_STANDARD     |         770 |     33.38
+```
+
+Notice the Pareto storage split: only `770` pages (`3.08%` of rows) drive `33.38%` of all pageviews (`HOT_STANDARD`), while `15,418` low-traffic rows (`61.67%` of dataset rows) sit in the cold long tail (`COLD_GLACIER_IR`).
+
+Second, build a Python **Compaction & Storage Tiering Cost Planner** that bin-packs small Parquet files per partition into 128 MiB targets and compares monthly `STANDARD_IA` cost **without compaction** (hitting the 128 KB minimum object charge!) vs **after compaction**:
+
+```python
+def bin_pack_partition(sizes_kb: list[int], target_kb: int = 131_072) -> list[int]:
+    bins: list[int] = []
+    for sz in sorted(sizes_kb, reverse=True):
+        placed = False
+        for i, current in enumerate(bins):
+            if current + sz <= target_kb:
+                bins[i] += sz
+                placed = True
+                break
+        if not placed:
+            bins.append(sz)
+    return bins
+
+
+def monthly_tier_cost_usd(object_sizes_kb: list[int], storage_class: str) -> float:
+    rates = {"STANDARD": (0.023, 0), "STANDARD_IA": (0.0125, 128), "GLACIER_IR": (0.004, 128)}
+    rate_per_gb, min_kb = rates[storage_class]
+    billed_kb = sum(max(sz, min_kb) for sz in object_sizes_kb)
+    billed_gb = billed_kb / (1024.0 * 1024.0)
+    return round(billed_gb * rate_per_gb, 4)
+
+
+# 10,000 tiny 16 KB files (approx 152.6 MiB logical data)
+tiny_files = [16] * 10_000
+compacted_files = bin_pack_partition(tiny_files, target_kb=131_072)
+
+print(f"Tiny object count={len(tiny_files)} -> Compacted object count={len(compacted_files)}")
+print("Tiny files in STANDARD:   $", monthly_tier_cost_usd(tiny_files, "STANDARD"))
+print("Tiny files in STANDARD_IA:$", monthly_tier_cost_usd(tiny_files, "STANDARD_IA"))
+print("Compacted in STANDARD_IA: $", monthly_tier_cost_usd(compacted_files, "STANDARD_IA"))
+print("Compacted in GLACIER_IR:  $", monthly_tier_cost_usd(compacted_files, "GLACIER_IR"))
+```
+
+Python output:
+
+```text
+Tiny object count=10000 -> Compacted object count=2
+Tiny files in STANDARD:   $ 0.0035
+Tiny files in STANDARD_IA:$ 0.0153
+Compacted in STANDARD_IA: $ 0.0019
+Compacted in GLACIER_IR:  $ 0.0006
+```
+
+At scale (multiply by `1,000,000x` for a 150 TB lake), transitioning uncompacted 16 KB files into `STANDARD_IA` costs **`4.3x` more** than leaving them in `STANDARD` (`$0.0153` vs `$0.0035`) due to the 128 KB minimum object billing rule! Bin-packing them into `2` healthy ~76 MB/128 MB files first cuts `STANDARD_IA` cost by `87%` and `GLACIER_IR` by `96%`.
+
+## Common mistakes
+
+- **Enabling `STANDARD_IA` or `Intelligent-Tiering` lifecycle rules on buckets full of tiny `< 128 KB` Parquet files:** Symptom: monthly S3 bills jump instead of shrinking because every tiny object gets rounded up to 128 KB (or charged per-object Intelligent-Tiering monitoring fees). Fix: compact small files to 128-512 MB first, or add `object_size_greater_than = 131072` inside the S3 lifecycle filter.
+- **Transitioning frequently queried or short-lived staging tables into `STANDARD_IA` or `GLACIER_IR`:** Symptom: deleting compacted/rewritten files on day 12 triggers a full **30-day (`STANDARD_IA`) or 90-day (`GLACIER_IR`) early-deletion penalty** alongside `$0.01-$0.03/GB` retrieval charges! Fix: keep staging and mutable Silver tables in `STANDARD`; transition only immutable append-only Gold/Bronze archives.
+- **Wrapping partition columns inside SQL functions (`WHERE DATE(pickup_at) = '2024-01-15'` or `YEAR(obs_date) = 2024`):** Symptom: query engines disable partition pruning and zone-map skipping, scanning 100% of historical cold partitions and racking up massive retrieval/scan charges. Fix: always write sargable half-open bounds (`pickup_at >= TIMESTAMP '2024-01-15' AND pickup_at < TIMESTAMP '2024-01-16'`).
+- **Compacting partitions inside `STANDARD_IA` directly in place without staging:** Symptom: rewriting compacted files deletes young `< 30-day` objects and bills early-deletion fees. Fix: compact files during the first 1-to-7 days while still in `S3 Standard`, _before_ day-30 lifecycle transition triggers.
+
+## Practice
+
+Measure partition-pruning byte savings, audit hot vs cold storage splits, and build a Parquet partition compaction planner:
+
+- <a href={withBase('/problems/sql-136-parquet-partition-pruning-byte-savings/')}>Quantify Parquet Partition Pruning Byte Savings</a>: measure row and byte savings from sargable partition pruning.
+- <a href={withBase('/problems/sql-137-wikimedia-hot-vs-cold-tier-bytes/')}>Classify Hot vs Cold Tier Storage Bytes on Wikimedia</a>: partition high-traffic active records from cold archival tails.
+- <a href={withBase('/problems/py-60-parquet-partition-compaction-planner/')}>Plan Parquet Partition Compaction Batches in Python</a>: bin-pack fragmented files into target sizes before storage
+  tiering.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="infra-parquet-partition-tiering"
+  questions={[
+    {
+      id: 'q1-128kb-ia-trap',
+      prompt: 'Why did moving 50 million 16 KB Parquet files from S3 Standard ($0.023/GB) to S3 Standard-IA ($0.0125/GB) cause the monthly storage bill to jump more than 4x?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'S3 Standard-IA decompresses Parquet files into CSV automatically.',
+          explanation: 'Object stores never alter uploaded Parquet bytes.',
+        },
+        {
+          label: 'B',
+          text: 'S3 Standard-IA bills a 128 KB minimum object size per file, turning every 16 KB file into 128 KB of billed capacity (8x size inflation).',
+          explanation: 'Always compact small files (or filter object_size_greater_than = 131072) before transitioning to Infrequent Access or Glacier.',
+        },
+        {
+          label: 'C',
+          text: 'Standard-IA disables bucket encryption.',
+          explanation: 'Encryption remains enabled across all storage classes.',
+        },
+        {
+          label: 'D',
+          text: 'Standard-IA multiplies ListObjectsV2 fees by 100x.',
+          explanation: 'The primary multiplier on tiny objects is the 128 KB minimum per-object storage charge.',
+        },
+      ],
+    },
+    {
+      id: 'q2-early-deletion',
+      prompt: 'What happens financially if an Iceberg vacuum job deletes a newly rewritten 1 TB partition 10 days after a lifecycle rule moved it into S3 Glacier Instant Retrieval (90-day minimum)?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'AWS refunds the first 10 days.',
+          explanation: 'Minimum retention charges apply in full.',
+        },
+        {
+          label: 'B',
+          text: 'The deletion fails with AccessDenied.',
+          explanation: 'Deletes succeed immediately, yet incur pro-rated minimum duration charges.',
+        },
+        {
+          label: 'C',
+          text: 'AWS still bills the remaining 80 days of Glacier Instant Retrieval storage capacity as an early-deletion charge.',
+          explanation: 'Compact and vacuum mutable tables while objects sit in S3 Standard before transitioning immutable partitions to IA/Glacier.',
+        },
+        {
+          label: 'D',
+          text: 'The files automatically restore to S3 Standard for free.',
+          explanation: 'Deleted objects are removed while minimum retention billing settles on the invoice.',
+        },
+      ],
+    },
+    {
+      id: 'q3-sargable-pruning',
+      prompt: 'Which SQL predicate allows DuckDB, Athena, or BigQuery to prune daily Parquet partitions cleanly without scanning cold months?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: "WHERE pickup_at >= TIMESTAMP '2024-01-15' AND pickup_at < TIMESTAMP '2024-01-18'",
+          explanation: 'Direct half-open bounds on the raw partition/timestamp column preserve partition pruning and Parquet row-group zone maps.',
+        },
+        {
+          label: 'B',
+          text: "WHERE CAST(pickup_at AS VARCHAR) LIKE '2024-01-15%'",
+          explanation: 'Casting the column to VARCHAR prevents range pruning on timestamps and numeric zone maps.',
+        },
+        {
+          label: 'C',
+          text: 'WHERE EXTRACT(MONTH FROM pickup_at) = 1',
+          explanation: 'Wrapping columns in functions defeats partition pruning unless explicitly mapped by hidden partitioning.',
+        },
+        {
+          label: 'D',
+          text: 'SELECT * with no WHERE clause followed by client-side Pandas filtering.',
+          explanation: 'Pulling every partition across the network scans 100% of cold storage.',
+        },
+      ],
+    },
+    {
+      id: 'q4-compaction-timing',
+      prompt: 'When in a partition lifecycle should bin-packing compaction execute relative to S3 Standard -> Standard-IA -> Glacier Instant Retrieval transitions?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'At Day 120 after files already moved to Glacier.',
+          explanation: 'Compacting inside Glacier triggers retrieval fees plus 90-day early-deletion penalties on old small files.',
+        },
+        {
+          label: 'B',
+          text: 'Never; keep 4 KB files forever.',
+          explanation: 'Keeping tiny files causes metadata storms and breaks IA/Glacier object minimums.',
+        },
+        {
+          label: 'C',
+          text: 'Only after running VACUUM on uncompacted files.',
+          explanation: 'Vacuum removes expired snapshots rather than merging active small files.',
+        },
+        {
+          label: 'D',
+          text: 'During the hot S3 Standard window (Days 1-7) while retrieval and early-deletion penalties are zero, producing 128-512 MB files ready for later tiering.',
+          explanation: 'Compacting early inside S3 Standard guarantees clean 128-512 MB objects before Day-30 and Day-90 transitions.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (128 KB minimum object charge inflates small files in Standard-IA), 2-C (deleting before 90 days triggers Glacier
+    early-deletion charges), 3-A (sargable half-open timestamp ranges preserve partition pruning), 4-D (compact small files inside S3 Standard before Day-30 tiering).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Amazon S3 Storage Classes & 128 KB Minimum Object Size Rules',
+      url: 'https://docs.aws.amazon.com/AmazonS3/latest/userguide/storage-class-intro.html',
+      note: 'Official breakdown of S3 Standard, Standard-IA, Glacier Instant Retrieval, minimum durations, and retrieval charges.',
+    },
+    {
+      title: 'DuckDB Documentation: Hive Partitioning & Filter Pushdown',
+      url: 'https://duckdb.org/docs/data/partitioning/hive_partitioning.html',
+      note: 'How DuckDB skips non-matching Hive prefixes and Parquet row groups automatically.',
+    },
+    {
+      title: 'Google Cloud Storage: Object Lifecycle Management & Storage Classes',
+      url: 'https://cloud.google.com/storage/docs/lifecycle',
+      note: 'Comparing Standard, Nearline, Coldline, and Archive transitions with minimum retention rules.',
+    },
+  ]}
+/>

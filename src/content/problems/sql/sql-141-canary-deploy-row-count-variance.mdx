@@ -1,0 +1,113 @@
+---
+id: sql-141-canary-deploy-row-count-variance
+title: Canary Deployment Row-Count Variance Check
+type: sql
+difficulty: intermediate
+module: dataops
+tags:
+  - dataops
+  - canary
+  - observability
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+prompt: "Validate a canary pipeline deployment on nyc_yellow_taxi by comparing a 7-day baseline week (2024-01-17 through 2024-01-23) against a 7-day canary week (2024-01-24 through 2024-01-30), aligned 1-to-1 by ISO day of week (iso_dow = CAST(EXTRACT(ISODOW FROM pickup_at) AS INTEGER)). Filter trips to CAST(pickup_at AS DATE) BETWEEN DATE '2024-01-17' AND DATE '2024-01-30' and aggregate by iso_dow returning iso_dow, baseline_trips, canary_trips, row_count_diff (canary_trips - baseline_trips), variance_pct (ROUND(100.0 * (canary_trips - baseline_trips) / baseline_trips, 2)), baseline_avg_total (ROUND(AVG(total_amount) FILTER (WHERE CAST(pickup_at AS DATE) <= DATE '2024-01-23'), 2)), canary_avg_total (ROUND(AVG(total_amount) FILTER (WHERE CAST(pickup_at AS DATE) >= DATE '2024-01-24'), 2)), and canary_gate ('WARN_DRIFT' when ABS(100.0 * (canary_trips - baseline_trips) / baseline_trips) > 10.0 else 'PASS'), ordered by iso_dow ASC."
+starterCode: |
+  WITH weekly_pair AS (
+    SELECT
+      CAST(EXTRACT(ISODOW FROM pickup_at) AS INTEGER) AS iso_dow,
+      CAST(pickup_at AS DATE) AS pickup_date,
+      total_amount
+    FROM nyc_yellow_taxi
+    WHERE CAST(pickup_at AS DATE) BETWEEN DATE '2024-01-17' AND DATE '2024-01-30'
+  )
+  SELECT
+    iso_dow,
+    COUNT(*) FILTER (WHERE pickup_date <= DATE '2024-01-23') AS baseline_trips,
+    COUNT(*) FILTER (WHERE pickup_date >= DATE '2024-01-24') AS canary_trips
+  FROM weekly_pair
+  -- Add row_count_diff, variance_pct, baseline_avg_total, canary_avg_total, and canary_gate
+  GROUP BY iso_dow
+  ORDER BY iso_dow ASC;
+hints:
+  - 'Filter to 2024-01-17 through 2024-01-30 first so each ISO weekday (1=Monday .. 7=Sunday) pairs exactly one baseline day with one canary day.'
+  - 'Compute conditional counts and averages in a CTE, then compute variance_pct and canary_gate in the outer SELECT to avoid repeating expressions.'
+  - 'Multiply by 100.0 before dividing by baseline_trips and order by iso_dow ASC.'
+expectedQuery: |
+  WITH weekly_pair AS (
+    SELECT
+      CAST(EXTRACT(ISODOW FROM pickup_at) AS INTEGER) AS iso_dow,
+      CAST(pickup_at AS DATE) AS pickup_date,
+      total_amount
+    FROM nyc_yellow_taxi
+    WHERE CAST(pickup_at AS DATE) BETWEEN DATE '2024-01-17' AND DATE '2024-01-30'
+  ),
+  paired_metrics AS (
+    SELECT
+      iso_dow,
+      COUNT(*) FILTER (WHERE pickup_date <= DATE '2024-01-23') AS baseline_trips,
+      COUNT(*) FILTER (WHERE pickup_date >= DATE '2024-01-24') AS canary_trips,
+      ROUND(AVG(total_amount) FILTER (WHERE pickup_date <= DATE '2024-01-23'), 2) AS baseline_avg_total,
+      ROUND(AVG(total_amount) FILTER (WHERE pickup_date >= DATE '2024-01-24'), 2) AS canary_avg_total
+    FROM weekly_pair
+    GROUP BY iso_dow
+  )
+  SELECT
+    iso_dow,
+    baseline_trips,
+    canary_trips,
+    canary_trips - baseline_trips AS row_count_diff,
+    ROUND(100.0 * (canary_trips - baseline_trips) / baseline_trips, 2) AS variance_pct,
+    baseline_avg_total,
+    canary_avg_total,
+    CASE
+      WHEN ABS(100.0 * (canary_trips - baseline_trips) / baseline_trips) > 10.0 THEN 'WARN_DRIFT'
+      ELSE 'PASS'
+    END AS canary_gate
+  FROM paired_metrics
+  ORDER BY iso_dow ASC;
+orderByMatters: true
+solution: |
+  WITH weekly_pair AS (
+    SELECT
+      CAST(EXTRACT(ISODOW FROM pickup_at) AS INTEGER) AS iso_dow,
+      CAST(pickup_at AS DATE) AS pickup_date,
+      total_amount
+    FROM nyc_yellow_taxi
+    WHERE CAST(pickup_at AS DATE) BETWEEN DATE '2024-01-17' AND DATE '2024-01-30'
+  ),
+  paired_metrics AS (
+    SELECT
+      iso_dow,
+      COUNT(*) FILTER (WHERE pickup_date <= DATE '2024-01-23') AS baseline_trips,
+      COUNT(*) FILTER (WHERE pickup_date >= DATE '2024-01-24') AS canary_trips,
+      ROUND(AVG(total_amount) FILTER (WHERE pickup_date <= DATE '2024-01-23'), 2) AS baseline_avg_total,
+      ROUND(AVG(total_amount) FILTER (WHERE pickup_date >= DATE '2024-01-24'), 2) AS canary_avg_total
+    FROM weekly_pair
+    GROUP BY iso_dow
+  )
+  SELECT
+    iso_dow,
+    baseline_trips,
+    canary_trips,
+    canary_trips - baseline_trips AS row_count_diff,
+    ROUND(100.0 * (canary_trips - baseline_trips) / baseline_trips, 2) AS variance_pct,
+    baseline_avg_total,
+    canary_avg_total,
+    CASE
+      WHEN ABS(100.0 * (canary_trips - baseline_trips) / baseline_trips) > 10.0 THEN 'WARN_DRIFT'
+      ELSE 'PASS'
+    END AS canary_gate
+  FROM paired_metrics
+  ORDER BY iso_dow ASC;
+explanation: Pairing canary volume against the exact same weekday one week prior removes weekly seasonality and flags day-5 and day-7 surges above 10% for deployment review.
+---
+
+Comparing a canary deploy against yesterday's volume produces noisy alerts on weekends and Mondays. Aligning **day-of-week pairs** (`ISODOW`) compares apples to apples across weekly cycles.
+
+Compare `2024-01-17..2024-01-23` (`baseline`) against `2024-01-24..2024-01-30` (`canary`) in `nyc_yellow_taxi`:
+
+1. Group by `iso_dow = CAST(EXTRACT(ISODOW FROM pickup_at) AS INTEGER)`.
+2. Compute `baseline_trips`, `canary_trips`, `row_count_diff`, `variance_pct`, `baseline_avg_total`, `canary_avg_total`, and `canary_gate` (`'WARN_DRIFT'` when `ABS(variance_pct) > 10.0`, else `'PASS'`).
+
+Order by `iso_dow ASC`.

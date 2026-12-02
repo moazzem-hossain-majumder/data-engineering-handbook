@@ -1,0 +1,75 @@
+---
+id: sql-145-semantic-metric-arpu-and-churn-rate
+title: Semantic Layer ARPU, MRR, and Churn Rate Metrics
+type: sql
+difficulty: beginner
+module: serving-and-analytics-engineering
+tags:
+  - semantic-layer
+  - metrics
+  - kpi
+  - telco
+datasets:
+  - telco_customer_churn
+prompt: 'Define standardized semantic-layer subscription KPIs over telco_customer_churn grouped by contract_type and internet_service. Return contract_type, internet_service, total_subscribers (COUNT(*)), active_subscribers (COUNT(*) FILTER (WHERE NOT churned)), churned_subscribers (COUNT(*) FILTER (WHERE churned)), churn_rate_pct (ROUND(100.0 * COUNT(*) FILTER (WHERE churned) / COUNT(*), 2)), arpu (ROUND(AVG(monthly_charges), 2)), retained_mrr (ROUND(SUM(monthly_charges) FILTER (WHERE NOT churned), 2)), and churned_mrr (ROUND(SUM(monthly_charges) FILTER (WHERE churned), 2)), ordered by churned_mrr DESC, contract_type ASC, internet_service ASC.'
+starterCode: |
+  SELECT
+    contract_type,
+    internet_service,
+    COUNT(*) AS total_subscribers,
+    ROUND(AVG(monthly_charges), 2) AS arpu
+  FROM telco_customer_churn
+  -- Add active_subscribers, churned_subscribers, churn_rate_pct, retained_mrr, and churned_mrr
+  GROUP BY contract_type, internet_service
+  ORDER BY contract_type ASC, internet_service ASC;
+hints:
+  - 'Use COUNT(*) FILTER (WHERE NOT churned) and COUNT(*) FILTER (WHERE churned) to avoid duplicating base scans.'
+  - 'Use SUM(monthly_charges) FILTER (WHERE NOT churned) and SUM(monthly_charges) FILTER (WHERE churned) wrapped in ROUND(..., 2) for retained_mrr and churned_mrr.'
+  - 'Order by churned_mrr DESC, contract_type ASC, internet_service ASC.'
+expectedQuery: |
+  SELECT
+    contract_type,
+    internet_service,
+    COUNT(*) AS total_subscribers,
+    COUNT(*) FILTER (WHERE NOT churned) AS active_subscribers,
+    COUNT(*) FILTER (WHERE churned) AS churned_subscribers,
+    ROUND(100.0 * COUNT(*) FILTER (WHERE churned) / COUNT(*), 2) AS churn_rate_pct,
+    ROUND(AVG(monthly_charges), 2) AS arpu,
+    ROUND(SUM(monthly_charges) FILTER (WHERE NOT churned), 2) AS retained_mrr,
+    ROUND(SUM(monthly_charges) FILTER (WHERE churned), 2) AS churned_mrr
+  FROM telco_customer_churn
+  GROUP BY contract_type, internet_service
+  ORDER BY churned_mrr DESC, contract_type ASC, internet_service ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    contract_type,
+    internet_service,
+    COUNT(*) AS total_subscribers,
+    COUNT(*) FILTER (WHERE NOT churned) AS active_subscribers,
+    COUNT(*) FILTER (WHERE churned) AS churned_subscribers,
+    ROUND(100.0 * COUNT(*) FILTER (WHERE churned) / COUNT(*), 2) AS churn_rate_pct,
+    ROUND(AVG(monthly_charges), 2) AS arpu,
+    ROUND(SUM(monthly_charges) FILTER (WHERE NOT churned), 2) AS retained_mrr,
+    ROUND(SUM(monthly_charges) FILTER (WHERE churned), 2) AS churned_mrr
+  FROM telco_customer_churn
+  GROUP BY contract_type, internet_service
+  ORDER BY churned_mrr DESC, contract_type ASC, internet_service ASC;
+explanation: Centralizing ARPU, churn rate, and retained/churned MRR inside one semantic metric query ensures Finance and Growth dashboards never disagree on denominators or rounding.
+---
+
+A **semantic layer** locks down exact metric formulas (denominators, filters, and rounding) so BI tools and executives see consistent KPIs across every slice.
+
+Group `telco_customer_churn` by `(contract_type, internet_service)` and return:
+
+- `contract_type`
+- `internet_service`
+- `total_subscribers`: `COUNT(*)`
+- `active_subscribers`: `COUNT(*) FILTER (WHERE NOT churned)`
+- `churned_subscribers`: `COUNT(*) FILTER (WHERE churned)`
+- `churn_rate_pct`: `ROUND(100.0 * COUNT(*) FILTER (WHERE churned) / COUNT(*), 2)`
+- `arpu`: `ROUND(AVG(monthly_charges), 2)`
+- `retained_mrr`: `ROUND(SUM(monthly_charges) FILTER (WHERE NOT churned), 2)`
+- `churned_mrr`: `ROUND(SUM(monthly_charges) FILTER (WHERE churned), 2)`
+
+Order by `churned_mrr DESC, contract_type ASC, internet_service ASC`.

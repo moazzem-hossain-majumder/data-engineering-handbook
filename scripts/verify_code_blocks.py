@@ -141,6 +141,13 @@ def verify_lesson_worked_examples() -> tuple[int, int]:
         "batch-processing",
         "orchestration",
         "streaming",
+        "data-quality-and-testing",
+        "infrastructure-and-cloud",
+        "dataops",
+        "governance-and-security",
+        "serving-and-analytics-engineering",
+        "data-engineering-system-design",
+        "interview-prep",
     }
     target_py_modules = {
         "python-for-data",
@@ -153,6 +160,13 @@ def verify_lesson_worked_examples() -> tuple[int, int]:
         "batch-processing",
         "orchestration",
         "streaming",
+        "data-quality-and-testing",
+        "infrastructure-and-cloud",
+        "dataops",
+        "governance-and-security",
+        "serving-and-analytics-engineering",
+        "data-engineering-system-design",
+        "interview-prep",
     }
 
     for lp in sorted(LESSONS_DIR.rglob("*.mdx")):

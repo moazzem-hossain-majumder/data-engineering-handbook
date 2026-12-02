@@ -1,0 +1,117 @@
+---
+id: sql-132-weather-zscore-outlier-detection
+title: Per-City Temperature Z-Score Anomaly Detection
+type: sql
+difficulty: intermediate
+module: data-quality-and-testing
+tags:
+  - anomaly-detection
+  - z-score
+  - window-functions
+  - weather
+datasets:
+  - open_meteo_weather
+prompt: "Detect daily maximum temperature anomalies in open_meteo_weather using per-city z-scores. For each row, compute city_mean_temp = AVG(temp_max_c) OVER (PARTITION BY city), city_stddev_temp = STDDEV_SAMP(temp_max_c) OVER (PARTITION BY city), and raw_z = (temp_max_c - city_mean_temp) / city_stddev_temp. Keep outlier days where ABS(raw_z) >= 2.2 and return city, obs_date, temp_max_c, ROUND(city_mean_temp, 2) AS city_mean_temp, ROUND(city_stddev_temp, 2) AS city_stddev_temp, ROUND(raw_z, 2) AS temp_zscore, and anomaly_direction ('HIGH' when raw_z >= 2.2 else 'LOW'), ordered by ABS(raw_z) DESC, city ASC, obs_date ASC."
+starterCode: |
+  WITH city_stats AS (
+    SELECT
+      city,
+      obs_date,
+      temp_max_c,
+      AVG(temp_max_c) OVER (PARTITION BY city) AS city_mean_temp,
+      STDDEV_SAMP(temp_max_c) OVER (PARTITION BY city) AS city_stddev_temp
+    FROM open_meteo_weather
+  )
+  SELECT
+    city,
+    obs_date,
+    temp_max_c,
+    ROUND(city_mean_temp, 2) AS city_mean_temp,
+    ROUND(city_stddev_temp, 2) AS city_stddev_temp
+  FROM city_stats
+  -- Compute raw_z, filter ABS(raw_z) >= 2.2, add temp_zscore and anomaly_direction, and order by ABS(raw_z) DESC, city ASC, obs_date ASC
+  ORDER BY city ASC, obs_date ASC
+  LIMIT 10;
+hints:
+  - 'Compute raw_z = (temp_max_c - city_mean_temp) / city_stddev_temp in a second CTE or directly from city_stats.'
+  - "Filter WHERE ABS(raw_z) >= 2.2 and classify anomaly_direction = CASE WHEN raw_z >= 2.2 THEN 'HIGH' ELSE 'LOW' END."
+  - 'Order by ABS(raw_z) DESC, city ASC, obs_date ASC so tied z-scores sort deterministically.'
+expectedQuery: |
+  WITH city_stats AS (
+    SELECT
+      city,
+      obs_date,
+      temp_max_c,
+      AVG(temp_max_c) OVER (PARTITION BY city) AS city_mean_temp,
+      STDDEV_SAMP(temp_max_c) OVER (PARTITION BY city) AS city_stddev_temp
+    FROM open_meteo_weather
+  ),
+  scored AS (
+    SELECT
+      city,
+      obs_date,
+      temp_max_c,
+      city_mean_temp,
+      city_stddev_temp,
+      (temp_max_c - city_mean_temp) / city_stddev_temp AS raw_z
+    FROM city_stats
+  )
+  SELECT
+    city,
+    obs_date,
+    temp_max_c,
+    ROUND(city_mean_temp, 2) AS city_mean_temp,
+    ROUND(city_stddev_temp, 2) AS city_stddev_temp,
+    ROUND(raw_z, 2) AS temp_zscore,
+    CASE
+      WHEN raw_z >= 2.2 THEN 'HIGH'
+      ELSE 'LOW'
+    END AS anomaly_direction
+  FROM scored
+  WHERE ABS(raw_z) >= 2.2
+  ORDER BY ABS(raw_z) DESC, city ASC, obs_date ASC;
+orderByMatters: true
+solution: |
+  WITH city_stats AS (
+    SELECT
+      city,
+      obs_date,
+      temp_max_c,
+      AVG(temp_max_c) OVER (PARTITION BY city) AS city_mean_temp,
+      STDDEV_SAMP(temp_max_c) OVER (PARTITION BY city) AS city_stddev_temp
+    FROM open_meteo_weather
+  ),
+  scored AS (
+    SELECT
+      city,
+      obs_date,
+      temp_max_c,
+      city_mean_temp,
+      city_stddev_temp,
+      (temp_max_c - city_mean_temp) / city_stddev_temp AS raw_z
+    FROM city_stats
+  )
+  SELECT
+    city,
+    obs_date,
+    temp_max_c,
+    ROUND(city_mean_temp, 2) AS city_mean_temp,
+    ROUND(city_stddev_temp, 2) AS city_stddev_temp,
+    ROUND(raw_z, 2) AS temp_zscore,
+    CASE
+      WHEN raw_z >= 2.2 THEN 'HIGH'
+      ELSE 'LOW'
+    END AS anomaly_direction
+  FROM scored
+  WHERE ABS(raw_z) >= 2.2
+  ORDER BY ABS(raw_z) DESC, city ASC, obs_date ASC;
+explanation: Normalizing observations by each city's own mean and sample standard deviation isolates localized weather extremes that global temperature thresholds would overlook.
+---
+
+Hard-coded global bounds fail on multi-region datasets: `28 C` is normal in Tokyo's summer yet an extreme anomaly in San Francisco. Computing per-entity **z-scores** adapts anomaly thresholds to each group's own baseline variance.
+
+1. Compute per-`city` `AVG(temp_max_c)` and `STDDEV_SAMP(temp_max_c)` via window functions.
+2. Calculate `raw_z = (temp_max_c - city_mean_temp) / city_stddev_temp` and filter to `ABS(raw_z) >= 2.2`.
+3. Return `city`, `obs_date`, `temp_max_c`, `city_mean_temp`, `city_stddev_temp`, `temp_zscore` (all rounded to 2 decimals), and `anomaly_direction` (`'HIGH'` or `'LOW'`).
+
+Order by `ABS(raw_z) DESC, city ASC, obs_date ASC`.

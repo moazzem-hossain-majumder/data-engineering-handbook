@@ -1,0 +1,316 @@
+---
+title: Batch Streaming Lambda and Kappa Tradeoffs
+description: Compare pure Batch, Micro-Batch, Lambda, and Kappa architectures across latency, late-data reconciliation, dual-codebase maintenance, and replay cost.
+track: career
+module: data-engineering-system-design
+moduleNumber: 19
+order: 2
+difficulty: intermediate
+estimatedMinutes: 25
+prerequisites:
+  - requirements-slas-and-back-of-envelope-sizing
+  - watermarks-and-late-data-handling
+tags:
+  - batch-vs-streaming
+  - lambda-architecture
+  - kappa-architecture
+  - lakehouse
+  - replay
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Every real-time data team eventually faces an architectural fork in the road: stakeholders want sub-minute alerts or live metrics, yet auditors demand 100% accurate historical numbers even when mobile clients deliver delayed events three days later. In 2011, teams solved this by running two parallel pipelines (**Lambda architecture**), only to burn half their engineering sprint keeping Spark batch jobs and Storm/Flink streaming jobs logically identical. Modern lakehouses and replayable event logs (**Kappa** and **Lakehouse Streaming+Batch**) offer cleaner alternatives, provided you understand the exact tradeoffs.
+
+## Core idea
+
+Four architectural patterns dominate analytical data pipelines:
+
+1. **Pure Scheduled Batch (Hourly / Daily):**
+   Reads bounded partitions from object storage or CDC snapshots using Spark, DuckDB, or dbt. Lowest operational complexity, highest throughput per dollar, trivial deterministic backfills, and native multi-table joins. Cannot satisfy sub-minute freshness SLAs.
+2. **Lambda Architecture (Dual Speed + Batch Layers):**
+   Splits incoming events into a **Speed Layer** (Kafka + Flink/Spark Streaming writing approximate low-latency views) and a **Batch Layer** (hourly/daily Spark/dbt jobs reading immutable raw logs and overwriting authoritative Gold tables), merged in a **Serving Layer**. Solves late-arriving data accuracy at the steep price of **dual codebase drift** (maintaining the same business logic in two engines).
+3. **Kappa Architecture (Single Stream Log + Replay):**
+   Eliminates the separate batch engine. All data flows through an append-only distributed log (Kafka/Pulsar with long retention or tiered storage). When business logic changes or late data requires reprocessing, spin up a second consumer group (`v2`) from offset zero (or historical S3 tiered segments) and swap the serving view atomically. Shines for event-centric pipelines, though multi-year joins across 50 TB tables are still slower and pricier in stream processors than columnar batch scans.
+4. **Unified Lakehouse (Streaming Ingestion + Incremental Batch / Dynamic Tables):**
+   The pragmatic modern default: stream raw events continuously via Kafka/Flink into an ACID lakehouse table (Iceberg or Delta Lake) with 1-to-5-minute micro-batch or streaming commits (`Speed`), then run incremental SQL/Spark/dbt transformations directly over those same lakehouse snapshots (`Batch`) for complex multi-way joins and backfills. One storage format, one SQL codebase.
+
+```mermaid
+flowchart TD
+  Stream["Event Stream (Kafka / Redpanda)"] -->|"Kappa Replayable Log"| Flink["Stream Processor (Alerts & Sub-Minute Windows)"]
+  Stream -->|"Unified Lakehouse Sink"| Iceberg["ACID Lakehouse Bronze/Silver (Iceberg / Delta)"]
+  Iceberg -->|"Incremental SQL / dbt"| Gold["Authoritative Gold Marts (One Codebase)"]
+  Flink --> Alert["Low-Latency Alert / Online Cache"]
+```
+
+## Worked example
+
+First, examine late-arriving review updates in `usgs_earthquakes` using DuckDB. Real-time earthquake alerts fire immediately on `automatic` readings within seconds, while seismologists publish finalized `reviewed` magnitudes hours later. Here we measure the exact magnitude delta and status mix across `mag_type` to see why a speed alert layer and an authoritative lakehouse merge complement each other:
+
+```sql
+SELECT
+  mag_type,
+  COUNT(*) AS total_events,
+  COUNT(*) FILTER (WHERE status = 'reviewed') AS reviewed_events,
+  COUNT(*) FILTER (WHERE status <> 'reviewed') AS preliminary_events,
+  ROUND(100.0 * COUNT(*) FILTER (WHERE status = 'reviewed') / COUNT(*), 2) AS reviewed_pct,
+  ROUND(MAX(magnitude), 2) AS peak_magnitude
+FROM usgs_earthquakes
+WHERE mag_type IS NOT NULL
+GROUP BY mag_type
+ORDER BY total_events DESC
+LIMIT 6;
+```
+
+DuckDB output:
+
+```text
+mag_type | total_events | reviewed_events | preliminary_events | reviewed_pct | peak_magnitude
+---------+--------------+-----------------+--------------------+--------------+---------------
+mb       |         3301 |            3301 |                  0 |       100.00 |           6.20
+ml       |         2061 |            1941 |                120 |        94.18 |           5.88
+md       |          514 |             489 |                 25 |        95.14 |           4.44
+mww      |          280 |             280 |                  0 |       100.00 |           7.50
+mwr      |          133 |             133 |                  0 |       100.00 |           5.10
+mw       |           23 |              23 |                  0 |       100.00 |           4.92
+```
+
+Notice `120` `ml` events and `25` `md` events still sit in preliminary (`automatic` / non-reviewed) status. A streaming speed path alerts emergency responders within 5 seconds on initial telemetry, while an ACID `MERGE` into Iceberg reconciles finalized `reviewed` magnitudes without duplicating event IDs.
+
+Second, write a Python architecture selector and cost/latency evaluator comparing Batch, Lambda, Kappa, and Unified Lakehouse against concrete SLA latency, late-arrival windows, and engineering headcount budgets:
+
+```python
+def evaluate_architecture(
+    freshness_sla_sec: int,
+    late_data_hours: int,
+    complex_multiway_joins: bool,
+    team_size_engineers: int,
+) -> list[dict]:
+    candidates = [
+        {
+            "pattern": "Pure Scheduled Batch",
+            "min_latency_sec": 900,
+            "codebases": 1,
+            "late_data_cost": "low (partition overwrite)",
+            "fit": freshness_sla_sec >= 900,
+        },
+        {
+            "pattern": "Lambda (Flink + Batch Spark)",
+            "min_latency_sec": 2,
+            "codebases": 2,
+            "late_data_cost": "low (batch overwrites speed)",
+            "fit": freshness_sla_sec < 60 and team_size_engineers >= 8,
+        },
+        {
+            "pattern": "Kappa (Kafka Tiered + Flink Replay)",
+            "min_latency_sec": 2,
+            "codebases": 1,
+            "late_data_cost": "medium (offset replay)",
+            "fit": freshness_sla_sec < 60 and not complex_multiway_joins,
+        },
+        {
+            "pattern": "Unified Lakehouse (Stream Bronze + Incr SQL)",
+            "min_latency_sec": 60,
+            "codebases": 1,
+            "late_data_cost": "low (Iceberg MERGE)",
+            "fit": freshness_sla_sec >= 60 or (freshness_sla_sec < 60 and complex_multiway_joins),
+        },
+    ]
+    for c in candidates:
+        c["recommended"] = c["fit"] and not (c["codebases"] == 2 and team_size_engineers < 6)
+        c["late_window_note"] = f"handles {late_data_hours}h late events via {c['late_data_cost']}"
+    return candidates
+
+
+print("Scenario 1: 3-second seismic alert, 48h late updates, small team (4 engineers):")
+for row in evaluate_architecture(freshness_sla_sec=3, late_data_hours=48, complex_multiway_joins=False, team_size_engineers=4):
+    print(" ", row["pattern"], "-> recommended:", row["recommended"], "| codebases:", row["codebases"])
+
+print("Scenario 2: 5-minute finance funnel with 6-table joins, 5 engineers:")
+for row in evaluate_architecture(freshness_sla_sec=300, late_data_hours=24, complex_multiway_joins=True, team_size_engineers=5):
+    print(" ", row["pattern"], "-> recommended:", row["recommended"], "| codebases:", row["codebases"])
+```
+
+Python output:
+
+```text
+Scenario 1: 3-second seismic alert, 48h late updates, small team (4 engineers):
+  Pure Scheduled Batch -> recommended: False | codebases: 1
+  Lambda (Flink + Batch Spark) -> recommended: False | codebases: 2
+  Kappa (Kafka Tiered + Flink Replay) -> recommended: True | codebases: 1
+  Unified Lakehouse (Stream Bronze + Incr SQL) -> recommended: False | codebases: 1
+Scenario 2: 5-minute finance funnel with 6-table joins, 5 engineers:
+  Pure Scheduled Batch -> recommended: False | codebases: 1
+  Lambda (Flink + Batch Spark) -> recommended: False | codebases: 2
+  Kappa (Kafka Tiered + Flink Replay) -> recommended: False | codebases: 1
+  Unified Lakehouse (Stream Bronze + Incr SQL) -> recommended: True | codebases: 1
+```
+
+Small teams avoid Lambda's dual-codebase tax: use Kappa (with stream replay + Iceberg sink) when sub-second alerts dominate, and Unified Lakehouse incremental SQL when complex multi-table joins tolerate 1-to-5-minute freshness.
+
+## Common mistakes
+
+- **Building Lambda with two separate codebases when a 5-minute lakehouse micro-batch satisfies the business SLA:** Symptom: engineers spend weeks chasing subtle discrepancies between Flink Java aggregations and dbt SQL metrics for a dashboard executives check twice a day. Fix: check the real freshness requirement first; if `1-5 minutes` is fast enough, stream directly into Iceberg/Delta and run one incremental transformation layer.
+- **Choosing Kappa without configuring long-term tiered retention or lakehouse replay:** Symptom: Kafka retention expires after 7 days, making a 90-day metric bug impossible to backfill from the stream alone. Fix: enable Kafka tiered storage (S3/GCS segment offload) or pair Kafka with an Iceberg raw archive for unbounded historical replay.
+- **Ignoring late-arriving data watermarks in streaming aggregations:** Symptom: an hourly window closes at `13:00:05`, dropping mobile events that arrived 4 minutes later from subway tunnels. Fix: define explicit watermark tolerances and late-event side outputs (or Iceberg `MERGE` upsert windows) to reconcile delayed records cleanly.
+- **Running massive historical multi-year joins inside stateful Flink operators instead of batch:** Symptom: RocksDB state backends balloon to terabytes of RAM/SSD during a 2-year backfill. Fix: keep stateful stream windows bounded (minutes to days) and offload deep historical enrichment joins to columnar lakehouse compute.
+
+## Practice
+
+Apply Lambda, Kappa, and windowed streaming tradeoffs in design and hands-on lab work:
+
+- <a href={withBase('/problems/sys-earthquake-alert-pipeline/')}>Real-Time Seismic Alerting and Historical Catalog Lakehouse</a>: pair a `< 5s` streaming alert path with an idempotent, late-update-safe Iceberg historical catalog.
+- <a href={withBase('/labs/05-kafka-windowed-aggregation/')}>Lab 05: Kafka Windowed Aggregation and Watermarks</a>: implement event-time tumbling windows, watermark advancement, and late-data handling
+  against Redpanda.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="sysdesign-lambda-kappa"
+  questions={[
+    {
+      id: 'q1-lambda-pain',
+      prompt: 'What is the primary engineering drawback of classic Lambda architecture?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Lambda cannot process batch CSV files.',
+          explanation: 'Lambda explicitly includes a full batch layer.',
+        },
+        {
+          label: 'B',
+          text: 'Teams must maintain, test, and reconcile identical business logic across two separate engines (streaming speed layer and batch layer), causing logic drift.',
+          explanation: 'Dual-codebase maintenance is why most modern teams favor Kappa or Unified Lakehouse patterns.',
+        },
+        {
+          label: 'C',
+          text: 'Lambda forbids Kafka topics from having multiple partitions.',
+          explanation: 'Kafka partitions scale horizontally in any architecture.',
+        },
+        {
+          label: 'D',
+          text: 'Batch layers cannot run SQL joins.',
+          explanation: 'Batch layers excel at SQL joins.',
+        },
+      ],
+    },
+    {
+      id: 'q2-kappa-replay',
+      prompt: 'How does Kappa architecture fix a bug in transformation logic over the past 6 months without adding a separate batch engine?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'By deleting the Kafka topic and asking upstream apps to resend traffic.',
+          explanation: 'Upstream apps rarely keep 6 months of raw event history.',
+        },
+        {
+          label: 'B',
+          text: 'By running manual UPDATE statements in Redis.',
+          explanation: 'Redis caches lack raw historical event payloads.',
+        },
+        {
+          label: 'C',
+          text: 'By deploying the fixed stream job as a new consumer group replaying from offset zero across a long-retention or tiered-storage log, then swapping the serving table.',
+          explanation: 'Kappa relies on an immutable replayable log to reprocess history through the single streaming codebase.',
+        },
+        {
+          label: 'D',
+          text: 'By converting all stream events into daily emails.',
+          explanation: 'Not a reprocessing mechanism.',
+        },
+      ],
+    },
+    {
+      id: 'q3-unified-lakehouse',
+      prompt:
+        'A finance dashboard requires 3-minute freshness, 6-table star-schema joins, and deterministic corrections for late orders arriving up to 48 hours late. Which pattern fits best with a small team?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Unified Lakehouse: stream/CDC raw events continuously into Iceberg/Delta and run incremental SQL MERGE transformations every 1-3 minutes.',
+          explanation: 'Satisfies 3-minute freshness and complex SQL joins with a single codebase and ACID late-data upserts.',
+        },
+        {
+          label: 'B',
+          text: 'Pure 24-hour midnight batch.',
+          explanation: 'Misses the 3-minute freshness SLA.',
+        },
+        {
+          label: 'C',
+          text: 'Maintaining two independent Java Flink and Hive MapReduce codebases.',
+          explanation: 'Unnecessary operational overhead for a 3-minute SLA.',
+        },
+        {
+          label: 'D',
+          text: 'Stateless stream filtering with 7-day Kafka retention and no warehouse.',
+          explanation: 'Cannot cleanly handle complex 6-table joins or long-term historical queries.',
+        },
+      ],
+    },
+    {
+      id: 'q4-speed-plus-merge',
+      prompt: 'In an earthquake alert system, preliminary readings arrive in 2 seconds while reviewed magnitudes arrive hours later. Why pair a streaming alert sink with an Iceberg historical table?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Iceberg alerts cannot query SQL.',
+          explanation: 'Iceberg is designed for analytical SQL queries, not sub-5-second push alerts.',
+        },
+        {
+          label: 'B',
+          text: 'Kafka automatically drops reviewed events.',
+          explanation: 'Kafka delivers messages faithfully; it just does not deduplicate historical revisions in place.',
+        },
+        {
+          label: 'C',
+          text: 'Reviewed magnitudes never matter for historical analysis.',
+          explanation: 'Seismologists depend on accurate reviewed catalogs.',
+        },
+        {
+          label: 'D',
+          text: 'The streaming path triggers instant life-safety alerts on preliminary readings, while Iceberg MERGE idempotently updates each event ID when finalized values arrive.',
+          explanation: 'Separating urgent notification latency from authoritative lakehouse state gives both speed and auditability.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (Lambda suffers from dual-codebase drift), 2-C (Kappa replays a tiered event log from offset zero), 3-A (Unified
+    Lakehouse solves 3-minute freshness + complex joins with one SQL codebase), 4-D (stream alerts fast while Iceberg MERGE reconciles late revisions).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Jay Kreps: Questioning the Lambda Architecture',
+      url: 'https://www.oreilly.com/radar/questioning-the-lambda-architecture/',
+      note: 'Original essay introducing the Kappa architecture and replayable log reprocessing.',
+    },
+    {
+      title: 'Apache Iceberg: Streaming Writes & Incremental Reads',
+      url: 'https://iceberg.apache.org/docs/latest/spark-structured-streaming/',
+      note: 'Reference guide for unifying streaming ingestion and batch backfills on open lakehouse tables.',
+    },
+    {
+      title: 'Apache Flink Event Time and Watermarks',
+      url: 'https://nightlies.apache.org/flink/flink-docs-stable/docs/concepts/time/',
+      note: 'Foundational semantics for handling out-of-order and late-arriving streaming records.',
+    },
+  ]}
+/>

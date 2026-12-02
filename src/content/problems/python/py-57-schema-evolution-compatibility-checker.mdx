@@ -1,0 +1,145 @@
+---
+id: py-57-schema-evolution-compatibility-checker
+title: Verify Schema Evolution Compatibility Across Versions
+type: python
+difficulty: intermediate
+module: data-quality-and-testing
+tags:
+  - schema-evolution
+  - compatibility
+  - contracts
+  - avro
+prompt: Implement check_schema_compatibility(old_schema, new_schema, mode="BACKWARD") to classify column additions, removals, nullability shifts, and type widening under BACKWARD, FORWARD, and FULL compatibility modes.
+starterCode: |
+  def check_schema_compatibility(
+      old_schema: list[dict[str, object]],
+      new_schema: list[dict[str, object]],
+      mode: str = "BACKWARD",
+  ) -> dict[str, object]:
+      # Validate mode in {"BACKWARD", "FORWARD", "FULL"} and detect breaking changes
+      raise NotImplementedError
+hints:
+  - 'Index columns by name from old_schema and new_schema; raise ValueError if mode is not BACKWARD, FORWARD, or FULL.'
+  - 'For BACKWARD (new reads old): removing a column is safe, adding a required column without a default breaks, tightening required False->True without default breaks, and only safe widening (int->long, int->double, float->double, long->double) is permitted.'
+  - 'For FORWARD (old reads new): adding a column is safe, removing an old required column without a default breaks, loosening required True->False breaks old required readers, and any type change breaks old readers.'
+solution: |
+  _WIDENING = {
+      ("int", "long"),
+      ("int", "double"),
+      ("float", "double"),
+      ("long", "double"),
+  }
+
+
+  def _has_default(col: dict[str, object]) -> bool:
+      return "default" in col
+
+
+  def _check_backward(
+      old_map: dict[str, dict[str, object]],
+      new_map: dict[str, dict[str, object]],
+  ) -> list[str]:
+      issues: list[str] = []
+      for name, ncol in new_map.items():
+          if name not in old_map:
+              if ncol.get("required", False) and not _has_default(ncol):
+                  issues.append(f"BACKWARD: added required column '{name}' without default")
+              continue
+          ocol = old_map[name]
+          old_type, new_type = str(ocol["type"]), str(ncol["type"])
+          if old_type != new_type and (old_type, new_type) not in _WIDENING:
+              issues.append(f"BACKWARD: incompatible type change on '{name}' ({old_type} -> {new_type})")
+          if not ocol.get("required", False) and ncol.get("required", False) and not _has_default(ncol):
+              issues.append(f"BACKWARD: column '{name}' became required without default")
+      return issues
+
+
+  def _check_forward(
+      old_map: dict[str, dict[str, object]],
+      new_map: dict[str, dict[str, object]],
+  ) -> list[str]:
+      issues: list[str] = []
+      for name, ocol in old_map.items():
+          if name not in new_map:
+              if ocol.get("required", False) and not _has_default(ocol):
+                  issues.append(f"FORWARD: removed required column '{name}' without default")
+              continue
+          ncol = new_map[name]
+          old_type, new_type = str(ocol["type"]), str(ncol["type"])
+          if old_type != new_type:
+              issues.append(f"FORWARD: type change on '{name}' ({old_type} -> {new_type}) breaks old readers")
+          if ocol.get("required", False) and not ncol.get("required", False) and not _has_default(ocol):
+              issues.append(f"FORWARD: column '{name}' became nullable for required old reader")
+      return issues
+
+
+  def check_schema_compatibility(
+      old_schema: list[dict[str, object]],
+      new_schema: list[dict[str, object]],
+      mode: str = "BACKWARD",
+  ) -> dict[str, object]:
+      normalized_mode = mode.upper()
+      if normalized_mode not in {"BACKWARD", "FORWARD", "FULL"}:
+          raise ValueError(f"Unsupported compatibility mode: {mode!r}")
+
+      old_map = {str(col["name"]): col for col in old_schema}
+      new_map = {str(col["name"]): col for col in new_schema}
+
+      breaking: list[str] = []
+      if normalized_mode in {"BACKWARD", "FULL"}:
+          breaking.extend(_check_backward(old_map, new_map))
+      if normalized_mode in {"FORWARD", "FULL"}:
+          breaking.extend(_check_forward(old_map, new_map))
+
+      added = sorted(name for name in new_map if name not in old_map)
+      removed = sorted(name for name in old_map if name not in new_map)
+      return {
+          "compatible": len(breaking) == 0,
+          "mode": normalized_mode,
+          "breaking_changes": breaking,
+          "added": added,
+          "removed": removed,
+      }
+tests: |
+  def test_backward_allows_optional_addition_and_safe_widening():
+      old_s = [
+          {"name": "id", "type": "int", "required": True},
+          {"name": "legacy_note", "type": "string", "required": False},
+      ]
+      new_s = [
+          {"name": "id", "type": "long", "required": True},
+          {"name": "source_system", "type": "string", "required": False},
+      ]
+      res = check_schema_compatibility(old_s, new_s, mode="BACKWARD")
+      assert res["compatible"] is True
+      assert res["added"] == ["source_system"]
+      assert res["removed"] == ["legacy_note"]
+      assert res["breaking_changes"] == []
+
+
+  def test_full_compatibility_rejects_unbacked_required_changes():
+      old_s = [
+          {"name": "order_id", "type": "string", "required": True},
+          {"name": "amount", "type": "int", "required": True},
+      ]
+      new_s = [
+          {"name": "order_id", "type": "string", "required": True},
+          {"name": "amount", "type": "double", "required": True},
+          {"name": "currency", "type": "string", "required": True},
+      ]
+      res = check_schema_compatibility(old_s, new_s, mode="FULL")
+      assert res["compatible"] is False
+      assert len(res["breaking_changes"]) == 2
+explanation: Enforcing BACKWARD, FORWARD, and FULL rules mechanically in CI catches non-default required columns, unsafe type narrowing, and breaking deletions before consumers crash.
+---
+
+Implement `check_schema_compatibility(old_schema: list[dict[str, object]], new_schema: list[dict[str, object]], mode: str = "BACKWARD") -> dict[str, object]`.
+
+Requirements:
+
+- Accept `mode` in `{"BACKWARD", "FORWARD", "FULL"}` (case-insensitive) and raise `ValueError` for invalid modes.
+- Each column dict has `"name"`, `"type"`, optional `"required"` (bool, default `False`), and optional `"default"`.
+- Under `BACKWARD` (new readers read old payloads): disallow adding a required column without `"default"`, disallow `required: False -> True` without `"default"`, and disallow type changes except safe widening (`int -> long`, `int -> double`, `float -> double`, `long -> double`).
+- Under `FORWARD` (old readers read new payloads): disallow removing an old required column without `"default"`, disallow `required: True -> False` without an old `"default"`, and disallow any type change.
+- `FULL` enforces both `BACKWARD` and `FORWARD`.
+- Return `{"compatible": bool, "mode": str, "breaking_changes": list[str], "added": list[str], "removed": list[str]}` with sorted `added` and `removed` lists.

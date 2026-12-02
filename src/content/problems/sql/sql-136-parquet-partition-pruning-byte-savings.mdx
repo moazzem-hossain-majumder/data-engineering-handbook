@@ -1,0 +1,72 @@
+---
+id: sql-136-parquet-partition-pruning-byte-savings
+title: Weekly Partition Pruning and Projection Scan Savings
+type: sql
+difficulty: beginner
+module: infrastructure-and-cloud
+tags:
+  - partitioning
+  - cost-control
+  - parquet
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+prompt: "Model cloud warehouse scan savings from weekly Hive partitioning combined with Parquet column projection on nyc_yellow_taxi. Group trips by partition_week = CAST(DATE_TRUNC('week', pickup_at) AS DATE). Assume an unpruned 13-column row costs 160.0 bytes while a 3-column projected row (vendor_id, pickup_at, total_amount) costs 36.0 bytes. For each weekly partition return partition_week, partition_rows (COUNT(*)), card_trips (COUNT(*) FILTER (WHERE payment_type = 1)), partition_full_kb (ROUND(COUNT(*) * 160.0 / 1024.0, 2)), pruned_projected_kb (ROUND(COUNT(*) * 36.0 / 1024.0, 2)), and scan_savings_pct (ROUND(100.0 * (1.0 - (COUNT(*) * 36.0) / SUM(COUNT(*) * 160.0) OVER ()), 2)) measuring byte reduction relative to a full-table unpruned scan, ordered by partition_week ASC."
+starterCode: |
+  SELECT
+    CAST(DATE_TRUNC('week', pickup_at) AS DATE) AS partition_week,
+    COUNT(*) AS partition_rows,
+    COUNT(*) FILTER (WHERE payment_type = 1) AS card_trips,
+    ROUND(COUNT(*) * 160.0 / 1024.0, 2) AS partition_full_kb
+  FROM nyc_yellow_taxi
+  -- Add pruned_projected_kb and scan_savings_pct comparing against SUM(COUNT(*) * 160.0) OVER ()
+  GROUP BY partition_week
+  ORDER BY partition_week ASC;
+hints:
+  - 'Compute pruned_projected_kb = ROUND(COUNT(*) * 36.0 / 1024.0, 2) using float literals (36.0, 1024.0).'
+  - 'The total unpruned table size across all partitions is SUM(COUNT(*) * 160.0) OVER ().'
+  - 'Calculate scan_savings_pct = ROUND(100.0 * (1.0 - (COUNT(*) * 36.0) / SUM(COUNT(*) * 160.0) OVER ()), 2) and order by partition_week ASC.'
+expectedQuery: |
+  SELECT
+    CAST(DATE_TRUNC('week', pickup_at) AS DATE) AS partition_week,
+    COUNT(*) AS partition_rows,
+    COUNT(*) FILTER (WHERE payment_type = 1) AS card_trips,
+    ROUND(COUNT(*) * 160.0 / 1024.0, 2) AS partition_full_kb,
+    ROUND(COUNT(*) * 36.0 / 1024.0, 2) AS pruned_projected_kb,
+    ROUND(
+      100.0 * (1.0 - (COUNT(*) * 36.0) / SUM(COUNT(*) * 160.0) OVER ()),
+      2
+    ) AS scan_savings_pct
+  FROM nyc_yellow_taxi
+  GROUP BY partition_week
+  ORDER BY partition_week ASC;
+orderByMatters: true
+solution: |
+  SELECT
+    CAST(DATE_TRUNC('week', pickup_at) AS DATE) AS partition_week,
+    COUNT(*) AS partition_rows,
+    COUNT(*) FILTER (WHERE payment_type = 1) AS card_trips,
+    ROUND(COUNT(*) * 160.0 / 1024.0, 2) AS partition_full_kb,
+    ROUND(COUNT(*) * 36.0 / 1024.0, 2) AS pruned_projected_kb,
+    ROUND(
+      100.0 * (1.0 - (COUNT(*) * 36.0) / SUM(COUNT(*) * 160.0) OVER ()),
+      2
+    ) AS scan_savings_pct
+  FROM nyc_yellow_taxi
+  GROUP BY partition_week
+  ORDER BY partition_week ASC;
+explanation: Combining single-partition time pruning with 3-column Parquet projection slashes bytes scanned by 94% to 98% per weekly query, directly cutting per-TB serverless warehouse bills.
+---
+
+Serverless engines such as BigQuery and Athena charge per byte scanned from object storage. Partitioning by week (`DATE_TRUNC('week', pickup_at)`) and selecting only needed columns multiplies cost savings.
+
+Assume a full 13-column row weighs `160.0` bytes and a 3-column projection weighs `36.0` bytes. Group `nyc_yellow_taxi` by `partition_week = CAST(DATE_TRUNC('week', pickup_at) AS DATE)` and return:
+
+- `partition_week`
+- `partition_rows`: `COUNT(*)`
+- `card_trips`: `COUNT(*) FILTER (WHERE payment_type = 1)`
+- `partition_full_kb`: `ROUND(COUNT(*) * 160.0 / 1024.0, 2)`
+- `pruned_projected_kb`: `ROUND(COUNT(*) * 36.0 / 1024.0, 2)`
+- `scan_savings_pct`: `ROUND(100.0 * (1.0 - (COUNT(*) * 36.0) / SUM(COUNT(*) * 160.0) OVER ()), 2)`
+
+Order by `partition_week ASC`.

@@ -1,0 +1,78 @@
+---
+id: py-67-interview-streaming-topk-heavy-hitters
+title: Track Streaming Top-K Heavy Hitters with Space-Saving
+type: python
+difficulty: intermediate
+module: interview-prep
+tags:
+  - interview-prep
+  - streaming
+  - heavy-hitters
+  - space-saving
+prompt: Implement top_k_heavy_hitters(events, k) using the Space-Saving bounded-memory algorithm (at most k tracked counters) to estimate the most frequent keys in a stream.
+starterCode: |
+  def top_k_heavy_hitters(
+      events: list[str],
+      k: int,
+  ) -> list[dict[str, object]]:
+      # Maintain at most k counters: increment existing, insert if len < k, else evict min counter
+      raise NotImplementedError
+hints:
+  - 'Validate k >= 1 (ValueError otherwise). Track at most k items in a dictionary mapping item -> [estimated_count, max_error].'
+  - 'When an unseen item arrives and len(counters) == k, evict the tracked key with the smallest (estimated_count, item) and insert the new item with [min_count + 1, min_count].'
+  - 'Return sorted results by (-estimated_count, item) with keys "item", "estimated_count", and "max_error".'
+solution: |
+  def top_k_heavy_hitters(
+      events: list[str],
+      k: int,
+  ) -> list[dict[str, object]]:
+      if isinstance(k, bool) or not isinstance(k, int) or k < 1:
+          raise ValueError(f"k must be an integer >= 1, got {k!r}")
+
+      counters: dict[str, list[int]] = {}
+      for item in events:
+          if item in counters:
+              counters[item][0] += 1
+          elif len(counters) < k:
+              counters[item] = [1, 0]
+          else:
+              victim = min(counters.keys(), key=lambda key: (counters[key][0], key))
+              min_count = counters[victim][0]
+              del counters[victim]
+              counters[item] = [min_count + 1, min_count]
+
+      ranked = sorted(counters.items(), key=lambda kv: (-kv[1][0], kv[0]))
+      return [
+          {"item": item, "estimated_count": vals[0], "max_error": vals[1]}
+          for item, vals in ranked
+      ]
+tests: |
+  def test_retains_true_heavy_hitters_within_bounded_k_space():
+      stream = ["api/orders"] * 8 + ["api/health"] * 5 + ["api/login", "api/search", "api/orders", "api/health"]
+      res = top_k_heavy_hitters(stream, k=2)
+      assert len(res) == 2
+      assert [r["item"] for r in res] == ["api/orders", "api/health"]
+      assert res[0]["estimated_count"] >= 9
+      assert res[1]["estimated_count"] >= 6
+
+
+  def test_evicts_minimum_counter_deterministically_with_error_bound():
+      stream = ["b", "a", "c"]
+      res = top_k_heavy_hitters(stream, k=2)
+      # "a" and "b" both have count 1; alphabetical tie-break evicts "a" when "c" arrives
+      assert res == [
+          {"item": "c", "estimated_count": 2, "max_error": 1},
+          {"item": "b", "estimated_count": 1, "max_error": 0},
+      ]
+explanation: Space-Saving tracks heavy hitters in O(k) memory instead of O(distinct keys), preventing out-of-memory crashes on high-cardinality streams while bounding overestimation error.
+---
+
+Implement `top_k_heavy_hitters(events: list[str], k: int) -> list[dict[str, object]]`.
+
+Requirements:
+
+- Validate `k >= 1` (`ValueError` otherwise) and use at most `k` active entries in `counters`.
+- If `item` is already tracked, increment `estimated_count` by `1`.
+- If `len(counters) < k`, insert `item` with `estimated_count = 1` and `max_error = 0`.
+- Otherwise, evict the tracked key minimizing `(estimated_count, item)` and insert the new `item` with `estimated_count = min_count + 1` and `max_error = min_count`.
+- Return `[{"item": str, "estimated_count": int, "max_error": int}]` sorted by `(-estimated_count, item)`.

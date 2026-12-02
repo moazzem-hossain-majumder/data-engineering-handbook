@@ -1,0 +1,322 @@
+---
+title: Schema Evolution and Compatibility Rules
+description: Apply BACKWARD, FORWARD, and FULL compatibility modes, distinguish safe numeric widenings from breaking changes, and execute zero-downtime expand-and-contract migrations.
+track: production
+module: data-quality-and-testing
+moduleNumber: 14
+order: 2
+difficulty: intermediate
+estimatedMinutes: 20
+prerequisites:
+  - data-contracts-and-slas
+tags:
+  - schema-evolution
+  - compatibility
+  - backward
+  - forward
+  - full
+  - lakehouse
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Every production dataset evolves: product teams add attribution flags, widen integer counters from 32-bit to 64-bit, or replace legacy status strings. Yet a single careless schema change, such as dropping a column still queried by finance, narrowing a `DOUBLE` price into an `INT`, or adding a non-nullable field without a default, breaks downstream consumers across Kafka, Parquet lakes, and cloud warehouses simultaneously. Knowing exact **schema compatibility rules** and running **expand-and-contract migrations** lets producers evolve models continuously without paging downstream consumers.
+
+## Core idea
+
+Compatibility rules govern whether data written under schema version `V1` and readers compiled against schema version `V2` (or vice versa) can coexist without runtime deserialization failures or silent corruption:
+
+1. **`BACKWARD` Compatibility (Reader `V2` reads data `V1`):** Upgrade consumers first, then producers. Safe changes: adding a **nullable field with an explicit default** (so `V2` fills missing `V1` values cleanly), deleting any field, or widening a numeric type (`int32 -> int64`, `float32 -> float64`). Breaking changes: adding a required field with no default, or narrowing types.
+2. **`FORWARD` Compatibility (Reader `V1` reads data `V2`):** Upgrade producers first, then consumers. Safe changes: adding new fields (older `V1` readers ignore unknown fields) or removing fields that were optional with defaults in `V1`. Breaking changes: removing a field that `V1` expects as required.
+3. **`FULL` Compatibility (Both `BACKWARD` and `FORWARD`):** Producers and consumers can upgrade in **any order** or roll back independently. Only changes that preserve both directions are allowed: adding or deleting fields that are nullable with explicit defaults, while never altering existing field types incompatibly. Append `_TRANSITIVE` (`BACKWARD_TRANSITIVE`, `FULL_TRANSITIVE`) to check against _every_ historical version, not just `V(n-1)`.
+
+**Name-based vs Field-ID evolution in Parquet & Lakehouses:** Traditional Hive-partitioned Parquet resolves columns by **column name** (or ordinal position in some readers), so renaming `user_id` to `account_id` makes historical Parquet files return `NULL` or fail! Modern open table formats (**Apache Iceberg** and **Delta Lake column mapping**) assign each column an immutable integer **field ID** (`1: user_id`), allowing safe metadata-only renames without rewriting petabytes of historical Parquet files.
+
+```mermaid
+flowchart LR
+  V1["Phase 1: v1 Active (Old Column Only)"] -->|"Add Nullable v2 + Dual Write"| Expand["Phase 2: Expand (Both v1 & v2 Populated)"]
+  Expand -->|"Consumers Migrate & v1 Deprecated"| Contract["Phase 3: Contract (Drop v1 Safely)"]
+```
+
+**Expand-and-contract migrations:** When an intentional breaking change is unavoidable (such as replacing `fare_cents` with `fare_usd` or renaming `customer_id`), never mutate in place:
+
+1. **Expand:** Add the new column alongside the old column and dual-populate both (via ingestion or a SQL view/dbt model version).
+2. **Migrate:** Notify consumers with a contract `deprecation_date` and wait until query logs show zero reads on the old field.
+3. **Contract:** Drop the deprecated column in a subsequent major contract release (`v2.0.0`).
+
+## Worked example
+
+First, audit numeric precision and nullability in `nyc_yellow_taxi` with DuckDB before proposing schema type changes. Suppose an engineer proposes changing `passenger_count` to `NOT NULL` and narrowing `fare_amount` from `DOUBLE` to `INTEGER` to save Parquet storage:
+
+```sql
+SELECT
+  COUNT(*) AS total_rows,
+  COUNT(*) FILTER (WHERE passenger_count IS NULL) AS null_passengers,
+  MIN(vendor_id) AS min_vendor_id,
+  MAX(vendor_id) AS max_vendor_id,
+  COUNT(*) FILTER (WHERE fare_amount != FLOOR(fare_amount)) AS fractional_fares,
+  ROUND(MAX(total_amount), 2) AS max_total_amount
+FROM nyc_yellow_taxi;
+```
+
+DuckDB output:
+
+```text
+total_rows | null_passengers | min_vendor_id | max_vendor_id | fractional_fares | max_total_amount
+-----------+-----------------+---------------+---------------+------------------+-----------------
+     39478 |            1847 |             1 |             6 |            34404 |            696.0
+```
+
+Inspecting the actual profile prevents two production bugs:
+
+- Tightening `passenger_count` to `NOT NULL` without a default or backfill would immediately fail on `1,847` existing rows (`4.68%` of the batch).
+- Narrowing `fare_amount` from `DOUBLE` to `INTEGER` would truncate `34,404` fractional dollar amounts (`87.1%` of trips), corrupting financial totals.
+
+Second, implement a reusable Python **schema evolution compatibility checker** supporting `BACKWARD`, `FORWARD`, and `FULL` modes, including safe numeric widenings (`int32 -> int64`, `float32 -> float64`, `int32 -> float64`):
+
+```python
+SAFE_WIDENINGS = {
+    ("int32", "int64"),
+    ("float32", "float64"),
+    ("int32", "float64"),
+}
+
+
+def check_compatibility(
+    old_schema: dict[str, dict],
+    new_schema: dict[str, dict],
+    mode: str = "FULL",
+) -> tuple[bool, list[str]]:
+    errors: list[str] = []
+
+    if mode in ("BACKWARD", "FULL"):
+        for col, meta in new_schema.items():
+            if col not in old_schema and not meta.get("has_default", False):
+                errors.append(f"BACKWARD break: added '{col}' without default")
+
+    if mode in ("FORWARD", "FULL"):
+        for col, meta in old_schema.items():
+            if col not in new_schema and not meta.get("has_default", False):
+                errors.append(f"FORWARD break: removed required '{col}' lacking default")
+
+    for col in set(old_schema) & set(new_schema):
+        old_t = old_schema[col]["type"]
+        new_t = new_schema[col]["type"]
+        if old_t != new_t:
+            if mode == "BACKWARD" and (old_t, new_t) in SAFE_WIDENINGS:
+                continue
+            if mode == "FORWARD" and (new_t, old_t) in SAFE_WIDENINGS:
+                continue
+            errors.append(f"Type break on '{col}': {old_t} -> {new_t} under {mode}")
+
+    return len(errors) == 0, errors
+
+
+base = {
+    "trip_id": {"type": "int32", "has_default": False},
+    "fare_amount": {"type": "float64", "has_default": False},
+    "promo_code": {"type": "string", "has_default": True},
+}
+
+safe_full = {
+    "trip_id": {"type": "int32", "has_default": False},
+    "fare_amount": {"type": "float64", "has_default": False},
+    "surge_multiplier": {"type": "float64", "has_default": True},
+}
+
+widen_id = {
+    **base,
+    "trip_id": {"type": "int64", "has_default": False},
+}
+
+narrow_fare = {
+    **base,
+    "fare_amount": {"type": "int32", "has_default": False},
+}
+
+for label, candidate, mode in [
+    ("safe_full", safe_full, "FULL"),
+    ("widen_id_backward", widen_id, "BACKWARD"),
+    ("widen_id_full", widen_id, "FULL"),
+    ("narrow_fare_backward", narrow_fare, "BACKWARD"),
+]:
+    ok, errs = check_compatibility(base, candidate, mode)
+    print(f"{label}: ok={ok} errors={errs}")
+```
+
+Python output:
+
+```text
+safe_full: ok=True errors=[]
+widen_id_backward: ok=True errors=[]
+widen_id_full: ok=False errors=["Type break on 'trip_id': int32 -> int64 under FULL"]
+narrow_fare_backward: ok=False errors=["Type break on 'fare_amount': float64 -> int32 under BACKWARD"]
+```
+
+Notice why `widen_id` passes `BACKWARD` (a new `int64` consumer reads old `int32` files safely) yet fails `FULL` (an older `int32` reader overflows on 64-bit IDs written by `V2`).
+
+## Common mistakes
+
+- **Checking only `BACKWARD` against `V(n-1)` instead of `_TRANSITIVE`:** Symptom: `V1 -> V2` drops optional field `a`, and `V2 -> V3` re-adds `a` with an incompatible type (`string` instead of `int`), passing pairwise checks while crashing jobs replaying `V1` history. Fix: use `BACKWARD_TRANSITIVE` or `FULL_TRANSITIVE` on long-lived topics and tables.
+- **Renaming a column in place inside a Hive Parquet table without field IDs:** Symptom: old Parquet partitions still hold the old column name, so warehouse queries suddenly return `NULL` for every historical month. Fix: use Iceberg/Delta field-ID column mapping, or run an expand-and-contract migration with a compatibility view.
+- **Treating `enum` additions as harmless for downstream `CASE` or BI dashboards:** Symptom: adding `"CRYPTO"` to `payment_type` bypasses type checks yet silently falls into `ELSE NULL` or triggers `accepted_values` test failures downstream. Fix: include enum values inside data contracts and require consumer `ELSE` handling or major version bumps when expanding closed enums.
+- **Narrowing types or tightening `NULL` constraints without auditing existing partitions:** Symptom: changing `DOUBLE -> INT` or `NULL -> NOT NULL` fails mid-backfill when historical partitions contain decimals or nulls. Fix: profile existing data ranges and null counts first before tightening constraints.
+
+## Practice
+
+Build an automated schema evolution compatibility validator in Python and reinforce contract validation rules:
+
+- <a href={withBase('/problems/py-57-schema-evolution-compatibility-checker/')}>Verify Schema Evolution Compatibility Across Versions</a>: classify schema diffs under `BACKWARD`, `FORWARD`, and `FULL`
+  rules.
+- <a href={withBase('/problems/py-56-data-contract-yaml-validator/')}>Validate Data Contract YAML Schemas and Constraints</a>: enforce schema contracts and SLA rules in CI before merges.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="dq-schema-evolution-compat"
+  questions={[
+    {
+      id: 'q1-full-compat',
+      prompt: 'Which schema change satisfies FULL compatibility so producers and consumers can upgrade or roll back in any order?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Adding a mandatory non-null column with no default value.',
+          explanation: 'New consumers cannot materialize a required field missing from older V1 records.',
+        },
+        {
+          label: 'B',
+          text: 'Adding a new nullable column with an explicit default value while leaving existing column types unchanged.',
+          explanation: 'Both old readers (ignoring the new field) and new readers (using the default for old rows) succeed cleanly.',
+        },
+        {
+          label: 'C',
+          text: 'Changing customer_id from int64 to string.',
+          explanation: 'Cross-type conversions break both backward and forward compatibility.',
+        },
+        {
+          label: 'D',
+          text: 'Deleting a required primary key column.',
+          explanation: 'Older V1 consumers still expect the required key to exist in V2 records.',
+        },
+      ],
+    },
+    {
+      id: 'q2-field-ids',
+      prompt: 'Why can Apache Iceberg rename a column cleanly across historical Parquet files whereas raw Hive-partitioned Parquet returns NULLs?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Iceberg converts Parquet files into CSV.',
+          explanation: 'Iceberg stores data in Parquet/ORC/Avro while managing metadata snapshots.',
+        },
+        {
+          label: 'B',
+          text: 'Hive disables column names completely.',
+          explanation: 'Hive-style Parquet engines resolve columns by matching column name strings.',
+        },
+        {
+          label: 'C',
+          text: 'Iceberg resolves columns by immutable integer field IDs tracked in metadata rather than column name strings alone.',
+          explanation: 'Field IDs decouple physical column identities from display names so historical files map cleanly after a rename.',
+        },
+        {
+          label: 'D',
+          text: 'Iceberg automatically deletes old Parquet partitions on rename.',
+          explanation: 'Historical partitions remain intact and readable without rewriting bytes.',
+        },
+      ],
+    },
+    {
+      id: 'q3-expand-contract',
+      prompt: 'What is the correct sequence for an expand-and-contract schema migration when replacing an incompatible field?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Add the new field alongside the old field (dual-populate), migrate all consumers off the old field, then drop the deprecated field.',
+          explanation: 'Dual availability eliminates downtime during consumer migrations.',
+        },
+        {
+          label: 'B',
+          text: 'Drop the old field immediately, wait for consumers to crash, then add the new field.',
+          explanation: 'Dropping first causes immediate production outages.',
+        },
+        {
+          label: 'C',
+          text: 'Disable schema checks permanently.',
+          explanation: 'Turning off checks hides breaking changes until downstream jobs fail.',
+        },
+        {
+          label: 'D',
+          text: 'Rename the column in place and tell consumers over chat next week.',
+          explanation: 'Unannounced in-place renames break every downstream SQL reference.',
+        },
+      ],
+    },
+    {
+      id: 'q4-widening-mode',
+      prompt: 'Why does widening an integer column from int32 to int64 pass BACKWARD compatibility yet fail FORWARD compatibility?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'int64 cannot store negative numbers.',
+          explanation: 'Signed int64 stores a wider negative and positive range than int32.',
+        },
+        {
+          label: 'B',
+          text: 'BACKWARD mode ignores numeric columns.',
+          explanation: 'BACKWARD mode strictly evaluates type compatibility.',
+        },
+        {
+          label: 'C',
+          text: 'int32 is larger in memory than int64.',
+          explanation: 'int64 uses 8 bytes per value vs 4 bytes for int32.',
+        },
+        {
+          label: 'D',
+          text: 'A new V2 int64 reader safely accepts old V1 int32 values, whereas an old V1 int32 reader cannot hold large int64 values emitted by V2.',
+          explanation: 'Reader capacity determines whether V1->V2 or V2->V1 is lossy.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (nullable fields with defaults preserve FULL compatibility), 2-C (Iceberg field IDs enable zero-rewrite column
+    renames), 3-A (expand, migrate consumers, then contract), 4-D (int64 readers read int32 losslessly, while int32 readers risk overflow on int64 writes).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Confluent Schema Registry: Schema Evolution & Compatibility',
+      url: 'https://docs.confluent.io/platform/current/schema-registry/fundamentals/schema-evolution.html',
+      note: 'Detailed compatibility matrix across BACKWARD, FORWARD, FULL, and TRANSITIVE modes.',
+    },
+    {
+      title: 'Apache Iceberg Documentation: Schema Evolution',
+      url: 'https://iceberg.apache.org/docs/latest/evolution/',
+      note: 'How unique field IDs support safe add, drop, rename, update, and reorder operations without table rewrites.',
+    },
+    {
+      title: 'Martin Fowler: Evolutionary Database Design (Expand and Contract)',
+      url: 'https://martinfowler.com/bliki/ParallelChange.html',
+      note: 'Classic parallel-change pattern for zero-downtime schema and interface migrations.',
+    },
+  ]}
+/>

@@ -1,0 +1,347 @@
+---
+title: Data Contracts and SLAs
+description: Establish binding YAML data contracts between producers and consumers with explicit schemas, ownership, SLIs, SLOs, and freshness SLAs enforced before breaking changes reach production.
+track: production
+module: data-quality-and-testing
+moduleNumber: 14
+order: 1
+difficulty: intermediate
+estimatedMinutes: 20
+prerequisites:
+  - dbt-docs-contracts-and-ci
+tags:
+  - data-contracts
+  - sla
+  - slo
+  - sli
+  - odcs
+  - freshness
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+At 08:15 AM on Monday, the executive revenue dashboard goes blank. An upstream checkout microservice switched `payment_status` from uppercase `"PAID"` to lowercase `"paid"` and started omitting `customer_id` on guest checkouts without telling the analytics team. Nothing crashed in the microservice's unit tests, yet downstream dbt models silently filtered out 18% of orders and missed the morning SLA. Downstream tests alone catch disasters too late, after poisoned data has already landed. **Data contracts and SLAs** shift quality guarantees left to the producer boundary so schemas, semantics, and delivery timeliness become explicit engineering commitments rather than undocumented assumptions.
+
+## Core idea
+
+A **data contract** is a versioned, machine-readable agreement (such as the Open Data Contract Standard, ODCS, or Data Contract CLI YAML) co-owned by a data **producer** and its downstream **consumers**. Instead of treating analytics tables as accidental exhaust from application databases, a contract pins four sections in version control:
+
+1. **Identity and Ownership:** dataset name, version (`1.2.0`), domain owner Slack/PagerDuty handle, and escalation channel.
+2. **Physical Schema and Semantics:** column names, strict types (`DECIMAL(12, 2)`, `TIMESTAMP`), nullability (`required: true`), and unit semantics (`amount_cents` in minor currency units, `occurred_at` in UTC).
+3. **Quality Assertions:** uniqueness, accepted enums, and numeric ranges (`magnitude >= 2.5`) validated automatically in CI and at ingestion boundaries.
+4. **Service Level Indicators (SLIs), Objectives (SLOs), and Agreements (SLAs):**
+   - **SLI:** the raw measurement (`freshness_lag_minutes`, `non_null_pct`, `reviewed_ratio_pct`).
+   - **SLO:** the internal engineering threshold (`99.5%` of hourly loads finish within 15 minutes of watermark close).
+   - **SLA:** the formal cross-team commitment specifying alert routing, breach severity, and remediation deadlines when an SLO fails.
+
+```yaml
+apiVersion: v3.0.0
+kind: DataContract
+id: urn:datacontract:seismic:usgs-earthquakes
+version: 1.0.0
+info:
+  title: USGS Seismic Events Feed
+  owner: ingestion-platform@company.internal
+schema:
+  - name: usgs_earthquakes
+    columns:
+      - name: id
+        type: string
+        required: true
+        unique: true
+      - name: occurred_at
+        type: timestamp
+        required: true
+      - name: magnitude
+        type: double
+        required: true
+        minimum: 2.5
+      - name: status
+        type: string
+        enum: [reviewed, automatic]
+sla:
+  freshness:
+    thresholdMinutes: 60
+  completeness:
+    minReviewedPct: 98.0
+```
+
+```mermaid
+flowchart LR
+  Prod["Upstream Producer (App / Connector)"] -->|"PR CI Validates Schema"| Spec["Versioned Data Contract YAML"]
+  Spec -->|"Runtime Ingestion Gate"| SLI["Measure SLIs (Freshness, Nulls, Domain)"]
+  SLI -->|"Meets SLO"| Gold["Publish to Production Table"]
+  SLI -->|"Breaches SLA Threshold"| Alert["Block / Quarantine + Page Contract Owner"]
+```
+
+**Shift-left enforcement vs downstream cleanup:** Validating the contract inside the producer's pull-request pipeline prevents breaking column renames from deploying in the first place, while runtime SLI probes catch live data degradation (like an unexpected drop in `reviewed` seismic records or delayed hourly drops) before consumers trust stale numbers.
+
+**Operationalizing Error Budgets & Deprecation Windows:** A strong SLA defines concrete consequences alongside measurement logic. First, compute an explicit **error budget** across each 30-day rolling window: a `99.5%` freshness SLO over 720 hourly deliveries permits at most `3.6` delayed batches per month before blocking non-critical schema changes and prioritizing reliability fixes. Second, track consumer registrations inside the contract (`consumers:` list naming downstream dbt projects, ML training pipelines, and BI workbooks) so producer teams know exactly who must approve major version bumps (`1.x -> 2.0`) and respect a minimum 30-to-90-day deprecation window before dropping legacy columns. Third, route `SCHEMA_BREACH` failures (missing columns, broken types, violated primary keys) straight to hard pipeline halts or dead-letter quarantine, whereas transient `SLA_WARN` signals page on-call owners with clear runbook links and recovery deadlines.
+
+## Worked example
+
+First, evaluate contract SLIs against real Q1 2024 partitions in `usgs_earthquakes` using DuckDB. Suppose our data contract guarantees zero missing values on `id`, `occurred_at`, `magnitude`, and `place`, requires `magnitude` between `2.5` and `10.0`, and sets a monthly quality SLA of at least `98.0%` `reviewed` records:
+
+```sql
+SELECT
+  DATE_TRUNC('month', occurred_at)::DATE AS month_start,
+  COUNT(*) AS total_events,
+  COUNT(*) FILTER (
+    WHERE id IS NULL OR occurred_at IS NULL OR magnitude IS NULL OR place IS NULL
+  ) AS missing_required,
+  COUNT(*) FILTER (WHERE magnitude < 2.5 OR magnitude > 10.0) AS invalid_magnitude,
+  ROUND(100.0 * COUNT(*) FILTER (WHERE status = 'reviewed') / COUNT(*), 2) AS reviewed_pct,
+  CASE
+    WHEN COUNT(*) FILTER (
+      WHERE id IS NULL OR occurred_at IS NULL OR magnitude IS NULL OR place IS NULL
+    ) > 0 THEN 'SCHEMA_BREACH'
+    WHEN 100.0 * COUNT(*) FILTER (WHERE status = 'reviewed') / COUNT(*) < 98.0 THEN 'SLA_WARN'
+    ELSE 'PASS'
+  END AS contract_status
+FROM usgs_earthquakes
+GROUP BY 1
+ORDER BY 1;
+```
+
+DuckDB output:
+
+```text
+month_start | total_events | missing_required | invalid_magnitude | reviewed_pct | contract_status
+------------+--------------+------------------+-------------------+--------------+----------------
+2024-01-01  |         2189 |                0 |                 0 |        99.59 | PASS
+2024-02-01  |         2204 |                0 |                 0 |        93.87 | SLA_WARN
+2024-03-01  |         1924 |                0 |                 0 |        99.95 | PASS
+2024-04-01  |           11 |                0 |                 0 |       100.00 | PASS
+```
+
+All four slices pass structural completeness (`missing_required = 0`, `invalid_magnitude = 0`), while February 2024 flags `SLA_WARN` because `reviewed_pct` drops to `93.87%` below the `98.0%` contract objective. Separating `SCHEMA_BREACH` from `SLA_WARN` lets downstream emergency feeds keep ingesting February seismic readings while paging the ingestion owner to backfill reviewed statuses.
+
+Second, implement a pure-Python contract and SLA validator that checks column presence, types, non-null rules, and freshness lag against a declarative YAML-like dictionary specification:
+
+```python
+from datetime import datetime, timezone
+
+
+def validate_contract(
+    contract: dict,
+    observed_schema: dict[str, dict],
+    batch_metrics: dict,
+    now_utc: datetime,
+) -> tuple[bool, list[str]]:
+    violations: list[str] = []
+    for col in contract["columns"]:
+        name = col["name"]
+        if name not in observed_schema:
+            violations.append(f"Missing required column: {name}")
+            continue
+        obs = observed_schema[name]
+        if obs["type"] != col["type"]:
+            violations.append(f"Type mismatch on {name}: expected {col['type']}, got {obs['type']}")
+        if col.get("required") and obs.get("null_count", 0) > 0:
+            violations.append(f"Null constraint violated on {name}: {obs['null_count']} nulls")
+
+    lag_minutes = (now_utc - batch_metrics["latest_event_utc"]).total_seconds() / 60.0
+    max_lag = contract["sla"]["max_freshness_minutes"]
+    if lag_minutes > max_lag:
+        violations.append(f"Freshness SLA breach: lag {lag_minutes:.1f}m > {max_lag}m")
+
+    if batch_metrics["reviewed_pct"] < contract["sla"]["min_reviewed_pct"]:
+        violations.append(
+            f"Quality SLA breach: reviewed_pct {batch_metrics['reviewed_pct']:.2f}% < {contract['sla']['min_reviewed_pct']}%"
+        )
+
+    return len(violations) == 0, violations
+
+
+contract_spec = {
+    "columns": [
+        {"name": "id", "type": "varchar", "required": True},
+        {"name": "magnitude", "type": "double", "required": True},
+    ],
+    "sla": {"max_freshness_minutes": 60, "min_reviewed_pct": 98.0},
+}
+
+obs_ok = {"id": {"type": "varchar", "null_count": 0}, "magnitude": {"type": "double", "null_count": 0}}
+metrics_ok = {"latest_event_utc": datetime(2024, 3, 31, 23, 38, tzinfo=timezone.utc), "reviewed_pct": 99.95}
+now = datetime(2024, 4, 1, 0, 0, tzinfo=timezone.utc)
+
+obs_bad = {"id": {"type": "varchar", "null_count": 0}, "magnitude": {"type": "varchar", "null_count": 3}}
+metrics_bad = {"latest_event_utc": datetime(2024, 3, 31, 21, 0, tzinfo=timezone.utc), "reviewed_pct": 93.87}
+
+print("Good batch:", validate_contract(contract_spec, obs_ok, metrics_ok, now))
+print("Bad batch:", validate_contract(contract_spec, obs_bad, metrics_bad, now))
+```
+
+Python output:
+
+```text
+Good batch: (True, [])
+Bad batch: (False, ['Type mismatch on magnitude: expected double, got varchar', 'Null constraint violated on magnitude: 3 nulls', 'Freshness SLA breach: lag 180.0m > 60m', 'Quality SLA breach: reviewed_pct 93.87% < 98.0%'])
+```
+
+## Common mistakes
+
+- **Writing contracts in static Confluence pages or Google Docs instead of Git:** Symptom: nobody updates the wiki when columns change, so the document drifts out of date within weeks and blocks zero breaking PRs. Fix: store contracts as versioned YAML files inside the producer repository and run automated contract validation in CI.
+- **Confusing technical schema validity with freshness and completeness SLAs:** Symptom: a pipeline passes every schema type check while delivering 0 rows for six hours because an upstream API token expired. Fix: pair structural column assertions with explicit freshness lag (`max_freshness_minutes`) and minimum volume/completeness SLIs.
+- **Assigning contract ownership solely to downstream analytics engineers:** Symptom: data engineers constantly scramble to patch broken SQL after producer teams rename columns without warning. Fix: require producer engineering leads to own and approve contract versions with a clear deprecation window before removing fields.
+- **Setting unachievable 100% SLAs across noisy external feeds:** Symptom: routine upstream review delays trigger non-actionable 03:00 AM pages and alert fatigue. Fix: separate hard blocking contract violations (missing keys, wrong types) from thresholded SLO warnings (such as `reviewed_pct < 98%`).
+
+## Practice
+
+Validate YAML contract specifications in Python and audit seismic freshness and completeness SLIs in DuckDB:
+
+- <a href={withBase('/problems/py-56-data-contract-yaml-validator/')}>Validate Data Contract YAML Schemas and Constraints</a>: enforce required fields, types, nullability, and SLA thresholds
+  programmatically.
+- <a href={withBase('/problems/sql-131-earthquake-freshness-and-completeness-check/')}>Check Earthquake Freshness and Completeness SLAs</a>: detect stale ingestion lag and review-status drops in
+  `usgs_earthquakes`.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="dq-data-contracts-slas"
+  questions={[
+    {
+      id: 'q1-sli-slo-sla',
+      prompt: 'How do an SLI, SLO, and SLA differ for an hourly ingestion dataset?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'SLI is the legal penalty, SLO is the SQL query, and SLA is the Parquet compression ratio.',
+          explanation: 'Compression codecs do not define service reliability terms.',
+        },
+        {
+          label: 'B',
+          text: 'SLI is the measured metric (e.g. lag in minutes), SLO is the internal reliability target (e.g. lag <= 15m for 99.5% of runs), and SLA is the formal commitment and escalation policy when targets are missed.',
+          explanation: 'Distinguishing measurement (SLI), target (SLO), and commitment (SLA) keeps reliability reporting concrete.',
+        },
+        {
+          label: 'C',
+          text: 'SLAs apply only to streaming Kafka topics, never batch tables.',
+          explanation: 'Batch tables commonly enforce delivery-by-06:00-UTC freshness SLAs.',
+        },
+        {
+          label: 'D',
+          text: 'SLIs and SLOs replace the need for schema definitions.',
+          explanation: 'A complete data contract specifies both physical schema/semantics and operational SLIs/SLOs.',
+        },
+      ],
+    },
+    {
+      id: 'q2-shift-left',
+      prompt: 'Why does a data contract shift quality enforcement to the producer boundary instead of relying exclusively on downstream warehouse tests?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Downstream warehouses cannot execute SQL WHERE clauses.',
+          explanation: 'Warehouses run SQL checks well, just after bad data has already been ingested.',
+        },
+        {
+          label: 'B',
+          text: 'Producer CI skips checking column types.',
+          explanation: 'Producer CI actively validates schema compatibility against the published contract.',
+        },
+        {
+          label: 'C',
+          text: 'Catching breaking renames or type changes in producer CI blocks corrupted payloads before they poison downstream ingestion pipelines and dashboards.',
+          explanation: 'Preventing breaking changes upfront avoids multi-team firefighting and expensive backfills.',
+        },
+        {
+          label: 'D',
+          text: 'Data contracts automatically rewrite downstream BI charts.',
+          explanation: 'Contracts stabilize the interface rather than editing downstream BI dashboards.',
+        },
+      ],
+    },
+    {
+      id: 'q3-semantic-contract',
+      prompt: 'An upstream service changes fare_amount from cents (integer 1550) to dollars (integer 15) without renaming the column or changing its type. What prevents this?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Documenting explicit semantic units in the contract, enforcing value-range checks, and requiring a new versioned field name when units change.',
+          explanation: 'Pure type checks miss unit changes; explicit semantic rules and contract versioning catch them.',
+        },
+        {
+          label: 'B',
+          text: 'Disabling column type checks in YAML.',
+          explanation: 'Disabling checks removes structural protection as well.',
+        },
+        {
+          label: 'C',
+          text: 'Running COUNT(*) with no range bounds.',
+          explanation: 'Row counts stay unchanged when every numeric value shrinks by 100x.',
+        },
+        {
+          label: 'D',
+          text: 'Changing Parquet compression from Zstd to Snappy.',
+          explanation: 'Compression codecs preserve input values verbatim and do not catch semantic unit shifts.',
+        },
+      ],
+    },
+    {
+      id: 'q4-empty-freshness',
+      prompt: 'Why must an ingestion SLA pair schema validation with a freshness lag check?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Freshness checks automatically compress older partitions.',
+          explanation: 'Freshness checks monitor timestamp currency rather than compressing files.',
+        },
+        {
+          label: 'B',
+          text: 'Schema validation rejects timestamps automatically.',
+          explanation: 'Valid old rows satisfy schema types even when today is missing.',
+        },
+        {
+          label: 'C',
+          text: 'Freshness checks replace primary key uniqueness tests.',
+          explanation: 'Both checks serve independent guarantees: timeliness vs key uniqueness.',
+        },
+        {
+          label: 'D',
+          text: 'A stalled extractor produces zero new invalid rows so schema checks stay green while dashboards quietly display yesterday data.',
+          explanation: 'Measuring MAX(event_timestamp) against wall-clock time exposes silent pipeline stalls.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (SLI measures metrics, SLO sets internal targets, SLA defines formal commitments), 2-C (shift-left producer CI stops
+    breaking changes before ingestion), 3-A (pin semantic units and version fields when units change), 4-D (freshness lag catches silent stalls when schema checks pass).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Open Data Contract Standard (ODCS)',
+      url: 'https://bitol-io.github.io/open-data-contract-standard/',
+      note: 'Vendor-neutral YAML specification covering schema, semantics, quality checks, ownership, and SLAs.',
+    },
+    {
+      title: 'Data Contract CLI & Specification',
+      url: 'https://datacontract.com/',
+      note: 'Open-source tooling to lint, test, and enforce YAML data contracts in CI/CD pipelines.',
+    },
+    {
+      title: 'Google SRE Book: Service Level Objectives',
+      url: 'https://sre.google/sre-book/service-level-objectives/',
+      note: 'Foundational definitions distinguishing SLIs, SLOs, and SLAs in production engineering.',
+    },
+  ]}
+/>

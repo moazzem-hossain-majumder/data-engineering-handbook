@@ -1,0 +1,351 @@
+---
+title: Warehouse Testing with dbt and SQL
+description: Layer SQL unit tests over mocked inputs alongside staging and mart data tests covering uniqueness, referential integrity, domain bounds, and freshness without blowing up CI warehouse spend.
+track: production
+module: data-quality-and-testing
+moduleNumber: 14
+order: 3
+difficulty: intermediate
+estimatedMinutes: 20
+prerequisites:
+  - data-contracts-and-slas
+tags:
+  - dbt
+  - sql-testing
+  - unit-tests
+  - referential-integrity
+  - domain-checks
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+An analytics engineer modifies a `CASE` bucket in a 200-line revenue transformation SQL model. In pull-request CI, the standard `unique` and `not_null` tests pass cleanly because the output keys are still unique and non-null, yet a subtle `NULL` precedence bug misclassified `$450,000` of enterprise invoices into `"unknown"`. Conversely, running expensive full-table scans on a 10-terabyte fact table after every minor test tweak burns hundreds of dollars in warehouse compute. Combining **fast SQL unit tests** with **layered warehouse data tests** catches both logic regressions and live data corruption at low cost.
+
+## Core idea
+
+Production warehouse quality separates **testing code logic** from **testing live data** across four distinct layers:
+
+1. **SQL Unit Tests (`unit_tests:` in dbt 1.8+):** Pass tiny inline mocked input tables (3 to 5 synthetic edge-case rows) into a compiled SQL model and assert exact expected output rows. Unit tests execute in milliseconds inside PR CI with zero warehouse scan cost and guarantee edge cases (`NULL` charges, leap-day boundaries, divide-by-zero guards, deduplication tie-breakers) work as intended.
+2. **Structural Data Tests (`unique`, `not_null`, `unique_combination_of_columns`):** Assert grain integrity on every staging and mart model so join fan-outs never silently double metrics.
+3. **Referential & Domain Data Tests (`relationships`, `accepted_values`, range predicates):** Verify foreign keys (`LEFT JOIN parent ON child.fk = parent.pk WHERE parent.pk IS NULL`) and numeric/categorical domains (`fare_amount >= 0`, `contract_type IN (...)`).
+4. **Freshness & Partition-Scoped Data Tests:** Bound expensive fact-table scans using `where: "pickup_at >= CURRENT_DATE - INTERVAL '2 days'"` so nightly tests validate fresh slices quickly instead of scanning five years of immutable history on every run.
+
+```yaml
+unit_tests:
+  - name: test_taxi_surcharge_bucket_handles_nulls
+    model: int_taxi_enriched
+    given:
+      - input: ref('stg_taxi_trips')
+        rows:
+          - { trip_id: 1, fare_amount: 12.5, passenger_count: null }
+          - { trip_id: 2, fare_amount: -4.0, passenger_count: 2 }
+    expect:
+      rows:
+        - { trip_id: 1, fare_band: 'standard', passenger_count_clean: 1 }
+        - { trip_id: 2, fare_band: 'invalid_negative', passenger_count_clean: 2 }
+```
+
+```mermaid
+flowchart TD
+  PR["PR Code Change"] -->|"Mocked 5-Row Fixtures (Milliseconds)"| Unit["SQL Unit Tests (Verify Logic & Edge Cases)"]
+  Unit -->|"Merge & Build Staging"| Stg["Staging Data Tests (Types, Nulls, Domain Bounds)"]
+  Stg -->|"Build Dimensional Marts"| Mart["Mart Data Tests (Unique Grain, Relationships, Partition-Scoped SQL)"]
+  Mart -->|"Pass Gate"| Prod["Expose Gold Tables to BI & Reverse ETL"]
+```
+
+**Choosing the Right Test Macro and Audit Scope:** Beyond dbt's four built-in generic tests (`unique`, `not_null`, `accepted_values`, `relationships`), production warehouses rely heavily on `dbt_utils.unique_combination_of_columns` (asserting composite natural keys like `(invoice_id, track_id)` before surrogate hashing) and `dbt_expectations` statistical range assertions (`expect_column_values_to_be_between`). When configuring `--store-failures` (`store_failures: true` in YAML) to capture exact failing primary keys inside `dbt_test__audit`, remember two production rules: restrict audit schema permissions via warehouse RBAC whenever tables hold PII (names, emails, billing addresses), and override `limit: 500` on large tables so a systemic upstream bug does not copy 100 million duplicate rows into an audit table. Finally, prefer `dbt build` over separate `dbt run` followed by `dbt test` executions in CI and production schedules: testing every model immediately after materialization blocks corrupted staging tables from cascading into downstream executive Gold marts.
+
+## Worked example
+
+First, run a multi-layer warehouse quality audit in DuckDB covering referential integrity (`nyc_yellow_taxi` against `nyc_taxi_zones`), numeric domain checks (`fare_amount < 0`), missing attributes (`passenger_count IS NULL`), and customer billing checks (`telco_customer_churn` missing `total_charges` or invalid contract domains):
+
+```sql
+SELECT
+  'taxi_orphan_pu_location' AS test_name,
+  'referential' AS test_layer,
+  COUNT(*) AS failing_rows
+FROM nyc_yellow_taxi t
+LEFT JOIN nyc_taxi_zones z
+  ON t.pu_location_id = z.location_id
+WHERE z.location_id IS NULL
+UNION ALL
+SELECT
+  'taxi_orphan_do_location',
+  'referential',
+  COUNT(*)
+FROM nyc_yellow_taxi t
+LEFT JOIN nyc_taxi_zones z
+  ON t.do_location_id = z.location_id
+WHERE z.location_id IS NULL
+UNION ALL
+SELECT
+  'taxi_negative_fare_amount',
+  'domain',
+  COUNT(*)
+FROM nyc_yellow_taxi
+WHERE fare_amount < 0
+UNION ALL
+SELECT
+  'taxi_null_passenger_count',
+  'completeness',
+  COUNT(*)
+FROM nyc_yellow_taxi
+WHERE passenger_count IS NULL
+UNION ALL
+SELECT
+  'telco_invalid_contract_domain',
+  'domain',
+  COUNT(*)
+FROM telco_customer_churn
+WHERE contract_type NOT IN ('Month-to-month', 'One year', 'Two year')
+   OR contract_type IS NULL
+UNION ALL
+SELECT
+  'telco_null_total_charges',
+  'completeness',
+  COUNT(*)
+FROM telco_customer_churn
+WHERE total_charges IS NULL;
+```
+
+DuckDB output:
+
+```text
+test_name                     | test_layer   | failing_rows
+------------------------------+--------------+-------------
+taxi_orphan_pu_location       | referential  |            0
+taxi_orphan_do_location       | referential  |            0
+taxi_negative_fare_amount     | domain       |           24
+taxi_null_passenger_count     | completeness |         1847
+telco_invalid_contract_domain | domain       |            0
+telco_null_total_charges      | completeness |           11
+```
+
+Notice how separating test layers pinpoints immediate engineering actions: both pickup and dropoff location IDs match `nyc_taxi_zones` cleanly (`0` orphan rows), `telco_customer_churn` passes all categorical contract checks (`0` invalid domains) while exposing `11` zero-tenure null `total_charges` rows, and `nyc_yellow_taxi` flags `24` negative-fare adjustments plus `1,847` missing passenger counts. Rather than treating all `1,847` null passenger rows as a hard failure that blocks daily revenue reporting, configure `taxi_null_passenger_count` as a thresholded warning while treating negative fares and orphan zone keys as blocking errors.
+
+Second, run an isolated **SQL unit test harness** inside an in-memory DuckDB session to verify a SQL transform over mocked edge-case fixture rows without touching production Parquet files:
+
+```python
+import duckdb
+
+
+def run_sql_unit_test() -> None:
+    con = duckdb.connect(":memory:")
+    con.execute(
+        """
+        CREATE TABLE stg_telco (
+            customer_id VARCHAR,
+            tenure_months BIGINT,
+            monthly_charges DOUBLE,
+            total_charges DOUBLE
+        );
+        INSERT INTO stg_telco VALUES
+            ('C-01', 0, 49.50, NULL),
+            ('C-02', 12, 80.00, 960.00),
+            ('C-03', 5, -10.00, 50.00);
+        """
+    )
+
+    actual = con.execute(
+        """
+        SELECT
+            customer_id,
+            COALESCE(total_charges, 0.0) AS clean_total_charges,
+            CASE
+                WHEN monthly_charges < 0 THEN 'INVALID_CHARGE'
+                WHEN tenure_months = 0 THEN 'NEW_SUBSCRIBER'
+                ELSE 'ACTIVE'
+            END AS billing_state
+        FROM stg_telco
+        ORDER BY customer_id;
+        """
+    ).fetchall()
+
+    expected = [
+        ("C-01", 0.0, "NEW_SUBSCRIBER"),
+        ("C-02", 960.0, "ACTIVE"),
+        ("C-03", 50.0, "INVALID_CHARGE"),
+    ]
+    assert actual == expected, f"Mismatch: {actual} != {expected}"
+    print(f"Unit test PASSED ({len(actual)} fixture rows verified): {actual}")
+    con.close()
+
+
+run_sql_unit_test()
+```
+
+Python output:
+
+```text
+Unit test PASSED (3 fixture rows verified): [('C-01', 0.0, 'NEW_SUBSCRIBER'), ('C-02', 960.0, 'ACTIVE'), ('C-03', 50.0, 'INVALID_CHARGE')]
+```
+
+## Common mistakes
+
+- **Using `NOT IN (SELECT id FROM parent)` for referential integrity checks:** Symptom: if `parent.id` contains even a single `NULL` value, SQL three-valued logic evaluates `x NOT IN (1, 2, NULL)` as `UNKNOWN`, causing the test to return 0 rows (`PASS`) even when thousands of orphan foreign keys exist! Fix: always write referential checks with `LEFT JOIN parent ... WHERE parent.id IS NULL` or `NOT EXISTS`.
+- **Testing raw unpartitioned multi-TB fact tables without a `where` date filter on every incremental run:** Symptom: daily CI test steps spend 15 minutes rescanning five years of historical partitions just to verify today's 2 GB increment. Fix: configure incremental test scoping (`where: "pickup_at >= CURRENT_DATE - INTERVAL '3 days'"`) on immutable historical tables.
+- **Relying solely on `data_tests` and writing zero SQL unit tests for complex `CASE` / window logic:** Symptom: a broken `PARTITION BY` or `NULL` branch passes `unique` and `not_null` on production data while silently computing wrong customer segments. Fix: write mocked SQL unit tests covering `NULL`, zero, negative, and tie-breaking edge cases.
+- **Ignoring warning noise until teams turn off Slack test notifications:** Symptom: 40 non-blocking warnings fire every morning so engineers mute the `#data-alerts` channel and miss real critical errors. Fix: reserve `WARN` strictly for tracked triage items with an owner and escalate unresolved counts via `error_if`.
+- **Treating negative-rate checks symmetrically across refunds and raw orders:** Symptom: applying `amount >= 0` directly to an append-only ledger breaks downstream dashboards when genuine customer chargebacks or partial refunds land overnight. Fix: tag `transaction_type` explicitly, assert sign direction per transaction class, and enforce net balance invariants separately from gross sales validations.
+
+## Practice
+
+Audit real taxi anomalies, check telco referential and domain constraints, and verify earthquake freshness in DuckDB:
+
+- <a href={withBase('/problems/sql-129-dq-null-and-negative-fare-audit/')}>Audit Null Counts and Negative Fares in NYC Taxi</a>: summarize structural nulls and negative monetary columns across
+  `nyc_yellow_taxi`.
+- <a href={withBase('/problems/sql-133-telco-referential-and-domain-checks/')}>Validate Telco Domain and Consistency Rules</a>: enforce categorical domains and null-charge invariants on
+  `telco_customer_churn`.
+- <a href={withBase('/problems/sql-131-earthquake-freshness-and-completeness-check/')}>Check Earthquake Freshness and Completeness SLAs</a>: detect stalled feeds and incomplete review ratios in
+  `usgs_earthquakes`.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="dq-warehouse-testing-dbt-sql"
+  questions={[
+    {
+      id: 'q1-unit-vs-data-test',
+      prompt: 'What distinct bug class do dbt SQL unit tests catch that post-build data tests (unique, not_null) often miss?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'S3 IAM permission denials during ingestion.',
+          explanation: 'IAM checks occur at infrastructure and connector runtime, not inside mocked SQL fixtures.',
+        },
+        {
+          label: 'B',
+          text: 'Logical SQL bugs in CASE branches, join tie-breakers, or NULL handling that produce unique non-null keys with wrong business values.',
+          explanation: 'Mocked unit tests verify exact input-to-output transformation semantics before touching production data.',
+        },
+        {
+          label: 'C',
+          text: 'Upstream API rate limit 429 errors.',
+          explanation: 'API rate limits happen during Python extraction.',
+        },
+        {
+          label: 'D',
+          text: 'Parquet Zstd compression ratios.',
+          explanation: 'Storage codecs are independent of SQL business logic.',
+        },
+      ],
+    },
+    {
+      id: 'q2-not-in-null-trap',
+      prompt: 'Why is LEFT JOIN parent ON child.fk = parent.pk WHERE parent.pk IS NULL safer than WHERE child.fk NOT IN (SELECT pk FROM parent) for checking orphan foreign keys?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'NOT IN is deprecated in ANSI SQL.',
+          explanation: 'NOT IN remains standard SQL, yet suffers from three-valued NULL logic.',
+        },
+        {
+          label: 'B',
+          text: 'LEFT JOIN skips checking indexes.',
+          explanation: 'Optimizers execute hash/merge anti-joins efficiently for LEFT JOIN ... IS NULL.',
+        },
+        {
+          label: 'C',
+          text: 'If the subquery returns even one NULL, NOT IN evaluates to UNKNOWN for every row and silently returns 0 failing rows.',
+          explanation: 'Anti-join via LEFT JOIN / NOT EXISTS remains completely immune to NULLs inside the parent column.',
+        },
+        {
+          label: 'D',
+          text: 'LEFT JOIN fixes orphan keys automatically.',
+          explanation: 'Tests detect violations rather than mutating tables.',
+        },
+      ],
+    },
+    {
+      id: 'q3-partition-scoped-tests',
+      prompt: 'How do you keep dbt test compute costs low on a 10 TB partitioned fact table built incrementally every hour?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Add a partition filter (such as where: "event_date >= CURRENT_DATE - 2") to data tests so immutable historical partitions are not rescanned every hour.',
+          explanation: 'Scoping tests to recent mutable windows cuts scan cost by orders of magnitude while verifying fresh rows.',
+        },
+        {
+          label: 'B',
+          text: 'Delete all tests on fact tables.',
+          explanation: 'Removing tests exposes dashboards to silent duplicates and nulls.',
+        },
+        {
+          label: 'C',
+          text: 'Run SELECT * across all historical partitions before every test.',
+          explanation: 'Full-table scans multiply warehouse billing needlessly.',
+        },
+        {
+          label: 'D',
+          text: 'Convert all fact tables into CSV.',
+          explanation: 'CSV lacks columnar pruning and blows up scan bytes.',
+        },
+      ],
+    },
+    {
+      id: 'q4-layered-strategy',
+      prompt: 'Where should strict primary-key uniqueness and cross-table financial parity assertions live in a medallion warehouse?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Only on raw append-only Bronze landing zones.',
+          explanation: 'Raw Bronze tables legitimately retain retry duplicates before deduplication.',
+        },
+        {
+          label: 'B',
+          text: 'Inside Tableau calculated fields only.',
+          explanation: 'BI formulas hide upstream warehouse corruption from other consumers.',
+        },
+        {
+          label: 'C',
+          text: 'On temporary bash logs.',
+          explanation: 'Quality gates belong directly in the SQL DAG.',
+        },
+        {
+          label: 'D',
+          text: 'On cleansed Silver/Gold marts before BI exposure, while raw Bronze checks focus on schema presence and freshness.',
+          explanation: 'Matching test strictness to each medallion layer avoids false failures while guarding analytical marts.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (unit tests catch SQL transformation logic bugs with mocked rows), 2-C (LEFT JOIN / NOT EXISTS avoids the NOT IN
+    NULL trap), 3-A (partition-scoped where filters cut incremental test scan costs), 4-D (align test strictness across Bronze vs cleansed Silver/Gold layers).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'dbt Labs: Unit Tests Documentation',
+      url: 'https://docs.getdbt.com/docs/build/unit-tests',
+      note: 'Declarative YAML fixture mocking to test complex SQL transformations before warehouse execution.',
+    },
+    {
+      title: 'dbt Labs: Data Tests & Custom Configuration (where / store_failures)',
+      url: 'https://docs.getdbt.com/reference/resource-configs/data_test-configs',
+      note: 'Optimize large-table test scans with partition where filters and severity thresholds.',
+    },
+    {
+      title: 'Metaplane: dbt-expectations Package',
+      url: 'https://github.com/metaplane/dbt-expectations',
+      note: 'Rich library of SQL distribution, regex, and row-count tests modeled after Great Expectations.',
+    },
+  ]}
+/>

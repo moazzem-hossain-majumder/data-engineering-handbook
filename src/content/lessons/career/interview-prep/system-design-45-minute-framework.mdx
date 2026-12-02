@@ -1,0 +1,256 @@
+---
+title: System Design 45-Minute Framework
+description: Pace a 45-minute data engineering system design interview from SLA clarification and back-of-the-envelope capacity sizing to storage, streaming vs batch choices, and failure recovery.
+track: career
+module: interview-prep
+moduleNumber: 20
+order: 4
+difficulty: advanced
+estimatedMinutes: 30
+prerequisites:
+  - back-of-envelope-sizing-and-slas
+  - streaming-architectures-flink-and-spark
+tags:
+  - interview-prep
+  - system-design
+  - capacity-sizing
+  - streaming
+  - architecture
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+System design interviews fail most often from unstructured wandering, not missing product trivia. Spending 20 minutes drawing generic cloud icons without stating throughput numbers leaves the interviewer unsure whether your pipeline needs 3 Kafka partitions or 300, or whether a single DuckDB node outperforms a multi-node Spark cluster. A disciplined 45-minute time budget anchors every technology choice in quantified SLAs (freshness, QPS, retention, peak multiplier) and gives you space at the end to address backfills, schema evolution, and multi-region failure modes.
+
+## Core idea
+
+Divide the 45-minute interview into five explicit checkpoints, writing each milestone cleanly on the board:
+
+1. **Minutes 0-5: Requirements and SLAs.** Separate functional goals (what outputs, dashboards, or APIs exist) from non-functional SLAs: ingestion rate, peak-to-average burst factor (`3x-10x`), end-to-end latency budget (seconds vs hourly), query QPS and p99 read latency, retention period, and correctness requirements (at-least-once vs idempotent deduplication).
+2. **Minutes 5-10: Back-of-the-envelope sizing.** Compute four numbers out loud:
+   - Average and peak events/sec and MB/sec (`events_per_sec * bytes_per_event`).
+   - Partition count (`peak_MB_per_sec / target_MB_per_sec_per_partition`, typically 10 MB/s per Kafka partition).
+   - Daily raw volume vs Parquet Zstd compressed storage (`~4x` reduction) and annual storage bill.
+   - Read QPS and working-set memory for hot serving stores (Redis sorted sets, ClickHouse, or Pinot).
+3. **Minutes 10-20: High-level architecture (Happy Path).** Draw the end-to-end flow: Producers -> Ingestion Bus -> Stream/Batch Compute -> Serving Store & Cold Lakehouse. State _why_ each box exists in one sentence before picking vendor names.
+4. **Minutes 20-35: Deep dives on bottlenecks.** Pick the two hardest technical risks and resolve them concretely: hot-key skew (salting or two-stage pre-aggregation), late-arriving events (watermarks + allowed lateness + side outputs), exact-once sink semantics (idempotent upserts or transactional table commits), or serving-layer fan-out.
+5. **Minutes 35-45: Operations, backfills, and cost trade-offs.** Explain how you replay 30 days of historical events after a bug fix (reprocessing from lakehouse snapshots vs resetting Kafka offsets), monitor consumer lag and data contracts, and avoid over-provisioning peak compute 24/7.
+
+```mermaid
+flowchart LR
+  S1["0-5m: Functional & SLA Targets"] --> S2["5-10m: Throughput & Storage Sizing"]
+  S2 --> S3["10-20m: End-to-End Architecture"]
+  S3 --> S4["20-35m: Skew, State & Consistency Deep Dive"]
+  S4 --> S5["35-45m: Replay, Monitoring & Cost"]
+```
+
+**Matching architecture to latency and scale:** Never default to Kafka + Flink + Cassandra if the SLA is hourly batch at 20 GB/day. Equally, never propose nightly dbt runs for a live gaming leaderboard requiring sub-5-second rank updates at 100,000 score events/sec. State the crossover threshold explicitly so the interviewer sees deliberate engineering judgment.
+
+## Worked example
+
+During minutes 5 to 10, computing concrete sizing numbers in seconds keeps the rest of your architecture grounded. Here is a compact Python capacity-sizing helper matching a high-throughput live gaming leaderboard scenario (50,000 average score events/sec, 5x tournament burst, 250 bytes/event):
+
+```python
+def size_streaming_pipeline(
+    avg_events_per_sec: int,
+    peak_multiplier: float,
+    bytes_per_event: int,
+    compression_ratio: float = 4.0,
+    mb_per_kafka_partition: float = 10.0,
+) -> dict[str, float | int]:
+    peak_eps = avg_events_per_sec * peak_multiplier
+    avg_mb_s = (avg_events_per_sec * bytes_per_event) / (1024 * 1024)
+    peak_mb_s = (peak_eps * bytes_per_event) / (1024 * 1024)
+    daily_raw_gb = (avg_events_per_sec * bytes_per_event * 86400) / (1024 ** 3)
+    daily_parquet_gb = daily_raw_gb / compression_ratio
+    monthly_s3_usd = daily_parquet_gb * 30 * 0.023
+    min_partitions = max(1, int(-(-peak_mb_s // mb_per_kafka_partition)))  # ceiling division
+
+    return {
+        "peak_events_per_sec": int(peak_eps),
+        "avg_mb_per_sec": round(avg_mb_s, 2),
+        "peak_mb_per_sec": round(peak_mb_s, 2),
+        "daily_raw_gb": round(daily_raw_gb, 1),
+        "daily_parquet_gb": round(daily_parquet_gb, 1),
+        "monthly_s3_standard_usd": round(monthly_s3_usd, 2),
+        "min_kafka_partitions": min_partitions,
+    }
+
+
+print(size_streaming_pipeline(avg_events_per_sec=50_000, peak_multiplier=5.0, bytes_per_event=250))
+```
+
+Python output:
+
+```text
+{'peak_events_per_sec': 250000, 'avg_mb_per_sec': 11.92, 'peak_mb_per_sec': 59.6, 'daily_raw_gb': 1005.8, 'daily_parquet_gb': 251.5, 'monthly_s3_standard_usd': 173.51, 'min_kafka_partitions': 6}
+```
+
+At `59.6 MB/s` peak ingress, `6` partitions saturate the 10 MB/s per-partition bandwidth floor, so choosing `24` or `32` partitions gives comfortable consumer parallelism headroom without hitting broker metadata bloat. Meanwhile, `251.5 GB/day` of compressed Parquet costs roughly `$173.51/month` for a 30-day lakehouse replay buffer, making full historical replay affordable when scoring bugs occur.
+
+## Common mistakes
+
+- **Jumping into tool names before sizing:** Symptom: proposing a 20-node Flink cluster before discovering the source emits only 15 events per second. Fix: calculate peak MB/sec and daily GB in minutes 5 to 10 before naming any compute engine.
+- **Ignoring peak-to-average burst multipliers:** Symptom: sizing Kafka partitions and Redis memory for average daily traffic causes 30-minute consumer lag during live tournament spikes or morning market open. Fix: ask for peak-to-average ratios (typically 3x to 10x) and size ingestion buffers for peak bursts.
+- **Designing the hot path without a cold replay path:** Symptom: a logic bug corrupts leaderboard scores in Redis and there is no durable raw log to recompute state. Fix: tee raw events to compressed Parquet in object storage (Kappa/Lambda replay archive) so state stores can always be rebuilt deterministically.
+- **Partitioning Kafka or sharding state by low-cardinality keys:** Symptom: partitioning score events by `game_region` ("NA", "EU", "APAC") traps 70% of traffic on one hot shard. Fix: partition by high-cardinality `player_id` or salted `(leaderboard_id, bucket)` and perform two-stage aggregation.
+
+## Practice
+
+Walk through a complete real-time architecture prompt and contrast it with a hands-on CDC lakehouse stack:
+
+- <a href={withBase('/problems/sys-15-interview-live-leaderboard-gaming-stream/')}>Real-Time Gaming Leaderboard at 250k Peak Events/Sec</a>: size partitions, design sharded Redis sorted sets vs Flink
+  windowed state, and plan replay recovery.
+- <a href={withBase('/labs/06-debezium-postgres-cdc-lake/')}>Lab 06: Debezium Postgres CDC into Delta Lake</a>: inspect real WAL-to-Kafka-to-Delta Lake ordering, tombstone handling, and idempotent
+  merge semantics.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="interview-system-design-45m"
+  questions={[
+    {
+      id: 'q1-sizing-first',
+      prompt: 'Why should back-of-the-envelope throughput and storage sizing happen in minutes 5 to 10 rather than at the end of the interview?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Interviewers grade mental arithmetic more heavily than architecture.',
+          explanation: 'Rough orders of magnitude matter far more than exact arithmetic.',
+        },
+        {
+          label: 'B',
+          text: 'Peak MB/s, daily GB, and read QPS determine whether single-node tools, partitioned Kafka/Flink, or sharded serving caches are justified.',
+          explanation: 'Numbers drive architectural boundaries and keep you from over-engineering or under-provisioning.',
+        },
+        {
+          label: 'C',
+          text: 'Cloud providers require exact daily byte estimates before creating buckets.',
+          explanation: 'Object storage scales elastically; sizing drives partition counts and cost awareness.',
+        },
+        {
+          label: 'D',
+          text: 'Sizing eliminates the need to discuss failure recovery.',
+          explanation: 'Failure modes and replay strategies remain essential in minutes 20 to 45.',
+        },
+      ],
+    },
+    {
+      id: 'q2-hot-key',
+      prompt: 'A single mega-popular tournament leaderboard receives 80% of all score updates, saturating one downstream worker. Which technique fixes the bottleneck?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Switch Parquet compression from Snappy to Gzip.',
+          explanation: 'Batch file compression does not relieve live stream partition skew.',
+        },
+        {
+          label: 'B',
+          text: 'Increase Kafka retention from 7 days to 30 days.',
+          explanation: 'Longer retention keeps older segments on disk without redistributing hot-key throughput.',
+        },
+        {
+          label: 'C',
+          text: 'Partition incoming scores by salted (leaderboard_id, shard_bucket) for partial top-k reduction, then merge shard top-k lists in a second stage.',
+          explanation: 'Two-stage salted aggregation spreads hot-key writes horizontally across workers.',
+        },
+        {
+          label: 'D',
+          text: 'Disable consumer group heartbeats.',
+          explanation: 'Disabling heartbeats breaks rebalance detection and risks duplicate processing.',
+        },
+      ],
+    },
+    {
+      id: 'q3-replay-buffer',
+      prompt: 'Why do production streaming systems archive raw Kafka events to Parquet in S3/GCS even when a low-latency Redis or Pinot serving store sits downstream?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Cheap object-storage Parquet enables deterministic historical backfills and bug fixes beyond Kafka short retention windows.',
+          explanation: 'Replaying weeks or months of history from Parquet avoids keeping expensive SSD broker disks huge.',
+        },
+        {
+          label: 'B',
+          text: 'Redis can only read Parquet files directly.',
+          explanation: 'Redis operates on in-memory data structures populated by stream consumers, not Parquet files.',
+        },
+        {
+          label: 'C',
+          text: 'Kafka forbids consumers from reading more than once.',
+          explanation: 'Kafka supports multiple consumer groups and offset resets within its retention window.',
+        },
+        {
+          label: 'D',
+          text: 'S3 guarantees sub-millisecond point lookups.',
+          explanation: 'Object storage has tens of milliseconds of first-byte latency, unsuitable for low-latency point reads.',
+        },
+      ],
+    },
+    {
+      id: 'q4-late-data',
+      prompt: 'During a mobile gaming tournament, players temporarily lose subway connectivity and flush score events 90 seconds late. What handles this cleanly?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Use processing-time windows exclusively.',
+          explanation: 'Processing-time windows attribute delayed scores to the wrong minute bucket.',
+        },
+        {
+          label: 'B',
+          text: 'Drop any event older than 1 second.',
+          explanation: 'A 1-second lateness cap silently loses legitimate player scores during brief disconnects.',
+        },
+        {
+          label: 'C',
+          text: 'Restart the entire Flink cluster after the tournament.',
+          explanation: 'Restarting clusters drops or delays live updates rather than bounding lateness.',
+        },
+        {
+          label: 'D',
+          text: 'Use event-time windows with a bounded out-of-orderness watermark, allowed lateness updates, and a dead-letter side output for unbounded delays.',
+          explanation: 'Event-time watermarks plus allowed lateness balance accuracy with bounded state cleanup.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (sizing anchors architectural boundaries), 2-C (salted two-stage aggregation solves hot-key skew), 3-A (Parquet
+    archive enables cheap long-horizon replay), 4-D (event-time watermarks with allowed lateness and side outputs).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Designing Data-Intensive Applications (Chapter 11: Stream Processing)',
+      url: 'https://dataintensive.net/',
+      note: 'Foundational analysis of event time vs processing time, replayability, and derived state stores.',
+    },
+    {
+      title: 'Apache Flink: Timely Stream Processing and Watermarks',
+      url: 'https://nightlies.apache.org/flink/flink-docs-stable/docs/concepts/time/',
+      note: 'Reference semantics for bounded-out-of-orderness watermarks and late-data side outputs.',
+    },
+    {
+      title: 'Redis Sorted Sets for Real-Time Leaderboards',
+      url: 'https://redis.io/docs/latest/develop/data-types/sorted-sets/',
+      note: 'O(log N) ZADD and ZREVRANGE primitives used in low-latency ranking stores.',
+    },
+  ]}
+/>

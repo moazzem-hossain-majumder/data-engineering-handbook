@@ -1,0 +1,139 @@
+---
+id: sql-158-interview-wikimedia-session-peak-ratio
+title: Pageview Bucket Peak-to-Median Skew Ratio
+type: sql
+difficulty: advanced
+module: interview-prep
+tags:
+  - interview-prep
+  - window-functions
+  - percentiles
+  - wikimedia
+datasets:
+  - wikimedia_pageviews
+prompt: "Identify each alphabetical prefix bucket's peak page and compute its peak-to-median view ratio across English desktop traffic (WHERE project = 'en') in wikimedia_pageviews. Bucket titles into title_bucket = CASE WHEN UPPER(LEFT(page_title, 1)) BETWEEN 'A' AND 'Z' THEN UPPER(LEFT(page_title, 1)) ELSE 'OTHER' END and deterministically rank pages within each bucket using ROW_NUMBER() OVER (PARTITION BY title_bucket ORDER BY views DESC, page_title ASC) AS rn. Group by title_bucket keeping buckets with HAVING COUNT(*) >= 150, and return title_bucket, page_count (COUNT(*)), peak_page (MAX(CASE WHEN rn = 1 THEN page_title END)), peak_views (MAX(views)), median_views (ROUND(PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY views), 2)), avg_views (ROUND(AVG(views), 2)), and peak_to_median_ratio (ROUND(MAX(views) / PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY views), 2)), ordered by peak_to_median_ratio DESC, title_bucket ASC."
+starterCode: |
+  WITH bucketed AS (
+    SELECT
+      CASE
+        WHEN UPPER(LEFT(page_title, 1)) BETWEEN 'A' AND 'Z' THEN UPPER(LEFT(page_title, 1))
+        ELSE 'OTHER'
+      END AS title_bucket,
+      page_title,
+      views
+    FROM wikimedia_pageviews
+    WHERE project = 'en'
+  ),
+  ranked AS (
+    SELECT
+      title_bucket,
+      page_title,
+      views,
+      ROW_NUMBER() OVER (
+        PARTITION BY title_bucket
+        ORDER BY views DESC, page_title ASC
+      ) AS rn
+    FROM bucketed
+  )
+  SELECT
+    title_bucket,
+    COUNT(*) AS page_count,
+    MAX(views) AS peak_views
+  FROM ranked
+  GROUP BY title_bucket
+  HAVING COUNT(*) >= 150
+  -- Add peak_page, median_views, avg_views, and peak_to_median_ratio
+  ORDER BY peak_views DESC;
+hints:
+  - 'Use ROW_NUMBER() OVER (PARTITION BY title_bucket ORDER BY views DESC, page_title ASC) so ties for peak page break deterministically.'
+  - 'Extract peak_page inside GROUP BY via MAX(CASE WHEN rn = 1 THEN page_title END).'
+  - 'Divide MAX(views) by unrounded PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY views) before ROUND(..., 2), and order by peak_to_median_ratio DESC, title_bucket ASC.'
+expectedQuery: |
+  WITH bucketed AS (
+    SELECT
+      CASE
+        WHEN UPPER(LEFT(page_title, 1)) BETWEEN 'A' AND 'Z' THEN UPPER(LEFT(page_title, 1))
+        ELSE 'OTHER'
+      END AS title_bucket,
+      page_title,
+      views
+    FROM wikimedia_pageviews
+    WHERE project = 'en'
+  ),
+  ranked AS (
+    SELECT
+      title_bucket,
+      page_title,
+      views,
+      ROW_NUMBER() OVER (
+        PARTITION BY title_bucket
+        ORDER BY views DESC, page_title ASC
+      ) AS rn
+    FROM bucketed
+  )
+  SELECT
+    title_bucket,
+    COUNT(*) AS page_count,
+    MAX(CASE WHEN rn = 1 THEN page_title END) AS peak_page,
+    MAX(views) AS peak_views,
+    ROUND(PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY views), 2) AS median_views,
+    ROUND(AVG(views), 2) AS avg_views,
+    ROUND(
+      MAX(views) / PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY views),
+      2
+    ) AS peak_to_median_ratio
+  FROM ranked
+  GROUP BY title_bucket
+  HAVING COUNT(*) >= 150
+  ORDER BY peak_to_median_ratio DESC, title_bucket ASC;
+orderByMatters: true
+solution: |
+  WITH bucketed AS (
+    SELECT
+      CASE
+        WHEN UPPER(LEFT(page_title, 1)) BETWEEN 'A' AND 'Z' THEN UPPER(LEFT(page_title, 1))
+        ELSE 'OTHER'
+      END AS title_bucket,
+      page_title,
+      views
+    FROM wikimedia_pageviews
+    WHERE project = 'en'
+  ),
+  ranked AS (
+    SELECT
+      title_bucket,
+      page_title,
+      views,
+      ROW_NUMBER() OVER (
+        PARTITION BY title_bucket
+        ORDER BY views DESC, page_title ASC
+      ) AS rn
+    FROM bucketed
+  )
+  SELECT
+    title_bucket,
+    COUNT(*) AS page_count,
+    MAX(CASE WHEN rn = 1 THEN page_title END) AS peak_page,
+    MAX(views) AS peak_views,
+    ROUND(PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY views), 2) AS median_views,
+    ROUND(AVG(views), 2) AS avg_views,
+    ROUND(
+      MAX(views) / PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY views),
+      2
+    ) AS peak_to_median_ratio
+  FROM ranked
+  GROUP BY title_bucket
+  HAVING COUNT(*) >= 150
+  ORDER BY peak_to_median_ratio DESC, title_bucket ASC;
+explanation: Combining deterministic ROW_NUMBER() top-1 extraction with PERCENTILE_CONT medians inside a single GROUP BY exposes massive viral-to-baseline skew ratios across prefix buckets.
+---
+
+Combining **top-1 entity extraction** (`ROW_NUMBER()` + conditional `MAX`) with **median skew ratios** (`MAX / PERCENTILE_CONT(0.50)`) in one grouped summary is a versatile pattern for traffic spike interviews.
+
+Filter `wikimedia_pageviews` to `project = 'en'` and bucket by `title_bucket` (`'A'..'Z'` or `'OTHER'`):
+
+1. Rank pages within each `title_bucket` using `ROW_NUMBER() OVER (PARTITION BY title_bucket ORDER BY views DESC, page_title ASC)`.
+2. Group by `title_bucket` keeping `HAVING COUNT(*) >= 150`.
+3. Return `title_bucket`, `page_count`, `peak_page` (`MAX(CASE WHEN rn = 1 THEN page_title END)`), `peak_views`, `median_views`, `avg_views`, and `peak_to_median_ratio`.
+
+Order by `peak_to_median_ratio DESC, title_bucket ASC`.

@@ -1,0 +1,6 @@
+confluent-kafka==2.6.1
+deltalake==0.22.3
+psycopg[binary]==3.2.3
+pyarrow==18.1.0
+pytest==8.3.4
+requests==2.32.3

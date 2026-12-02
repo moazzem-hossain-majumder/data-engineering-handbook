@@ -1,0 +1,59 @@
+---
+id: sys-01-web-clickstream-analytics-pipeline
+title: Global Web Clickstream Analytics and Sessionization Pipeline
+type: system-design
+difficulty: intermediate
+module: data-engineering-system-design
+tags:
+  - clickstream
+  - streaming
+  - sessionization
+  - kafka
+  - lakehouse
+prompt: 'Design an end-to-end web clickstream pipeline ingesting 250,000 events/sec at peak (~500 bytes/event) to power real-time product funnel dashboards (<30s p99 latency) and a multi-year Iceberg lakehouse for attribution and session analysis.'
+starterCode: |
+  1. Back-of-envelope sizing (throughput, daily/yearly storage, Kafka partitions):
+     - ...
+  2. Edge collection, schema validation & bot filtering:
+     - ...
+  3. Real-time sessionization & serving path (<30s SLA):
+     - ...
+  4. Lakehouse sink, compaction, failure replay & cost controls:
+     - ...
+hints:
+  - 'Calculate uncompressed vs ZSTD Parquet daily volume first (250k peak / ~100k avg events/sec * 500 B = ~4.3 TB/day raw, ~850 GB/day Parquet) to size Kafka partitions and S3 storage tiers.'
+  - 'Partition Kafka by session_id or user_id (not random round-robin) so Flink stateful session windows (30-minute inactivity gap) stay co-located without cross-node shuffling.'
+  - 'Isolate a lightweight ClickHouse/Pinot real-time serving path (30-90 day hot retention) from the Iceberg S3 lakehouse sink so ad-hoc historical scans never degrade live dashboards.'
+solution: |
+  1. Back-of-Envelope Sizing:
+     - Traffic: 100,000 events/sec average, 250,000 events/sec peak (500 bytes JSON uncompressed, ~180 bytes Protobuf compressed).
+     - Bandwidth: 125 MB/sec peak uncompressed (~45 MB/sec Protobuf). Daily raw volume at 100k avg = 8.64B events/day * 500 B = ~4.32 TB/day raw (~860 GB/day ZSTD Parquet, ~314 TB/year).
+     - Kafka Sizing: At 10 MB/sec per partition safe ceiling for Protobuf throughput, 45 MB/sec peak needs minimum 5 partitions; provision 64 partitions in topic `clickstream.events.v1` (RF=3, 48-hour retention = ~3.9 TB broker disk across 6 brokers) to enable smooth consumer scaling.
+
+  2. Ingestion & Bot/Schema Filtering:
+     - Browser/mobile SDKs batch up to 20 events or 5s flush via HTTPS/HTTP2 to edge collectors (Envoy + stateless Go collector behind regional ALB), returning 202 Accepted in <25ms p99.
+     - Collectors enrich server-side `received_at`, GeoIP country, and parsed User-Agent, drop known scraper signatures, validate against Confluent Schema Registry (Protobuf), and route malformed payloads to `clickstream.dlq` without blocking valid traffic.
+     - Producer keys messages by `anonymous_id` (or `session_id`) so all clicks for a user's journey land on the same Kafka partition.
+
+  3. Real-Time Processing & Serving (<30s p99 SLA):
+     - Apache Flink job (32 parallel task slots, RocksDB incremental checkpoints every 60s to S3; ~120 GB active RocksDB state across 30M concurrent 30-minute session windows) assigns deterministic `session_id` via 30-minute event-time inactivity gap with a 2-minute allowed lateness watermark.
+     - Enriched events and closed-session summaries stream to ClickHouse (90-day hot NVMe/S3 hybrid tier, `ORDER BY (event_date, tenant_app, event_name, session_id)`) achieving <30s end-to-end p99 visibility and <300ms dashboard p99 queries.
+
+  4. Lakehouse Storage, Replay & Cost Controls:
+     - Parallel Flink Iceberg Sink commits 5-minute micro-batches (target 256 MB Parquet files, ZSTD compression) into `iceberg.raw_clickstream` partitioned by `(day(event_at), event_type)`.
+     - Hourly Spark compaction rewrites small files and drops bot/spam rows flagged asynchronously; S3 Intelligent-Tiering archives partitions older than 90 days to Glacier Instant Retrieval (~75% storage savings).
+     - Replay & Failure Strategy: Kafka 48-hour log handles transient Flink outages; deeper backfills replay archived raw Protobuf bundles from S3 into a parallel backfill Flink/Spark pipeline writing to isolated Iceberg branches before fast-forward merge.
+tradeoffs:
+  - 'Keying Kafka by anonymous_id guarantees ordered per-user sessionization in Flink without extra shuffle, though viral single-page bots or shared NAT IDs can create hot partitions unless bot traffic is shed at the edge.'
+  - 'Dual-writing from Kafka into ClickHouse (hot 90-day OLAP) and Iceberg (multi-year lakehouse) adds storage duplication (~860 GB/day) in exchange for isolating live product dashboards from multi-terabyte backfill scans.'
+  - 'Using Protobuf instead of raw JSON at the edge collector cuts Kafka network egress and broker disk footprint by ~64%, requiring strict backwards-compatible schema evolution rules in CI.'
+explanation: 'High-volume clickstream pipelines succeed when edge serialization, partition-keyed sessionization, and serving isolation work together. Protobuf shrinks transport cost, keying by anonymous_id keeps Flink session state local, and separating a 90-day ClickHouse tier from the Iceberg lakehouse protects dashboard SLAs during heavy historical queries.'
+---
+
+A global e-commerce and media company collects web and mobile clickstream telemetry at 100,000 events/sec on average and 250,000 events/sec during major sales events (~500 bytes/event).
+
+Design the ingestion, streaming sessionization, hot analytics serving, and cold lakehouse architecture that:
+
+- Delivers live funnel and campaign metrics within a 30-second p99 SLA.
+- Groups user clicks into 30-minute inactivity sessions while handling late mobile offline batches.
+- Retains 3 years of queryable history with predictable broker and cloud storage costs.

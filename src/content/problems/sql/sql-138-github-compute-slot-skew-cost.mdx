@@ -1,0 +1,88 @@
+---
+id: sql-138-github-compute-slot-skew-cost
+title: Compute Slot Skew and Cost Attribution by Event Type
+type: sql
+difficulty: advanced
+module: infrastructure-and-cloud
+tags:
+  - cost-control
+  - compute-skew
+  - finops
+  - github
+datasets:
+  - github_events
+prompt: 'Attribute a $200.00 cloud warehouse compute pool across github_events event_type workloads while measuring per-repo key skew. First pre-aggregate github_events by (event_type, repo_id) computing repo_events = COUNT(*). Then aggregate by event_type returning event_type, total_events (SUM(repo_events)), distinct_repos (COUNT(*)), max_repo_events (MAX(repo_events)), avg_repo_events (ROUND(AVG(repo_events), 2)), skew_ratio (ROUND(1.0 * MAX(repo_events) / AVG(repo_events), 2)), event_share_pct (ROUND(100.0 * SUM(repo_events) / SUM(SUM(repo_events)) OVER (), 2)), and allocated_slot_cost_usd (ROUND(200.0 * SUM(repo_events) / SUM(SUM(repo_events)) OVER (), 2)), ordered by total_events DESC, event_type ASC.'
+starterCode: |
+  WITH repo_load AS (
+    SELECT
+      event_type,
+      repo_id,
+      COUNT(*) AS repo_events
+    FROM github_events
+    GROUP BY event_type, repo_id
+  )
+  SELECT
+    event_type,
+    SUM(repo_events) AS total_events,
+    COUNT(*) AS distinct_repos,
+    MAX(repo_events) AS max_repo_events
+  FROM repo_load
+  -- Add avg_repo_events, skew_ratio, event_share_pct, and allocated_slot_cost_usd
+  GROUP BY event_type
+  ORDER BY total_events DESC, event_type ASC;
+hints:
+  - 'Compute repo-level counts in a CTE grouped by (event_type, repo_id) so the outer GROUP BY event_type sees per-repo distributions directly.'
+  - 'Use 1.0 * MAX(repo_events) / AVG(repo_events) for skew_ratio to avoid integer division.'
+  - 'Use SUM(SUM(repo_events)) OVER () as the denominator for event_share_pct and allocated_slot_cost_usd, ordered by total_events DESC, event_type ASC.'
+expectedQuery: |
+  WITH repo_load AS (
+    SELECT
+      event_type,
+      repo_id,
+      COUNT(*) AS repo_events
+    FROM github_events
+    GROUP BY event_type, repo_id
+  )
+  SELECT
+    event_type,
+    SUM(repo_events) AS total_events,
+    COUNT(*) AS distinct_repos,
+    MAX(repo_events) AS max_repo_events,
+    ROUND(AVG(repo_events), 2) AS avg_repo_events,
+    ROUND(1.0 * MAX(repo_events) / AVG(repo_events), 2) AS skew_ratio,
+    ROUND(100.0 * SUM(repo_events) / SUM(SUM(repo_events)) OVER (), 2) AS event_share_pct,
+    ROUND(200.0 * SUM(repo_events) / SUM(SUM(repo_events)) OVER (), 2) AS allocated_slot_cost_usd
+  FROM repo_load
+  GROUP BY event_type
+  ORDER BY total_events DESC, event_type ASC;
+orderByMatters: true
+solution: |
+  WITH repo_load AS (
+    SELECT
+      event_type,
+      repo_id,
+      COUNT(*) AS repo_events
+    FROM github_events
+    GROUP BY event_type, repo_id
+  )
+  SELECT
+    event_type,
+    SUM(repo_events) AS total_events,
+    COUNT(*) AS distinct_repos,
+    MAX(repo_events) AS max_repo_events,
+    ROUND(AVG(repo_events), 2) AS avg_repo_events,
+    ROUND(1.0 * MAX(repo_events) / AVG(repo_events), 2) AS skew_ratio,
+    ROUND(100.0 * SUM(repo_events) / SUM(SUM(repo_events)) OVER (), 2) AS event_share_pct,
+    ROUND(200.0 * SUM(repo_events) / SUM(SUM(repo_events)) OVER (), 2) AS allocated_slot_cost_usd
+  FROM repo_load
+  GROUP BY event_type
+  ORDER BY total_events DESC, event_type ASC;
+explanation: Combining FinOps cost allocation with max-to-average repo skew metrics highlights PushEvent pipelines that both consume over 63% of compute slots and harbor 120x hotspot repositories.
+---
+
+Cloud FinOps chargeback joins workload cost allocation with operational skew diagnostics: one workload can drive most slot spend while a single noisy repository triggers worker OOM spills.
+
+1. Pre-aggregate `github_events` by `(event_type, repo_id)` to measure `repo_events = COUNT(*)`.
+2. Roll up by `event_type` to return `event_type`, `total_events`, `distinct_repos`, `max_repo_events`, `avg_repo_events`, `skew_ratio` (`MAX / AVG`), `event_share_pct`, and `allocated_slot_cost_usd` (`ROUND(200.0 * SUM(repo_events) / SUM(SUM(repo_events)) OVER (), 2)`).
+
+Order by `total_events DESC, event_type ASC`.

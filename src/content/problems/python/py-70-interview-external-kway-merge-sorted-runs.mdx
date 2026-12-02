@@ -1,0 +1,102 @@
+---
+id: py-70-interview-external-kway-merge-sorted-runs
+title: External K-Way Merge of Sorted Partition Runs
+type: python
+difficulty: advanced
+module: interview-prep
+tags:
+  - interview-prep
+  - heapq
+  - k-way-merge
+  - external-sort
+prompt: Implement kway_merge_runs(runs, dedup_keep="last") using a min-heap to merge k pre-sorted (ts, key, value) partition runs in O(N log k) time with configurable duplicate resolution.
+starterCode: |
+  import heapq
+
+
+  def kway_merge_runs(
+      runs: list[list[tuple[int, str, float]]],
+      dedup_keep: str = "last",
+  ) -> list[tuple[int, str, float]]:
+      # Use a min-heap over (ts, key, run_idx, elem_idx, value) and resolve duplicate (ts, key) pairs
+      raise NotImplementedError
+hints:
+  - 'Validate dedup_keep in {"last", "first", "all"} (ValueError otherwise).'
+  - 'Seed a min-heap with the first element of each non-empty run: (ts, key, run_idx, 0, value); push the next element from run_idx when popped.'
+  - 'Compare each popped (ts, key) with the last appended result: if dedup_keep == "last" overwrite when (ts, key) matches, if "first" skip, if "all" append.'
+solution: |
+  import heapq
+
+
+  def kway_merge_runs(
+      runs: list[list[tuple[int, str, float]]],
+      dedup_keep: str = "last",
+  ) -> list[tuple[int, str, float]]:
+      if dedup_keep not in {"last", "first", "all"}:
+          raise ValueError(f"dedup_keep must be 'last', 'first', or 'all', got {dedup_keep!r}")
+
+      heap: list[tuple[int, str, int, int, float]] = []
+      for run_idx, run in enumerate(runs):
+          if run:
+              ts, key, val = run[0]
+              heapq.heappush(heap, (ts, key, run_idx, 0, val))
+
+      merged: list[tuple[int, str, float]] = []
+      while heap:
+          ts, key, run_idx, elem_idx, val = heapq.heappop(heap)
+          next_idx = elem_idx + 1
+          if next_idx < len(runs[run_idx]):
+              n_ts, n_key, n_val = runs[run_idx][next_idx]
+              heapq.heappush(heap, (n_ts, n_key, run_idx, next_idx, n_val))
+
+          record = (ts, key, val)
+          if dedup_keep != "all" and merged and merged[-1][0] == ts and merged[-1][1] == key:
+              if dedup_keep == "last":
+                  merged[-1] = record
+              continue
+          merged.append(record)
+
+      return merged
+tests: |
+  def test_kway_merge_with_dedup_last_first_and_all():
+      runs = [
+          [(10, "a", 1.0), (20, "b", 2.0), (40, "d", 4.0)],
+          [(10, "a", 1.5), (30, "c", 3.0)],
+          [(20, "b", 2.5), (50, "e", 5.0)],
+      ]
+      assert kway_merge_runs(runs, dedup_keep="last") == [
+          (10, "a", 1.5),
+          (20, "b", 2.5),
+          (30, "c", 3.0),
+          (40, "d", 4.0),
+          (50, "e", 5.0),
+      ]
+      assert kway_merge_runs(runs, dedup_keep="first") == [
+          (10, "a", 1.0),
+          (20, "b", 2.0),
+          (30, "c", 3.0),
+          (40, "d", 4.0),
+          (50, "e", 5.0),
+      ]
+      assert len(kway_merge_runs(runs, dedup_keep="all")) == 7
+
+
+  def test_handles_empty_runs_and_rejects_invalid_mode():
+      assert kway_merge_runs([[], []]) == []
+      raised = False
+      try:
+          kway_merge_runs([], dedup_keep="invalid")
+      except ValueError:
+          raised = True
+      assert raised
+explanation: A min-heap k-way merge combines k sorted spills or LSM segments in O(N log k) time while keeping memory proportional only to k active run cursors.
+---
+
+Implement `kway_merge_runs(runs: list[list[tuple[int, str, float]]], dedup_keep: str = "last") -> list[tuple[int, str, float]]`.
+
+Requirements:
+
+- Validate `dedup_keep` in `{"last", "first", "all"}` (`ValueError` otherwise).
+- Merge `k` runs already sorted ascending by `(ts, key)` using `heapq` in `O(N log k)` time.
+- When consecutive records share identical `(ts, key)`: keep the higher `(run_idx, elem_idx)` record for `"last"`, the lower for `"first"`, or retain all records for `"all"`.
+- Handle empty inner or outer lists cleanly.

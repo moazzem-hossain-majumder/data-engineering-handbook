@@ -1,0 +1,101 @@
+---
+id: py-58-distribution-psi-drift-detector
+title: Measure Distribution Drift with Population Stability Index (PSI)
+type: python
+difficulty: intermediate
+module: data-quality-and-testing
+tags:
+  - drift
+  - psi
+  - anomaly-detection
+  - data-quality
+prompt: Implement compute_psi(expected_counts, actual_counts, epsilon=1e-6) to calculate smoothed Population Stability Index across histogram buckets and classify drift severity.
+starterCode: |
+  import math
+
+
+  def compute_psi(
+      expected_counts: dict[str, int],
+      actual_counts: dict[str, int],
+      epsilon: float = 1e-6,
+  ) -> dict[str, object]:
+      # Compute smoothed PSI = sum((a_p - e_p) * ln(a_p / e_p)) and classify LOW / MODERATE / SEVERE
+      raise NotImplementedError
+hints:
+  - 'Validate that expected_counts and actual_counts are non-empty, all counts >= 0, both totals > 0, and epsilon > 0.'
+  - 'Take the sorted union of bucket keys; compute e_p = max(expected / total_expected, epsilon) and a_p = max(actual / total_actual, epsilon).'
+  - 'Classify psi < 0.1 as LOW, 0.1 <= psi < 0.25 as MODERATE, and psi >= 0.25 as SEVERE.'
+solution: |
+  import math
+
+
+  def compute_psi(
+      expected_counts: dict[str, int],
+      actual_counts: dict[str, int],
+      epsilon: float = 1e-6,
+  ) -> dict[str, object]:
+      if epsilon <= 0:
+          raise ValueError("epsilon must be positive")
+      if not expected_counts or not actual_counts:
+          raise ValueError("Both expected_counts and actual_counts must be non-empty")
+      if any(v < 0 for v in expected_counts.values()) or any(v < 0 for v in actual_counts.values()):
+          raise ValueError("Bucket counts cannot be negative")
+
+      total_expected = sum(expected_counts.values())
+      total_actual = sum(actual_counts.values())
+      if total_expected <= 0 or total_actual <= 0:
+          raise ValueError("Total counts must be positive")
+
+      buckets = sorted(set(expected_counts.keys()) | set(actual_counts.keys()))
+      bucket_psi: dict[str, float] = {}
+      total_psi = 0.0
+
+      for key in buckets:
+          exp_prop = max(expected_counts.get(key, 0) / total_expected, epsilon)
+          act_prop = max(actual_counts.get(key, 0) / total_actual, epsilon)
+          contrib = (act_prop - exp_prop) * math.log(act_prop / exp_prop)
+          bucket_psi[key] = round(contrib, 6)
+          total_psi += contrib
+
+      rounded_psi = round(total_psi, 6)
+      if rounded_psi < 0.1:
+          severity = "LOW"
+      elif rounded_psi < 0.25:
+          severity = "MODERATE"
+      else:
+          severity = "SEVERE"
+
+      return {
+          "psi": rounded_psi,
+          "severity": severity,
+          "bucket_psi": bucket_psi,
+      }
+tests: |
+  def test_identical_distributions_yield_zero_low_drift():
+      baseline = {"0-10": 500, "10-25": 300, "25+": 200}
+      current = {"0-10": 1000, "10-25": 600, "25+": 400}
+      res = compute_psi(baseline, current)
+      assert res["psi"] == 0.0
+      assert res["severity"] == "LOW"
+      assert res["bucket_psi"] == {"0-10": 0.0, "10-25": 0.0, "25+": 0.0}
+
+
+  def test_severe_shift_and_unseen_bucket_are_smoothed_and_flagged():
+      baseline = {"credit": 700, "cash": 300}
+      current = {"credit": 200, "cash": 700, "crypto": 100}
+      res = compute_psi(baseline, current)
+      assert res["severity"] == "SEVERE"
+      assert res["psi"] > 0.25
+      assert "crypto" in res["bucket_psi"]
+explanation: Smoothed PSI detects silent distribution shifts across numeric histograms or categorical mixes even when zero-count baseline buckets would otherwise cause division-by-zero errors.
+---
+
+Implement `compute_psi(expected_counts: dict[str, int], actual_counts: dict[str, int], epsilon: float = 1e-6) -> dict[str, object]`.
+
+Requirements:
+
+- Raise `ValueError` if either mapping is empty, any count is negative, either total count is `<= 0`, or `epsilon <= 0`.
+- Iterate over the sorted union of keys across `expected_counts` and `actual_counts`.
+- Smooth each proportion via `max(count / total, epsilon)` and compute `(act_prop - exp_prop) * math.log(act_prop / exp_prop)`.
+- Classify total `psi < 0.1` as `"LOW"`, `0.1 <= psi < 0.25` as `"MODERATE"`, and `psi >= 0.25` as `"SEVERE"`.
+- Return `{"psi": round(total_psi, 6), "severity": str, "bucket_psi": dict[str, float]}`.

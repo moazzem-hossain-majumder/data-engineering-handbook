@@ -1,0 +1,303 @@
+---
+title: Requirements SLAs and Back-of-Envelope Sizing
+description: Translate ambiguous system design prompts into concrete freshness SLAs, average vs peak throughput, compressed storage projections, and partition budgets.
+track: career
+module: data-engineering-system-design
+moduleNumber: 19
+order: 1
+difficulty: intermediate
+estimatedMinutes: 25
+prerequisites:
+  - data-contracts-and-slas
+  - spark-architecture-and-execution
+tags:
+  - system-design
+  - capacity-planning
+  - sla
+  - throughput
+  - sizing
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+In system design interviews and production architecture reviews alike, jumping straight to "put Kafka in front of Spark and Iceberg" is the fastest way to over-engineer a 10 GB daily batch pipeline or under-provision a 100k events/sec ingestion tier. A senior data engineer spends the first five minutes quantifying **functional requirements**, **SLAs**, and **back-of-envelope capacity numbers**. Knowing whether peak traffic is `5 MB/sec` or `5 GB/sec` dictates your broker count, file compaction cadence, network bandwidth, and monthly storage bill before you draw a single box.
+
+## Core idea
+
+Every data engineering system design begins with a structured four-step requirements and sizing checklist:
+
+1. **Clarify Functional & Non-Functional Requirements:**
+   - **Consumers & Access Patterns:** Are users running ad-hoc SQL scans, sub-second BI slice-and-dice, ML online key lookups, or automated paging alerts?
+   - **Freshness SLA & Latency:** End-to-end delay budget (`< 5 seconds` for fraud/seismic alerts vs `15 minutes` for clickstream funnels vs `06:00 UTC` daily for billing).
+   - **Correctness, Ordering & Retention:** Exactly-once financial totals vs at-least-once telemetry; late-arriving data window (`15 minutes` vs `7 days`); regulatory retention (`90 days` hot, `7 years` Glacier/cold).
+2. **Throughput Math (Average vs Peak):**
+   Remember the magic anchor: `1 day = 86,400 seconds` (roughly `10^5` seconds for quick mental arithmetic). If a system ingests `86.4M events/day`, average rate is `1,000 events/sec`. Real traffic is bursty (morning commute, flash sales, aftershock swarms), so multiply average QPS by a **peak-to-average multiplier** (`3x` to `10x`) to size Kafka partitions and ingestion autoscaling.
+3. **Storage Sizing (Raw JSON vs Columnar Parquet):**
+   Uncompressed JSON event payloads typically average `300 B` to `1.5 KB` per record. Columnar Parquet with Zstd or Snappy compression typically achieves `4x` to `8x` reduction (`compression_ratio = 0.15` to `0.25`). Multiply daily compressed bytes by `365` and replication factors (e.g., `3x` in Kafka hot retention for 7 days, `1x` managed redundancy in S3) to separate **hot broker disk** from **object-store lakehouse capacity**.
+4. **Partition & File Count Sizing:**
+   Size Kafka partitions by `max(target_peak_MBps / per_partition_MBps, consumer_parallelism)` (often `10 MB/sec` per partition safe ceiling). Size Iceberg/Parquet output files toward `128 MB` to `512 MB` per file to avoid small-file metadata overhead.
+
+```mermaid
+flowchart LR
+  Req["1. Clarify SLAs (Latency, Retention, Consistency)"] --> QPS["2. Throughput Math (Avg vs Peak QPS x Multiplier)"]
+  QPS --> Mem["3. Storage & Bandwidth (Raw MB/s -> Compressed Parquet TB/yr)"]
+  Mem --> Arch["4. Select Stack (Partitions, Brokers, Compaction Cadence)"]
+```
+
+## Worked example
+
+First, inspect real event throughput and raw payload byte footprints in `wikimedia_pageviews` and `github_events` using DuckDB to anchor sizing estimates in real dataset measurements:
+
+```sql
+SELECT
+  'wikimedia_pageviews' AS dataset_name,
+  COUNT(*) AS row_count,
+  ROUND(AVG(LENGTH(project) + LENGTH(page_title) + 24), 1) AS est_avg_payload_bytes,
+  SUM(views) AS total_views,
+  ROUND(SUM(response_bytes) / (1024.0 * 1024.0 * 1024.0), 2) AS served_gib
+FROM wikimedia_pageviews
+UNION ALL
+SELECT
+  'github_events' AS dataset_name,
+  COUNT(*) AS row_count,
+  ROUND(AVG(LENGTH(event_id) + LENGTH(event_type) + LENGTH(repo_name) + COALESCE(LENGTH(org_login), 0) + 48), 1) AS est_avg_payload_bytes,
+  SUM(commit_count) AS total_views,
+  ROUND(COUNT(*) * 120.0 / (1024.0 * 1024.0), 2) AS served_gib
+FROM github_events;
+```
+
+DuckDB output:
+
+```text
+dataset_name        | row_count | est_avg_payload_bytes | total_views | served_gib
+--------------------+-----------+-----------------------+-------------+-----------
+wikimedia_pageviews |     25000 |                  43.3 |     4009802 |       0.00
+github_events       |     20000 |                  96.8 |       41142 |       2.29
+```
+
+Second, implement a reusable Python **Back-of-Envelope Capacity Calculator** that takes daily event volume, average JSON payload bytes, peak multiplier, Parquet compression ratio, and Kafka retention days, then outputs exact QPS, network bandwidth, Kafka partition/disk sizing, and annual object-store capacity:
+
+```python
+import math
+
+
+def size_pipeline(
+    name: str,
+    daily_events: int,
+    avg_json_bytes: int,
+    peak_multiplier: float,
+    parquet_compression_ratio: float = 0.20,
+    kafka_retention_days: int = 7,
+    kafka_replication_factor: int = 3,
+    per_partition_mbps: float = 10.0,
+) -> dict:
+    avg_qps = daily_events / 86_400
+    peak_qps = avg_qps * peak_multiplier
+    avg_mbps = (avg_qps * avg_json_bytes) / (1024 * 1024)
+    peak_mbps = (peak_qps * avg_json_bytes) / (1024 * 1024)
+
+    daily_raw_gb = (daily_events * avg_json_bytes) / (1024**3)
+    daily_parquet_gb = daily_raw_gb * parquet_compression_ratio
+    annual_parquet_tb = (daily_parquet_gb * 365) / 1024
+
+    kafka_hot_tb = (daily_raw_gb * kafka_retention_days * kafka_replication_factor) / 1024
+    min_partitions = max(1, math.ceil(peak_mbps / per_partition_mbps))
+
+    return {
+        "pipeline": name,
+        "avg_qps": round(avg_qps, 1),
+        "peak_qps": round(peak_qps, 1),
+        "peak_mb_per_sec": round(peak_mbps, 2),
+        "kafka_partitions_min": min_partitions,
+        "kafka_hot_disk_tb": round(kafka_hot_tb, 2),
+        "daily_parquet_gb": round(daily_parquet_gb, 2),
+        "annual_parquet_tb": round(annual_parquet_tb, 2),
+    }
+
+
+scenarios = [
+    size_pipeline("Clickstream (500M/day)", daily_events=500_000_000, avg_json_bytes=800, peak_multiplier=5.0),
+    size_pipeline("Billing Ledger (20M/day)", daily_events=20_000_000, avg_json_bytes=1200, peak_multiplier=3.0),
+    size_pipeline("IoT Fleet (5B/day)", daily_events=5_000_000_000, avg_json_bytes=256, peak_multiplier=4.0),
+]
+
+for s in scenarios:
+    print(s)
+```
+
+Python output:
+
+```text
+{'pipeline': 'Clickstream (500M/day)', 'avg_qps': 5787.0, 'peak_qps': 28935.2, 'peak_mb_per_sec': 22.08, 'kafka_partitions_min': 3, 'kafka_hot_disk_tb': 7.64, 'daily_parquet_gb': 74.51, 'annual_parquet_tb': 26.56}
+{'pipeline': 'Billing Ledger (20M/day)', 'avg_qps': 231.5, 'peak_qps': 694.4, 'peak_mb_per_sec': 0.79, 'kafka_partitions_min': 1, 'kafka_hot_disk_tb': 0.46, 'daily_parquet_gb': 4.47, 'annual_parquet_tb': 1.59}
+{'pipeline': 'IoT Fleet (5B/day)', 'avg_qps': 57870.4, 'peak_qps': 231481.5, 'peak_mb_per_sec': 56.51, 'kafka_partitions_min': 6, 'kafka_hot_disk_tb': 24.45, 'daily_parquet_gb': 238.42, 'annual_parquet_tb': 84.98}
+```
+
+Look how cleanly that separates architectures: the `Billing Ledger` peaks below `1 MB/s` (`1.59 TB/yr`), easily served by a single PostgreSQL + CDC worker and DuckDB/warehouse tables, whereas the `IoT Fleet` hits `231k peak QPS` (`85 TB/yr` compressed), demanding partitioned streaming ingestion and automated Iceberg compaction.
+
+## Common mistakes
+
+- **Sizing infrastructure for 24-hour average QPS while ignoring diurnal or burst spikes:** Symptom: an ingestion cluster sized for `5,000 events/sec` builds a multi-hour lag backlog every evening when peak traffic hits `25,000 events/sec`. Fix: always size brokers, partitions, and stream consumers using `avg_qps * peak_multiplier` (plus headroom for backfill catch-up).
+- **Forgetting replication factor and retention days when sizing Kafka broker disks:** Symptom: multiplying `daily_raw_gb` by 1 instead of `retention_days * replication_factor` under-provisions NVMe volumes by `21x` (`7 days * RF=3`), triggering broker disk-full outages. Fix: compute `raw_daily_bytes * retention_days * replication_factor` (adjusted only if broker-level compression is enabled).
+- **Quoting uncompressed JSON size as long-term S3 lakehouse cost (or vice versa):** Symptom: wildly inaccurate TCO estimates that misjudge Parquet `5x` columnar savings or ignore metadata/time-travel retention multipliers. Fix: calculate raw ingestion throughput in JSON/Protobuf bytes and long-term lake storage in compressed Parquet bytes.
+- **Picking technologies before stating SLAs and access patterns:** Symptom: proposing Flink + Cassandra for a finance report that runs once per morning at 06:00 UTC. Fix: anchor every component choice directly to latency, concurrency, and consistency requirements.
+
+## Practice
+
+Practice requirements gathering, throughput sizing, and high-throughput pipeline design:
+
+- <a href={withBase('/problems/sys-earthquake-alert-pipeline/')}>Real-Time Seismic Alerting and Historical Catalog Lakehouse</a>: design a sub-5-second alert stream paired with an auditable Iceberg
+  history for `1,000 events/sec` aftershock bursts.
+- <a href={withBase('/problems/sys-14-high-throughput-billing-backfill-engine/')}>High-Throughput Billing Backfill Engine</a>: size throughput, checkpointing, and idempotent write concurrency for
+  large-scale historical billing recomputations.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="sysdesign-sizing-slas"
+  questions={[
+    {
+      id: 'q1-peak-qps',
+      prompt: 'A service generates 86.4 million events per day with a 5x peak-to-average burst factor. What peak throughput must the ingestion tier sustain?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: '1,000 events/sec.',
+          explanation: '1,000 events/sec is the 24-hour average (86.4M / 86,400), which leaves zero headroom for bursts.',
+        },
+        {
+          label: 'B',
+          text: '2,000 events/sec.',
+          explanation: 'That reflects only a 2x multiplier.',
+        },
+        {
+          label: 'C',
+          text: '5,000 events/sec.',
+          explanation: 'Average QPS is 86,400,000 / 86,400 = 1,000/s; multiplying by the 5x peak factor yields 5,000 events/sec.',
+        },
+        {
+          label: 'D',
+          text: '50,000 events/sec.',
+          explanation: 'That assumes a 50x multiplier.',
+        },
+      ],
+    },
+    {
+      id: 'q2-kafka-disk',
+      prompt: 'If raw incoming events total 1 TB/day, how much total Kafka cluster disk is consumed by a 7-day retention policy with replication factor 3 (ignoring broker compression)?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: '1 TB',
+          explanation: 'Accounts for neither multi-day retention nor replication.',
+        },
+        {
+          label: 'B',
+          text: '3 TB',
+          explanation: 'Accounts for replication for only 1 day.',
+        },
+        {
+          label: 'C',
+          text: '7 TB',
+          explanation: 'Accounts for 7 days at replication factor 1, leaving no fault tolerance.',
+        },
+        {
+          label: 'D',
+          text: '21 TB (plus headroom for segment overhead and catch-up bursts).',
+          explanation: 'Total cluster broker storage scales with daily_raw * retention_days * replication_factor.',
+        },
+      ],
+    },
+    {
+      id: 'q3-first-step',
+      prompt: 'What should you establish FIRST in a data engineering system design review or interview before naming Kafka, Spark, or Iceberg?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Consumer access patterns, freshness/latency SLAs, consistency/ordering guarantees, and rough data volume.',
+          explanation: 'Requirements and scale determine whether simple batch SQL or distributed streaming is warranted.',
+        },
+        {
+          label: 'B',
+          text: 'Which YAML linter the CI pipeline uses.',
+          explanation: 'Tooling details follow architectural requirements.',
+        },
+        {
+          label: 'C',
+          text: 'The color palette of the BI dashboard.',
+          explanation: 'UI styling does not drive backend storage or compute architecture.',
+        },
+        {
+          label: 'D',
+          text: 'Whether to use camelCase or snake_case in Python.',
+          explanation: 'Code style is orthogonal to system architecture.',
+        },
+      ],
+    },
+    {
+      id: 'q4-parquet-compression',
+      prompt: 'How does storing historical logs in Zstd-compressed Parquet on object storage typically affect storage sizing compared to raw JSON?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'It triples total bytes because Parquet duplicates keys on every row.',
+          explanation: 'JSON repeats field names on every row; Parquet stores schemas once per file/footer.',
+        },
+        {
+          label: 'B',
+          text: 'It commonly shrinks footprint by 4x to 8x via columnar encoding, dictionary compression, and Zstd blocks.',
+          explanation: 'Columnar layout groups homogeneous values together, yielding major compression savings.',
+        },
+        {
+          label: 'C',
+          text: 'It requires holding the entire annual history in broker NVMe RAM.',
+          explanation: 'Parquet resides cheaply on object storage (S3/GCS), not broker RAM.',
+        },
+        {
+          label: 'D',
+          text: 'It prevents partition pruning by event date.',
+          explanation: 'Parquet row-group statistics and Hive/Iceberg partitioning accelerate pruning.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-C (86.4M/86400 * 5 = 5,000 peak QPS), 2-D (1 TB * 7 days * RF 3 = 21 TB), 3-A (start with SLAs, consumers, and scale
+    before picking tools), 4-B (columnar Parquet cuts JSON size 4x-8x).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Designing Data-Intensive Applications (Chapter 1: Reliable, Scalable, Maintainable)',
+      url: 'https://dataintensive.net/',
+      note: 'Classic reference on load parameters, tail-latency percentiles, and back-of-envelope sizing.',
+    },
+    {
+      title: 'Confluent: Sizing Apache Kafka Clusters',
+      url: 'https://docs.confluent.io/platform/current/kafka/deployment.html',
+      note: 'Engineering guidance on partition throughput ceilings, replication disk math, and retention sizing.',
+    },
+    {
+      title: 'Google SRE: Numbers Everyone Should Know',
+      url: 'https://sre.google/sre-book/appendix-b-inspection/',
+      note: 'Latency and throughput constants useful for rapid system capacity estimation.',
+    },
+  ]}
+/>

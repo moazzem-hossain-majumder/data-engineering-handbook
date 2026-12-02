@@ -1,0 +1,317 @@
+---
+title: Cost Modeling and Architecture Reviews
+description: Build rigorous FinOps Total Cost of Ownership models comparing serverless vs provisioned compute, storage tiering, and partition pruning, and lead structured architecture reviews.
+track: career
+module: data-engineering-system-design
+moduleNumber: 19
+order: 8
+difficulty: intermediate
+estimatedMinutes: 25
+prerequisites:
+  - multiregion-disaster-recovery-and-rpo-rto
+  - cloud-finops-and-egress-cost-control
+tags:
+  - finops
+  - cost-modeling
+  - architecture-review
+  - rfc
+  - tco
+lastReviewed: '2026-12-02'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+An architect proposes a streaming platform that meets every latency SLA, then finance receives a `48,000 USD` monthly cloud bill for a pipeline serving ten internal analysts. Most runaway data bills stem not from raw object storage (S3 costs roughly `0.023 USD/GB/month`), but from **unpruned full-table scans** in pay-per-TB serverless engines, **idle 24/7 provisioned clusters** running at `8%` CPU utilization, **cross-AZ / cross-region egress fees**, and **excessive time-travel/small-file metadata overhead**. Senior data engineers model **Total Cost of Ownership (TCO)** upfront and defend tradeoffs cleanly in structured **Architecture Design Reviews (RFCs)**.
+
+## Core idea
+
+### 1. The Four Levers of Data Platform Cost Modeling
+
+1. **Compute Pricing Model (Pay-per-TB Scanned vs Provisioned Warehouses vs Single-Node DuckDB/Polars):**
+   - **Serverless Per-TB Scanned (BigQuery On-Demand / Athena at ~5-6 USD/TB):** Incredibly cheap for spiky, well-partitioned queries (`< 5 TB/day` scanned); disastrous if BI users fire unpartitioned `SELECT *` queries across 50 TB tables 500 times a day.
+   - **Provisioned / Auto-Suspending Credits (Snowflake / Databricks / Trino):** Predictable cost when high-concurrency dashboards re-scan hot data cached on SSDs, provided auto-suspend timers (`60 seconds`) and right-sized warehouses prevent idle burn.
+   - **Single-Node Vertical Engines (DuckDB / Polars on Spot/Managed Containers):** When active working sets fit under `500 GB` (`< 100 GB` compressed), a single `16-vCPU / 64 GB RAM` machine processes transformations 5x to 10x cheaper than spinning up a multi-node Spark cluster.
+2. **Storage & Lifecycle Tiering:**
+   Move raw Bronze archives older than 90 days from Standard (`0.023 USD/GB`) to Intelligent-Tiering or Glacier Instant Retrieval (`0.004 USD/GB`), and run `expire_snapshots` + `VACUUM` so dead compacted Parquet files do not silently triple storage bills.
+3. **Network & Egress Avoidance:**
+   Cross-AZ shuffle/broker replication (`0.01-0.02 USD/GB` each way) and public internet egress (`0.09 USD/GB`) routinely rival compute spend. Co-locate compute with the storage region and use VPC Gateway Endpoints for S3/GCS.
+
+### 2. Running a High-Signal Architecture Review (RFC)
+
+Before writing production Terraform, circulate a concise 2-page **Request for Comments (RFC)** covering five sections:
+
+- **Context, SLAs & Non-Goals:** Explicit latency, freshness, data retention, and what the system intentionally _does not_ build in phase one.
+- **Data Flow & Sizing Table:** Average/peak QPS, compressed daily GB, partition keys, target Parquet file sizes (128-512 MB), and compaction strategy.
+- **Failure Modes & Blast Radius:** What happens when upstream schemas break, Kafka lags, or a backfill runs twice? Define dead-letter queues, circuit breakers, and idempotent replay steps upfront.
+- **Security, PII & Governance Guardrails:** Data classification tier, masking/tokenization boundaries, IAM least privilege, and GDPR erasure impact.
+- **Monthly TCO Breakdown & Alternatives Considered:** Side-by-side cost and operational complexity of at least two viable options (for example, 5-minute lakehouse batch vs streaming Flink, or single-node DuckDB vs multi-node Spark).
+
+### 3. FinOps Guardrails After Launch
+
+Cost modeling does not end once the RFC ships. Tag every cloud bucket, cluster, and warehouse with `cost_center`, `pipeline_owner`, and `environment`, enforce per-query scan caps or warehouse statement timeouts (`STATEMENT_TIMEOUT_IN_SECONDS`), and review weekly **unit-economics metrics** (cost per million ingested rows, cost per dashboard tile load) so usage spikes are caught days after a code change rather than on month-end finance invoices.
+
+```mermaid
+flowchart TD
+  RFC["Architecture RFC (SLAs, Sizing, Non-Goals)"] --> Cost["TCO Model (Compute + Storage + Egress)"]
+  Cost -->|"High Scan Volume / Low Concurrency"| Single["Single-Node DuckDB or Partitioned Batch"]
+  Cost -->|"High BI Concurrency / Warm Cache"| Provisioned["Auto-Suspend Warehouse / Pre-Aggregated OLAP"]
+  Cost -->|"Sub-Second SLA Justifies Cost"| Stream["Kafka + Flink Streaming"]
+  Single --> Review["Peer Review & Security / FinOps Sign-Off"]
+  Provisioned --> Review
+  Stream --> Review
+```
+
+## Worked example
+
+First, quantify **partition pruning savings** in DuckDB over `nyc_yellow_taxi` by comparing a full-month scan against a single-day pruned query (`2024-01-15`), illustrating the exact scan reduction ratio that drives serverless Athena/BigQuery bills:
+
+```sql
+WITH scan_profile AS (
+  SELECT
+    COUNT(*) AS full_month_rows,
+    COUNT(*) FILTER (
+      WHERE pickup_at >= TIMESTAMP '2024-01-15 00:00:00'
+        AND pickup_at < TIMESTAMP '2024-01-16 00:00:00'
+    ) AS single_day_rows,
+    ROUND(SUM(total_amount), 2) AS full_month_revenue,
+    ROUND(SUM(total_amount) FILTER (
+      WHERE pickup_at >= TIMESTAMP '2024-01-15 00:00:00'
+        AND pickup_at < TIMESTAMP '2024-01-16 00:00:00'
+    ), 2) AS single_day_revenue
+  FROM nyc_yellow_taxi
+)
+SELECT
+  full_month_rows,
+  single_day_rows,
+  ROUND(100.0 * (1.0 - CAST(single_day_rows AS DOUBLE) / full_month_rows), 2) AS pruned_row_pct,
+  full_month_revenue,
+  single_day_revenue
+FROM scan_profile;
+```
+
+DuckDB output:
+
+```text
+full_month_rows | single_day_rows | pruned_row_pct | full_month_revenue | single_day_revenue
+----------------+-----------------+----------------+--------------------+-------------------
+          39478 |             997 |          97.47 |         1085488.48 |           28254.92
+```
+
+Partitioning by `DATE(pickup_at)` (or Iceberg hidden day partitioning) lets daily incremental models prune `97.47%` of rows, cutting pay-per-TB scan bills by ~`40x`.
+
+Second, build a Python **Monthly TCO Cost Comparator** evaluating a workload across (1) Unpartitioned Serverless Scans, (2) Partitioned Serverless Scans, and (3) Provisioned Auto-Suspending Warehouse / Single-Node DuckDB Runner:
+
+```python
+def monthly_tco_comparison(
+    table_size_tb: float = 2.0,
+    queries_per_day: int = 400,
+    serverless_per_tb_usd: float = 5.0,
+    warehouse_hourly_usd: float = 4.0,
+    active_hours_per_day: float = 6.0,
+    duckdb_node_hourly_usd: float = 0.68,
+) -> list[dict]:
+    storage_monthly = round(table_size_tb * 1024 * 0.023, 2)
+
+    # Option 1: Unpartitioned serverless scans entire table every query
+    unpruned_tb_month = table_size_tb * queries_per_day * 30
+    opt1_compute = round(unpruned_tb_month * serverless_per_tb_usd, 2)
+
+    # Option 2: Day-partitioned + Zstd columnar pruning scans ~3% per query
+    pruned_tb_month = unpruned_tb_month * 0.03
+    opt2_compute = round(pruned_tb_month * serverless_per_tb_usd, 2)
+
+    # Option 3: Provisioned auto-suspend warehouse (runs 6 active hours/day)
+    opt3_compute = round(warehouse_hourly_usd * active_hours_per_day * 30, 2)
+
+    # Option 4: Single-node DuckDB/Polars batch runner (3 active hours/day)
+    opt4_compute = round(duckdb_node_hourly_usd * 3.0 * 30, 2)
+
+    return [
+        {"architecture": "Unpartitioned Serverless", "compute_usd": opt1_compute, "storage_usd": storage_monthly, "total_usd": round(opt1_compute + storage_monthly, 2)},
+        {"architecture": "Partitioned + Column-Pruned Serverless", "compute_usd": opt2_compute, "storage_usd": storage_monthly, "total_usd": round(opt2_compute + storage_monthly, 2)},
+        {"architecture": "Auto-Suspend Cloud Warehouse", "compute_usd": opt3_compute, "storage_usd": storage_monthly, "total_usd": round(opt3_compute + storage_monthly, 2)},
+        {"architecture": "Single-Node DuckDB Batch Runner", "compute_usd": opt4_compute, "storage_usd": storage_monthly, "total_usd": round(opt4_compute + storage_monthly, 2)},
+    ]
+
+
+for row in monthly_tco_comparison():
+    print(row)
+```
+
+Python output:
+
+```text
+{'architecture': 'Unpartitioned Serverless', 'compute_usd': 120000.0, 'storage_usd': 47.1, 'total_usd': 120047.1}
+{'architecture': 'Partitioned + Column-Pruned Serverless', 'compute_usd': 3600.0, 'storage_usd': 47.1, 'total_usd': 3647.1}
+{'architecture': 'Auto-Suspend Cloud Warehouse', 'compute_usd': 720.0, 'storage_usd': 47.1, 'total_usd': 767.1}
+{'architecture': 'Single-Node DuckDB Batch Runner', 'compute_usd': 61.2, 'storage_usd': 47.1, 'total_usd': 108.3}
+```
+
+Storage is only `47.10 USD/month`, while compute varies by over `1,000x` (`120,000 USD` vs `108.30 USD`) depending strictly on partition pruning, caching, and right-sized execution!
+
+## Common mistakes
+
+- **Comparing only storage price per GB while ignoring query scan volume, cluster uptime, and network egress:** Symptom: a team switches from Postgres to S3 expecting huge savings, then spends `10x` more on unpartitioned Athena scans and cross-AZ NAT gateway traffic. Fix: model **all three cost pillars** (compute/scan, storage + snapshot retention, and cross-AZ/region egress) before approving an architecture.
+- **Running 24/7 provisioned Spark/warehouse clusters for a workload active 2 hours per day:** Symptom: paying for 720 cluster-hours/month when jobs only use 60 hours (`91%` idle waste). Fix: enable 60-second auto-suspend, ephemeral job clusters, or serverless batch compute.
+- **Skipping "Non-Goals" and "Alternatives Considered" in architecture RFCs:** Symptom: design reviews derail into endless debates about hypothetical 10-year scale or edge features nobody requested. Fix: state explicit non-goals, current 12-to-24-month scale bounds, and why simpler cheaper alternatives were accepted or rejected.
+- **Letting ad-hoc BI dashboards run `SELECT *` without partition filters or query cost caps:** Symptom: one misconfigured Tableau extract refreshes full 3-year tables every 15 minutes. Fix: enforce `require_partition_filter` on huge tables, set per-query/daily slot quotas, and route BI widgets through pre-aggregated marts.
+- **Keeping hundreds of historical Iceberg snapshots and uncompacted small files indefinitely:** Symptom: S3 storage bills quietly triple from orphan Parquet files while query planning slows down reading thousands of tiny manifests. Fix: schedule weekly `rewrite_data_files`, `expire_snapshots` (matching legal SLA windows), and `remove_orphan_files` maintenance jobs.
+- **Ignoring cross-AZ data transfer charges in distributed Kafka and Spark topologies:** Symptom: AWS inter-AZ transfer (`0.01 USD/GB` in each direction) costs more than the EC2 compute instances themselves during heavy shuffle stages. Fix: enable Kafka rack-aware follower fetching (`replica.selector.class`), co-locate Spark executors within a single AZ per batch run, and deploy S3 VPC Gateway Endpoints.
+
+## Practice
+
+Apply cost optimization, lifecycle cleanup, and high-throughput backfill sizing in system design problems:
+
+- <a href={withBase('/problems/sys-13-gdpr-compliant-user-deletion-lakehouse/')}>GDPR-Compliant User Deletion Lakehouse</a>: weigh copy-on-write rewrite cost vs merge-on-read delete files and snapshot
+  expiration retention windows.
+- <a href={withBase('/problems/sys-14-high-throughput-billing-backfill-engine/')}>High-Throughput Billing Backfill Engine</a>: optimize worker concurrency, spot/preemptible checkpointing, and scan
+  pruning to control backfill compute cost.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="sysdesign-cost-reviews"
+  questions={[
+    {
+      id: 'q1-cost-driver',
+      prompt: 'For a 2 TB Parquet table queried 400 times/day on a pay-per-TB serverless engine, which change cuts monthly bills most dramatically?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Moving S3 storage from Standard ($0.023/GB) to Glacier ($0.004/GB).',
+          explanation: 'Storage is under $50/month while unpruned scans cost tens of thousands of dollars.',
+        },
+        {
+          label: 'B',
+          text: 'Adding day-level partitioning, column pruning, and pre-aggregated summary tables so each query scans ~3% (or < 1%) of bytes instead of the full 2 TB.',
+          explanation: 'Reducing bytes scanned per query directly slashes serverless compute bills by 30x or more.',
+        },
+        {
+          label: 'C',
+          text: 'Converting Parquet back into uncompressed CSV.',
+          explanation: 'CSV prevents column pruning and inflates scanned bytes 5x.',
+        },
+        {
+          label: 'D',
+          text: 'Turning off query result caching.',
+          explanation: 'Caching prevents redundant scans for repeated queries.',
+        },
+      ],
+    },
+    {
+      id: 'q2-single-node',
+      prompt: 'When is a single-node vertical engine (DuckDB or Polars on a 64 GB RAM VM) typically superior to a multi-node Spark cluster?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'When running 50 TB shuffles across 1,000 concurrent BI users.',
+          explanation: 'Multi-node engines or distributed warehouses handle multi-TB shuffles and high concurrency.',
+        },
+        {
+          label: 'B',
+          text: 'When streaming 200,000 events/sec with 2-second latency.',
+          explanation: 'Sub-second continuous streams require Flink/Kafka Streams.',
+        },
+        {
+          label: 'C',
+          text: 'When daily batch working sets fit within single-node RAM/NVMe (< 100-500 GB), avoiding cluster startup latency, shuffle network I/O, and multi-node idle overhead.',
+          explanation: 'Vertical scaling eliminates distributed coordination overhead and cuts compute costs dramatically for medium datasets.',
+        },
+        {
+          label: 'D',
+          text: 'Whenever SQL syntax is forbidden.',
+          explanation: 'DuckDB speaks full analytical SQL.',
+        },
+      ],
+    },
+    {
+      id: 'q3-rfc-sections',
+      prompt: 'Why should an Architecture Design RFC explicitly list "Non-Goals" and "Alternatives Considered"?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'To anchor reviewers to agreed scope boundaries and prove that simpler, lower-cost architectures were weighed objectively against the chosen design.',
+          explanation: 'Explicit non-goals prevent scope creep and demonstrate engineering judgment on tradeoffs.',
+        },
+        {
+          label: 'B',
+          text: 'To bypass security and FinOps approval.',
+          explanation: 'Security and FinOps are core parts of an architecture review.',
+        },
+        {
+          label: 'C',
+          text: 'To hide failure modes from stakeholders.',
+          explanation: 'A strong RFC highlights failure modes and blast radius upfront.',
+        },
+        {
+          label: 'D',
+          text: 'To avoid estimating throughput and storage numbers.',
+          explanation: 'Sizing math is mandatory in every RFC.',
+        },
+      ],
+    },
+    {
+      id: 'q4-egress-hidden',
+      prompt: 'Which subtle cloud networking misconfiguration commonly inflates distributed pipeline costs without showing up in query-scan metrics?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Setting auto-suspend to 60 seconds.',
+          explanation: 'Auto-suspend saves compute cost.',
+        },
+        {
+          label: 'B',
+          text: 'Using Zstd Parquet compression.',
+          explanation: 'Zstd shrinks storage and network transfer volume.',
+        },
+        {
+          label: 'C',
+          text: 'Enabling S3 VPC Gateway Endpoints.',
+          explanation: 'Gateway endpoints eliminate NAT Gateway charges for S3 traffic.',
+        },
+        {
+          label: 'D',
+          text: 'Routing object-storage traffic through public NAT Gateways or placing Kafka brokers and consumers across different Availability Zones/Regions without co-location.',
+          explanation: 'Cross-AZ transfer and NAT Gateway per-GB processing fees silently drain budgets at high throughput.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (partitioning and pre-aggregation slash pay-per-TB scan costs), 2-C (single-node DuckDB/Polars beats multi-node overhead for < 500 GB working sets), 3-A (non-goals and alternatives keep RFC reviews focused), 4-D (cross-AZ and NAT Gateway transfer fees create hidden network bills).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'FinOps Foundation: Cloud Cost Optimization Principles',
+      url: 'https://www.finops.org/framework/',
+      note: 'Industry framework for unit-economics attribution, usage optimization, and engineering cost accountability.',
+    },
+    {
+      title: 'Google Cloud: BigQuery Cost & Query Optimization Best Practices',
+      url: 'https://cloud.google.com/bigquery/docs/best-practices-costs',
+      note: 'Practical techniques for partition enforcement, clustering, materialized views, and slot reservations.',
+    },
+    {
+      title: 'MotherDuck: Big Data is Dead (Single-Node Sizing Reality)',
+      url: 'https://motherduck.com/blog/big-data-is-dead/',
+      note: 'Empirical analysis showing why most analytical workloads fit comfortably on fast vertical nodes rather than huge Spark clusters.',
+    },
+  ]}
+/>
