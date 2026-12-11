@@ -1,0 +1,144 @@
+---
+id: py-76-aws-kinesis-shard-and-athena-cost-estimator
+title: AWS Kinesis Shard Provisioning and Athena Scan Cost Estimator
+type: python
+difficulty: intermediate
+module: infrastructure-and-cloud
+tags:
+  - aws
+  - kinesis
+  - athena
+  - finops
+  - streaming
+prompt: Implement estimate_aws_pipeline_cost(events_per_sec, avg_event_bytes, daily_athena_queries, avg_scan_gb_per_query, days=30) to calculate required Kinesis Data Streams shards (1 MB/sec or 1,000 events/sec per shard), shard hours cost ($0.015/shard-hour), Athena TB scanned with a 0.01 GB minimum per query ($5.00/TB), and total monthly cost.
+starterCode: |
+  import math
+
+
+  def estimate_aws_pipeline_cost(
+      events_per_sec: float,
+      avg_event_bytes: int,
+      daily_athena_queries: int,
+      avg_scan_gb_per_query: float,
+      days: int = 30,
+  ) -> dict[str, object]:
+      raise NotImplementedError
+hints:
+  - Validate that events_per_sec, avg_event_bytes, daily_athena_queries, and avg_scan_gb_per_query are >= 0 and days >= 1, raising ValueError otherwise.
+  - Compute mb_per_sec = (events_per_sec * avg_event_bytes) / (1024 * 1024) and required_shards = max(1, math.ceil(mb_per_sec / 1.0), math.ceil(events_per_sec / 1000.0)).
+  - Enforce the 10 MB Athena minimum per query via billable_gb_per_query = max(0.01, avg_scan_gb_per_query), convert total scanned GB over days into TB rounded to 4 decimals, and price Kinesis at $0.015/shard-hour and Athena at $5.00/TB.
+solution: |
+  import math
+
+
+  def estimate_aws_pipeline_cost(
+      events_per_sec: float,
+      avg_event_bytes: int,
+      daily_athena_queries: int,
+      avg_scan_gb_per_query: float,
+      days: int = 30,
+  ) -> dict[str, object]:
+      if (
+          events_per_sec < 0
+          or avg_event_bytes < 0
+          or daily_athena_queries < 0
+          or avg_scan_gb_per_query < 0
+          or days < 1
+      ):
+          raise ValueError("Invalid AWS pipeline cost estimation inputs")
+
+      mb_per_sec = (events_per_sec * avg_event_bytes) / (1024 * 1024)
+      required_shards = max(
+          1,
+          math.ceil(mb_per_sec / 1.0),
+          math.ceil(events_per_sec / 1000.0),
+      )
+      kinesis_shard_usd = round(required_shards * 24 * days * 0.015, 2)
+
+      billable_gb_per_query = max(0.01, avg_scan_gb_per_query)
+      athena_billable_tb = round(
+          (daily_athena_queries * days * billable_gb_per_query) / 1024.0, 4
+      )
+      athena_usd = round(athena_billable_tb * 5.0, 2)
+      total_usd = round(kinesis_shard_usd + athena_usd, 2)
+
+      return {
+          "mb_per_sec": round(mb_per_sec, 4),
+          "required_shards": required_shards,
+          "kinesis_shard_usd": kinesis_shard_usd,
+          "athena_billable_tb": athena_billable_tb,
+          "athena_usd": athena_usd,
+          "total_usd": total_usd,
+      }
+tests: |
+  def test_throughput_bound_shards_and_athena_cost():
+      res = estimate_aws_pipeline_cost(
+          events_per_sec=2500.0,
+          avg_event_bytes=2048,
+          daily_athena_queries=200,
+          avg_scan_gb_per_query=5.12,
+          days=30,
+      )
+      assert res["mb_per_sec"] == 4.8828
+      assert res["required_shards"] == 5
+      assert res["kinesis_shard_usd"] == 54.0
+      assert res["athena_billable_tb"] == 30.0
+      assert res["athena_usd"] == 150.0
+      assert res["total_usd"] == 204.0
+
+
+  def test_record_rate_bound_shards_and_min_query_floor():
+      res = estimate_aws_pipeline_cost(
+          events_per_sec=3500.0,
+          avg_event_bytes=128,
+          daily_athena_queries=1024,
+          avg_scan_gb_per_query=0.001,
+          days=1,
+      )
+      assert res["required_shards"] == 4
+      assert res["kinesis_shard_usd"] == 1.44
+      assert res["athena_billable_tb"] == 0.01
+      assert res["athena_usd"] == 0.05
+      assert res["total_usd"] == 1.49
+
+
+  def test_zero_traffic_still_provisions_one_shard():
+      res = estimate_aws_pipeline_cost(
+          events_per_sec=0.0,
+          avg_event_bytes=512,
+          daily_athena_queries=0,
+          avg_scan_gb_per_query=0.0,
+          days=30,
+      )
+      assert res["required_shards"] == 1
+      assert res["kinesis_shard_usd"] == 10.8
+      assert res["athena_billable_tb"] == 0.0
+      assert res["athena_usd"] == 0.0
+      assert res["total_usd"] == 10.8
+
+
+  def test_invalid_inputs_raise_value_error():
+      for kwargs in [
+          {"events_per_sec": -1.0, "avg_event_bytes": 100, "daily_athena_queries": 10, "avg_scan_gb_per_query": 1.0},
+          {"events_per_sec": 10.0, "avg_event_bytes": 100, "daily_athena_queries": 10, "avg_scan_gb_per_query": 1.0, "days": 0},
+      ]:
+          try:
+              estimate_aws_pipeline_cost(**kwargs)
+              assert False, f"Expected ValueError for {kwargs}"
+          except ValueError:
+              pass
+explanation: Kinesis Data Streams shard capacity is constrained by whichever limit is hit first (1 MB/sec ingress or 1,000 PUT records/sec), while Athena bills $5/TB with a 10 MB (0.01 GB) per-query minimum scan floor.
+---
+
+Implement `estimate_aws_pipeline_cost(events_per_sec, avg_event_bytes, daily_athena_queries, avg_scan_gb_per_query, days=30)`.
+
+Specifications:
+
+- Raise `ValueError` if any numeric rate/count/size is negative or `days < 1`.
+- Compute `mb_per_sec = (events_per_sec * avg_event_bytes) / (1024 * 1024)`.
+- Compute `required_shards = max(1, math.ceil(mb_per_sec / 1.0), math.ceil(events_per_sec / 1000.0))` and `kinesis_shard_usd = round(required_shards * 24 * days * 0.015, 2)`.
+- Enforce Athena's minimum billable scan of `0.01` GB per query (`billable_gb_per_query = max(0.01, avg_scan_gb_per_query)`), then compute:
+  - `athena_billable_tb = round((daily_athena_queries * days * billable_gb_per_query) / 1024.0, 4)`
+  - `athena_usd = round(athena_billable_tb * 5.0, 2)`
+  - `total_usd = round(kinesis_shard_usd + athena_usd, 2)`
+- Return `mb_per_sec` (rounded to 4 decimals), `required_shards`, `kinesis_shard_usd`, `athena_billable_tb`, `athena_usd`, and `total_usd`.

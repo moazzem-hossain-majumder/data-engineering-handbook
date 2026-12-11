@@ -1,0 +1,343 @@
+---
+title: Trino and Presto Federated Lakehouse SQL
+description: Understand Trino and Presto coordinator-worker MPP architecture, catalog federation, Dynamic Filtering, join distribution modes, memory pool and disk spill tuning, and Fault-Tolerant Execution.
+track: pipelines
+module: batch-processing
+moduleNumber: 11
+order: 10
+difficulty: advanced
+estimatedMinutes: 25
+prerequisites:
+  - joins-and-broadcast-strategy
+  - partition-tuning-and-spilling
+  - duckdb-for-single-node-analytics
+tags:
+  - trino
+  - presto
+  - federated-sql
+  - dynamic-filtering
+  - iceberg
+lastReviewed: '2026-12-11'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Modern data teams rarely keep all operational and analytical tables in a single database. Customer dimensions may live in PostgreSQL, raw clickstreams in Kafka, and petabyte-scale fact history in Apache Iceberg or Delta Lake on object storage. Copying everything into one monolithic warehouse before any analyst can join it adds hours of lag and duplicate storage. **Trino** (and its sibling **Presto**) solves this by running a single ANSI SQL query directly across federated catalogs at interactive speed, provided you understand its memory-first execution model, join distribution rules, and spill/fault-tolerance safeguards.
+
+## Core idea
+
+### 1. Coordinator-Worker MPP and Pipelined Execution
+
+Trino uses a classic MPP separation: one **Coordinator** parses SQL, plans distributed execution stages using catalog statistics, and schedules **splits** (file/row-group or database-shard work units) across a fleet of stateless **Workers**.
+
+Unlike traditional JVM Apache Spark, which materializes intermediate shuffle partitions to disk between stages before launching downstream tasks, Trino defaults to **pipelined memory-first execution**:
+
+- All query stages start concurrently and stream columnar **Pages** over HTTP/in-memory exchange buffers from producers to consumers.
+- Because nothing waits for full stage disk checkpoints, selective BI and ad-hoc lakehouse queries finish in sub-second to single-digit-second latency.
+- The tradeoff in standard pipelined mode is blast radius: if a single worker crashes mid-query, the entire query fails and must restart from scratch unless Fault-Tolerant Execution is enabled.
+
+### 2. Catalog Federation and Dynamic Filtering
+
+Trino decouples SQL execution from storage via **Connectors** mounted as **Catalogs** (`catalog.schema.table`). One query can join `iceberg.sales.fact_orders` with `postgres.crm.dim_customers` and `kafka.events.checkout_stream`, pushing simple `WHERE` predicates (`customer_tier = 'ENTERPRISE'`) down into PostgreSQL or Iceberg partition metadata before rows ever cross the network.
+
+When joining a large partitioned/Iceberg fact table (probe side) against a selective dimension table (build side), Trino also applies **Dynamic Filtering**:
+
+1. Workers build the hash table from the filtered dimension table (for example, `borough = 'Manhattan'` yielding only 69 `location_id` keys).
+2. The coordinator or local worker collects the exact min/max bounds and discrete key set from that build side at runtime.
+3. Trino pushes those runtime predicates back down to the probe-side table scan, pruning entire Parquet row groups, Iceberg data files, or Hive partitions that contain zero matching keys.
+
+```sql
+-- Federated query joining Iceberg lakehouse facts with live PostgreSQL dimensions
+SET SESSION join_distribution_type = 'AUTOMATIC';
+SET SESSION enable_dynamic_filtering = true;
+
+SELECT
+  c.account_segment,
+  DATE_TRUNC('day', o.order_ts) AS order_day,
+  COUNT(*) AS orders_count,
+  SUM(o.total_amount) AS gross_usd
+FROM iceberg.prod_lake.fct_orders o
+JOIN postgres.crm_app.dim_customers c
+  ON o.customer_id = c.customer_id
+WHERE c.country_code = 'DE'
+  AND o.order_ts >= TIMESTAMP '2026-11-01 00:00:00'
+GROUP BY 1, 2;
+```
+
+```mermaid
+flowchart LR
+  Client["BI / SQL Client"] -->|"Submits ANSI SQL"| Coord["Trino Coordinator (Parser, CBO, Split Scheduler)"]
+  Coord -->|"Broadcasts Build Bounds (Dynamic Filtering)"| Iceberg["Iceberg / Delta Catalog (S3 / ADLS Parquet)"]
+  Coord -->|"Pushes Filter Predicates"| PG["PostgreSQL Catalog (Live CRM Dimensions)"]
+  Iceberg -->|"Pruned Splits"| Workers["Trino Worker Pool (Pipelined Pages / Exchange)"]
+  PG -->|"Filtered Build Rows"| Workers
+  Workers -->|"Streams Final Results or Spools on FTE"| Client
+```
+
+### 3. Join Distribution, Memory Pools, and Fault-Tolerant Execution
+
+- **`BROADCAST` vs. `PARTITIONED` Joins (`join_distribution_type`):** In a **Broadcast** join (`REPLICATE`), the entire build-side hash table is copied to every worker, eliminating probe-side network shuffles and enabling cross-node Dynamic Filtering. However, if a 12 GB build table broadcasts onto workers with `query.max-memory-per-node = 8GB`, workers immediately hit `EXCEEDED_LOCAL_MEMORY_LIMIT` OOM errors. In a **Partitioned** (`REPARTITION`) join, Trino hashes both probe and build sides by join keys across workers so memory divides by `worker_count`, at the cost of shuffling the probe side across the network.
+- **Memory Pools & Disk Spilling:** Trino bounds cluster memory with `query.max-memory` (total across workers) and `query.max-memory-per-node` (per-worker limit). Enabling `spill-enabled = true` writes overflowing hash-join and aggregation buffers to local NVMe spill paths instead of failing queries, trading 3x to 10x higher latency on heavy operators for survival under large memory spikes.
+- **Fault-Tolerant Execution (FTE):** For long-running multi-hour ETL pipelines where worker spot interruptions are likely, setting `retry-policy = TASK` enables **exchange spooling** onto S3/ADLS/GCS object storage (`exchange.base-directories`). Individual failed tasks retry cleanly from spooled intermediate data without restarting the whole query, making Trino behave reliably for batch ETL as well as interactive BI.
+
+```properties
+# etc/config.properties snippet for mixed BI + Fault-Tolerant batch ETL
+query.max-memory=200GB
+query.max-memory-per-node=16GB
+enable-dynamic-filtering=true
+spill-enabled=true
+spiller-spill-path=/mnt/nvme/trino-spill
+retry-policy=TASK
+```
+
+## Worked example
+
+First, run a selective analytical join in DuckDB over `nyc_yellow_taxi` (probe side) and `nyc_taxi_zones` (build side filtered to `borough = 'Manhattan'`). This mirrors how Trino collects matching `location_id` keys from the filtered build table and pushes dynamic bounds down to prune probe splits:
+
+```sql
+SELECT
+  z.zone AS pickup_zone,
+  z.service_zone,
+  COUNT(*) AS trip_count,
+  ROUND(AVG(t.trip_distance), 2) AS avg_miles,
+  ROUND(SUM(t.tip_amount), 2) AS total_tips_usd,
+  ROUND(SUM(t.total_amount), 2) AS total_revenue_usd
+FROM nyc_yellow_taxi t
+JOIN nyc_taxi_zones z
+  ON t.pu_location_id = z.location_id
+WHERE z.borough = 'Manhattan'
+  AND t.trip_distance > 0
+GROUP BY 1, 2
+ORDER BY total_revenue_usd DESC
+LIMIT 8;
+```
+
+DuckDB output:
+
+```text
+pickup_zone                  | service_zone | trip_count | avg_miles | total_tips_usd | total_revenue_usd
+-----------------------------+--------------+------------+-----------+----------------+------------------
+Midtown Center               | Yellow Zone  |       1766 |      2.19 |        5249.12 |          41005.07
+Times Sq/Theatre District    | Yellow Zone  |       1463 |      3.10 |        5000.38 |          40070.40
+Upper East Side South        | Yellow Zone  |       1930 |      1.76 |        5133.97 |          38541.20
+Upper East Side North        | Yellow Zone  |       1783 |      1.92 |        4800.05 |          36617.79
+Penn Station/Madison Sq West | Yellow Zone  |       1379 |      2.29 |        4329.93 |          33358.66
+Midtown East                 | Yellow Zone  |       1450 |      2.11 |        4276.73 |          32716.77
+Lincoln Square East          | Yellow Zone  |       1391 |      2.11 |        3943.66 |          29674.50
+Midtown North                | Yellow Zone  |       1173 |      2.45 |        3619.72 |          28119.17
+```
+
+Second, simulate Trino `BROADCAST` vs. `PARTITIONED` join memory per worker against `query.max-memory-per-node` and Dynamic Filtering split pruning across three build-table sizes in pure Python:
+
+```python
+def plan_trino_join(
+    build_gb: float,
+    workers: int,
+    max_mem_per_node_gb: float,
+    total_splits: int,
+    df_pruned_ratio: float,
+) -> list[dict[str, object]]:
+    plans = []
+    for strategy in ("BROADCAST", "PARTITIONED"):
+        mem_per_worker = build_gb if strategy == "BROADCAST" else build_gb / workers
+        fits_ram = mem_per_worker <= max_mem_per_node_gb
+        splits_scanned = (
+            round(total_splits * (1.0 - df_pruned_ratio))
+            if strategy == "BROADCAST"
+            else total_splits
+        )
+        plans.append({
+            "strategy": strategy,
+            "build_gb": build_gb,
+            "worker_mem_gb": round(mem_per_worker, 2),
+            "status": "OK" if fits_ram else "OOM_OR_SPILL",
+            "splits_scanned": splits_scanned,
+        })
+    return plans
+
+
+for size_gb in (0.5, 6.0, 24.0):
+    for row in plan_trino_join(
+        size_gb, workers=8, max_mem_per_node_gb=8.0, total_splits=2000, df_pruned_ratio=0.90
+    ):
+        print(row)
+```
+
+Python output:
+
+```text
+{'strategy': 'BROADCAST', 'build_gb': 0.5, 'worker_mem_gb': 0.5, 'status': 'OK', 'splits_scanned': 200}
+{'strategy': 'PARTITIONED', 'build_gb': 0.5, 'worker_mem_gb': 0.06, 'status': 'OK', 'splits_scanned': 2000}
+{'strategy': 'BROADCAST', 'build_gb': 6.0, 'worker_mem_gb': 6.0, 'status': 'OK', 'splits_scanned': 200}
+{'strategy': 'PARTITIONED', 'build_gb': 6.0, 'worker_mem_gb': 0.75, 'status': 'OK', 'splits_scanned': 2000}
+{'strategy': 'BROADCAST', 'build_gb': 24.0, 'worker_mem_gb': 24.0, 'status': 'OOM_OR_SPILL', 'splits_scanned': 200}
+{'strategy': 'PARTITIONED', 'build_gb': 24.0, 'worker_mem_gb': 3.0, 'status': 'OK', 'splits_scanned': 2000}
+```
+
+At `0.5 GB` and `6.0 GB`, `BROADCAST` fits cleanly inside `8.0 GB` per worker and prunes 90% of probe splits via Dynamic Filtering (`200` vs. `2,000` scanned). At `24.0 GB`, `BROADCAST` triggers `OOM_OR_SPILL` on every node, so Trino's cost-based optimizer must switch to `PARTITIONED` (`3.0 GB` per worker across 8 nodes).
+
+## Common mistakes
+
+- **Forcing `join_distribution_type = 'BROADCAST'` globally on clusters with stale table statistics:** Symptom: workers crash with `Query exceeded per-node user memory limit` whenever an under-estimated 30 GB table is broadcast to every node. Fix: keep `join_distribution_type = 'AUTOMATIC'`, run `ANALYZE` on Iceberg/Hive tables so CBO sees true row counts and byte sizes, and reserve broadcast hints for verified small dimensions.
+- **Putting the huge fact table on the right side of a `JOIN` with `join-reordering-strategy = NONE`:** Symptom: Trino hashes the multi-terabyte fact table instead of the tiny dimension table, immediately exhausting `query.max-memory-per-node`. Fix: enable cost-based join reordering (`AUTOMATIC`) and ensure table statistics exist so Trino builds the hash table on the smaller relation.
+- **Running massive federated joins against unindexed OLTP PostgreSQL tables without predicate pushdown:** Symptom: Trino pulls millions of live rows over JDBC, saturating the production OLTP primary database CPU. Fix: filter the OLTP table heavily on indexed columns (`WHERE updated_at >= ...`), route analytics queries to a read replica, or land high-volume tables into Iceberg before joining.
+- **Using default pipelined execution (`retry-policy = NONE`) on spot-instance ETL clusters:** Symptom: one spot preemption at minute 52 kills the entire 60-minute `INSERT INTO ... SELECT` job. Fix: configure `retry-policy = TASK` with an object-store exchange spooling directory for long ETL pipelines while keeping a separate low-latency `NONE` coordinator/cluster for sub-second BI queries.
+
+## Practice
+
+Put Trino join planning, worker memory budgeting, and disk spill sizing into practice:
+
+- <a href={withBase('/problems/py-74-trino-memory-spill-and-broadcast-planner/')}>Plan Trino Join Memory, Broadcast, and Disk Spill</a>: implement a planner that selects `BROADCAST` vs. `PARTITIONED`
+  execution against `query.max-memory-per-node` and disk spill thresholds.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="batch-trino-presto"
+  questions={[
+    {
+      id: 'q1-trino-dynamic-filtering',
+      prompt: 'How does Trino Dynamic Filtering accelerate a selective join between a 10 TB partitioned Iceberg table and a filtered 50 MB dimension table?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'It copies the entire 10 TB Iceberg table into coordinator JVM heap.',
+          explanation: 'The coordinator never loads table data into memory; it schedules splits across workers.',
+        },
+        {
+          label: 'B',
+          text: 'It extracts min/max bounds and matching key values from the build-side hash table at runtime and pushes them down to prune probe-side Iceberg splits and Parquet row groups.',
+          explanation: 'Runtime predicate pushdown skips non-matching partitions and files before workers read them from object storage.',
+        },
+        {
+          label: 'C',
+          text: 'It converts the PostgreSQL dimension table into an Iceberg table automatically.',
+          explanation: 'Trino reads connectors in place without rewriting source storage.',
+        },
+        {
+          label: 'D',
+          text: 'It disables memory limits on all worker nodes.',
+          explanation: 'Memory pool limits stay enforced on every query.',
+        },
+      ],
+    },
+    {
+      id: 'q2-trino-broadcast-oom',
+      prompt:
+        'Your 10-worker Trino cluster has query.max-memory-per-node = 12GB, and a query crashes with EXCEEDED_LOCAL_MEMORY_LIMIT during a BROADCAST join with an 18 GB build table. Why did it fail?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'A BROADCAST join replicates the full 18 GB build hash table onto every worker, exceeding the 12 GB per-node memory cap.',
+          explanation: 'Broadcast memory scales with total build size per node, whereas PARTITIONED splits the build table across all 10 workers (~1.8 GB each).',
+        },
+        {
+          label: 'B',
+          text: 'BROADCAST joins cannot read Parquet files larger than 10 GB.',
+          explanation: 'Probe-side file size does not cause build-side hash table replication OOMs.',
+        },
+        {
+          label: 'C',
+          text: 'The coordinator ran out of disk space for exchange spooling.',
+          explanation: 'EXCEEDED_LOCAL_MEMORY_LIMIT is a worker per-node RAM limit error.',
+        },
+        {
+          label: 'D',
+          text: 'Dynamic Filtering increased the build table size by 10x.',
+          explanation: 'Dynamic Filtering reduces probe-side I/O; it does not enlarge the build hash table.',
+        },
+      ],
+    },
+    {
+      id: 'q3-trino-pipelined-vs-spark',
+      prompt: 'Why does standard pipelined Trino deliver lower interactive query latency than classic stage-materializing Spark, and what is the tradeoff?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Trino runs on a single thread without network exchanges.',
+          explanation: 'Trino is a distributed MPP engine with multi-node exchanges.',
+        },
+        {
+          label: 'B',
+          text: 'Trino skips SQL parsing and authorization checks.',
+          explanation: 'The coordinator always parses, optimizes, and authorizes every query.',
+        },
+        {
+          label: 'C',
+          text: 'Trino stores all tables permanently inside worker RAM.',
+          explanation: 'Trino queries external storage catalogs on demand rather than acting as a permanent RAM database.',
+        },
+        {
+          label: 'D',
+          text: 'Trino launches all stages concurrently and streams pages through memory without writing intermediate stage shuffle files to disk, trading single-task fault recovery for low latency unless FTE is enabled.',
+          explanation: 'Streaming between stages avoids stage barrier materialization, though worker crashes fail the query without Fault-Tolerant Execution.',
+        },
+      ],
+    },
+    {
+      id: 'q4-trino-fte',
+      prompt: 'Which Trino setting enables individual task retries from object-storage exchange spooling during long batch ETL jobs on spot instances?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'join_distribution_type = BROADCAST',
+          explanation: 'Join distribution controls shuffle vs. replication, not fault recovery.',
+        },
+        {
+          label: 'B',
+          text: 'enable-dynamic-filtering = false',
+          explanation: 'Disabling dynamic filtering degrades selective join performance without adding fault tolerance.',
+        },
+        {
+          label: 'C',
+          text: 'retry-policy = TASK with configured exchange spooling storage.',
+          explanation: 'Task-level Fault-Tolerant Execution spools intermediate shuffle data to object storage so failed tasks replay independently.',
+        },
+        {
+          label: 'D',
+          text: 'query.max-memory-per-node = 1GB',
+          explanation: 'Lowering per-node memory increases OOM or spill frequency.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (Dynamic Filtering pushes build-side runtime bounds down to prune probe splits), 2-A (BROADCAST replicates the 18 GB
+    build table to every worker, exceeding 12 GB per node), 3-D (concurrent pipelined stages stream pages in memory for low latency at the cost of whole-query failure unless FTE is enabled), 4-C
+    (retry-policy = TASK spools exchange buffers to object storage for independent task retries).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Trino Documentation: Concepts and Architecture',
+      url: 'https://trino.io/docs/current/overview/concepts.html',
+      note: 'Coordinator, workers, connectors, catalogs, stages, tasks, and splits explained.',
+    },
+    {
+      title: 'Trino Documentation: Dynamic Filtering',
+      url: 'https://trino.io/docs/current/optimizer/dynamic-filtering.html',
+      note: 'How runtime join predicates prune splits and Parquet row groups across connectors.',
+    },
+    {
+      title: 'Trino Documentation: Fault-Tolerant Execution',
+      url: 'https://trino.io/docs/current/admin/fault-tolerant-execution.html',
+      note: 'Configuring TASK and QUERY retry policies with exchange spooling on cloud object storage.',
+    },
+  ]}
+/>

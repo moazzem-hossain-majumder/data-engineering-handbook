@@ -1,0 +1,351 @@
+---
+title: GCP Pub/Sub, Dataflow, and Apache Beam
+description: Process unbounded and bounded datasets through Apache Beam's unified model with event-time windowing and allowed lateness, buffered by Cloud Pub/Sub ordering and dead-letter topics and executed on Cloud Dataflow Streaming Engine into BigQuery's Storage Write API.
+track: production
+module: infrastructure-and-cloud
+moduleNumber: 15
+order: 13
+difficulty: advanced
+estimatedMinutes: 25
+prerequisites:
+  - networking-vpcs-and-private-endpoints
+tags:
+  - gcp
+  - apache-beam
+  - dataflow
+  - pubsub
+  - streaming
+lastReviewed: '2026-12-11'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Streaming architectures fail silently when out-of-order mobile telemetry, network retries, and duplicate deliveries corrupt hourly aggregations. Google Cloud handles ingestion and stateful stream compute across two tightly paired services: **Cloud Pub/Sub** as a globally distributed, horizontally scaling message bus, and **Cloud Dataflow** as the serverless execution engine for **Apache Beam** pipelines. Mastering Beam's event-time model, Pub/Sub delivery guarantees, and Dataflow's shuffle/storage offload prevents silent data loss, duplicate BigQuery rows, and runaway streaming worker bills.
+
+## Core idea
+
+### 1. Apache Beam Unified Batch and Streaming Model
+
+**Apache Beam** separates pipeline logic from execution engines so one codebase runs across **Dataflow**, **Apache Flink**, **Apache Spark**, or local **DirectRunner** (using Beam's `TestPipeline` and `TestStream` for deterministic unit tests and CI validation before deploying to cloud workers):
+
+- **Core abstractions:** A `Pipeline` chains transforms over immutable `PCollection` datasets, which can be **bounded** (batch files in GCS or BigQuery tables) or **unbounded** (continuous Pub/Sub or Kafka streams). Element-wise transforms run via `ParDo` (`DoFn` classes implementing `process()`), while aggregations use `CombinePerKey` instead of raw `GroupByKey` whenever possible so Beam performs **combiner lifting** (partial local aggregation on each worker before shuffling bytes across the network).
+- **Event-time windowing:** Processing time reflects when a worker reads a message; **event time** reflects when the sensor or user action actually occurred. Beam groups elements using `FixedWindows` (non-overlapping tumbling buckets such as hourly billing summaries), `SlidingWindows` (overlapping rolling windows such as 5-minute error rates computed every 30 seconds), or `Sessions` (per-key activity windows closed after a configurable inactivity gap, ideal for clickstream user journeys).
+- **Watermarks, `AllowedLateness`, and triggers:** A heuristic **watermark** estimates when all events up to timestamp $T$ have likely arrived. When the watermark passes a window's end, the default trigger emits results. Composite triggers such as `AfterWatermark(early=AfterProcessingTime(60), late=AfterCount(1))` emit speculative early panes every minute and immediate late panes whenever delayed events arrive. Setting `allowed_lateness` keeps window state open after the watermark passes so delayed mobile events still update results (via `ACCUMULATING` or `DISCARDING` pane modes) instead of being silently dropped; events arriving past `window_end + allowed_lateness` should be routed via a tagged side output to a dead-letter sink.
+
+### 2. Google Cloud Pub/Sub Architecture
+
+**Cloud Pub/Sub** decouples producers from downstream consumers with at-least-once delivery (and optional regional exactly-once delivery on pull subscriptions) with zero broker cluster management:
+
+- **Topics and subscriptions:** Producers publish messages to a topic; each downstream consumer group attaches its own **pull**, **streaming pull**, or **push** subscription. Pull subscriptions let high-throughput workers enforce client-side **flow control** (`max_outstanding_elements` and `max_outstanding_bytes`) to avoid out-of-memory crashes during traffic spikes, whereas push subscriptions deliver HTTP POST webhooks straight to Cloud Run or serverless endpoints. Unacknowledged messages are redelivered after the subscription **ack deadline** expires (default 10 seconds, dynamically extended up to 600 seconds by Dataflow workers while processing).
+- **Dead-letter topics (DLQs) and ordering keys:** Configure `dead_letter_policy` with `max_delivery_attempts` (5 to 100) so poison-pill JSON payloads move to a separate DLQ topic rather than blocking workers in infinite retry loops. Passing an `ordering_key` (such as `device_id`) ensures Pub/Sub delivers messages for that key in publish order within a single region, though an unacked message pauses subsequent messages for that key.
+- **Direct BigQuery and GCS subscriptions:** When zero custom transforms or windowing are needed, Pub/Sub can write Avro/JSON streams straight into BigQuery tables or Cloud Storage files (batched by time or byte thresholds) without paying for a Dataflow streaming cluster.
+
+### 3. Cloud Dataflow Managed Execution and BigQuery Sinks
+
+**Cloud Dataflow** compiles the portable Beam graph and manages autoscaling worker pools across Compute Engine VMs:
+
+- **Streaming Engine and Dataflow Shuffle:** Offload window state, timers, and key-group shuffles out of worker VM disks into Google's managed backend services. Offloading lowers worker memory pressure, eliminates persistent disk bottlenecks during rapid scale-in/scale-out, and lets Dataflow autoscale horizontally based on Pub/Sub backlog age and CPU utilization.
+- **Flex Templates:** Package Python or Java Beam pipelines as Docker images on Artifact Registry with a Cloud Storage template spec so Cloud Composer or CI/CD launches parameterized jobs reproducibly without local dependency drift or worker package build failures.
+- **BigQuery Storage Write API:** Configure `WriteToBigQuery(method='STORAGE_WRITE_API')` with `triggering_frequency` for exactly-once streaming inserts using deterministic stream offsets, avoiding the legacy streaming insert API's higher per-GB fee and best-effort deduplication window.
+
+```python
+import apache_beam as beam
+from apache_beam import window
+from apache_beam.options.pipeline_options import PipelineOptions, StandardOptions
+
+
+def run_stream(input_sub: str, output_table: str, dlq_topic: str) -> None:
+    options = PipelineOptions(streaming=True)
+    options.view_as(StandardOptions).streaming = True
+
+    with beam.Pipeline(options=options) as p:
+        events = p | "ReadPubSub" >> beam.io.ReadFromPubSub(subscription=input_sub)
+        windowed = (
+            events
+            | "ParseAndStamp" >> beam.ParDo(ParseEventWithTimestampFn()).with_outputs("dlq", main="valid")
+        )
+        _ = (
+            windowed.valid
+            | "HourlyFixed" >> beam.WindowInto(
+                window.FixedWindows(3600),
+                allowed_lateness=900,
+                accumulation_mode=beam.trigger.AccumulationMode.ACCUMULATING,
+            )
+            | "MaxMagPerRegion" >> beam.CombinePerKey(max)
+            | "WriteBQ" >> beam.io.WriteToBigQuery(output_table, method="STORAGE_WRITE_API")
+        )
+        _ = windowed.dlq | "WriteDLQ" >> beam.io.WriteToPubSub(topic=dlq_topic)
+```
+
+```mermaid
+flowchart LR
+  Producers["Producers (Ordering Key)"] -->|"Publish Events"| Topic["Cloud Pub/Sub Topic"]
+  Topic -->|"Pull Subscription + Ack"| Dataflow["Cloud Dataflow (Streaming Engine)"]
+  Topic -->|"After Max Attempts"| DLQ["Pub/Sub Dead-Letter Topic"]
+  Topic -->|"Zero-Code Raw Archive"| GCS["Cloud Storage Bronze"]
+  Dataflow -->|"Event-Time FixedWindows + AllowedLateness"| Agg["State & Timers Backend"]
+  Agg -->|"BigQuery Storage Write API (Exactly-Once)"| BQ["BigQuery Analytics Table"]
+```
+
+## Worked example
+
+First, inspect how event-time tumbling windows (`FixedWindows(3600)`) bucket seismic events in `usgs_earthquakes` using DuckDB SQL (`date_trunc('hour', occurred_at)`):
+
+```sql
+SELECT
+  date_trunc('hour', occurred_at) AS window_start,
+  COUNT(*) AS quake_count,
+  ROUND(MAX(magnitude), 2) AS max_magnitude,
+  ROUND(AVG(depth_km), 1) AS avg_depth_km
+FROM usgs_earthquakes
+WHERE occurred_at >= TIMESTAMP '2024-01-15 00:00:00'
+  AND occurred_at < TIMESTAMP '2024-01-15 12:00:00'
+GROUP BY 1
+ORDER BY 1 ASC
+LIMIT 8;
+```
+
+DuckDB output:
+
+```text
+window_start        | quake_count | max_magnitude | avg_depth_km
+--------------------+-------------+---------------+-------------
+2024-01-15 00:00:00 |           1 |          3.66 |         16.0
+2024-01-15 02:00:00 |           1 |          2.61 |          8.2
+2024-01-15 03:00:00 |           3 |          4.30 |         71.6
+2024-01-15 04:00:00 |           3 |          3.31 |         10.2
+2024-01-15 06:00:00 |           7 |          5.00 |         86.8
+2024-01-15 07:00:00 |           3 |          2.70 |         91.0
+2024-01-15 08:00:00 |           3 |          4.80 |        160.0
+2024-01-15 09:00:00 |           2 |          4.30 |        276.9
+```
+
+Second, simulate Apache Beam's event-time `FixedWindows`, conservative watermark progression, `allowed_lateness`, and late-event dead-letter routing in pure Python:
+
+```python
+from collections import defaultdict
+from datetime import datetime, timezone
+
+
+def route_beam_fixed_windows(
+    events: list[tuple[str, str, float]],
+    window_minutes: int = 60,
+    allowed_lateness_minutes: int = 15,
+) -> dict[str, object]:
+    """Simulate Beam FixedWindows, watermark progression, allowed lateness, and DLQ routing."""
+    window_sec = window_minutes * 60
+    lateness_sec = allowed_lateness_minutes * 60
+    max_event_ts = 0
+    buckets: dict[tuple[int, str], list[float]] = defaultdict(list)
+    late_accepted: list[str] = []
+    dlq_dropped: list[str] = []
+
+    for event_id, ts_iso, value in events:
+        ts = int(datetime.fromisoformat(ts_iso.replace("Z", "+00:00")).timestamp())
+        watermark = max(0, max_event_ts - 300)
+        win_start = (ts // window_sec) * window_sec
+        win_end = win_start + window_sec
+        max_event_ts = max(max_event_ts, ts)
+
+        if ts >= watermark:
+            buckets[(win_start, "on_time")].append(value)
+        elif watermark <= win_end + lateness_sec:
+            buckets[(win_start, "late_pane")].append(value)
+            late_accepted.append(event_id)
+        else:
+            dlq_dropped.append(event_id)
+
+    summary = {
+        datetime.fromtimestamp(win, tz=timezone.utc).strftime("%H:%M") + f" ({pane})": {
+            "count": len(vals),
+            "max_val": max(vals),
+        }
+        for (win, pane), vals in sorted(buckets.items())
+    }
+    return {"windows": summary, "late_accepted": late_accepted, "dlq_dropped": dlq_dropped}
+
+
+sample_events = [
+    ("eq-1", "2024-01-15T06:12:00Z", 4.1),
+    ("eq-2", "2024-01-15T06:45:00Z", 5.0),
+    ("eq-3", "2024-01-15T07:10:00Z", 3.4),
+    ("eq-4", "2024-01-15T06:58:00Z", 4.7),
+    ("eq-5", "2024-01-15T08:05:00Z", 4.8),
+    ("eq-6", "2024-01-15T06:15:00Z", 3.9),
+]
+print(route_beam_fixed_windows(sample_events))
+```
+
+Python output:
+
+```text
+{'windows': {'06:00 (late_pane)': {'count': 1, 'max_val': 4.7}, '06:00 (on_time)': {'count': 2, 'max_val': 5.0}, '07:00 (on_time)': {'count': 1, 'max_val': 3.4}, '08:00 (on_time)': {'count': 1, 'max_val': 4.8}}, 'late_accepted': ['eq-4'], 'dlq_dropped': ['eq-6']}
+```
+
+Notice how `eq-4` (`06:58:00Z`) arrives after `eq-3` pushed the watermark to `07:05:00Z`, yet still lands inside the `06:00` window's `07:15:00Z` allowed-lateness horizon (`07:00 + 15m`) and emits a refined `late_pane` update. Once `eq-5` (`08:05:00Z`) advances the watermark to `08:00:00Z`, `eq-6` (`06:15:00Z`) exceeds the lateness horizon and routes cleanly to `dlq_dropped` for offline inspection.
+
+## Common mistakes
+
+- **Omitting `allowed_lateness` or side-output DLQs on mobile/IoT streams:** Symptom: events arriving 10 minutes after the hourly watermark silently vanish without metric alerts. Fix: set explicit `allowed_lateness` matching expected network delay and tag expired elements to a dead-letter Pub/Sub topic or GCS bucket.
+- **Using Pub/Sub without a dead-letter topic or bounded `max_delivery_attempts`:** Symptom: one malformed JSON message causes infinite Dataflow worker retries, inflating Pub/Sub backlog age and compute billing. Fix: attach a DLQ policy (`max_delivery_attempts = 5`) and emit parse failures from `DoFn` via tagged outputs.
+- **Assigning high-cardinality or global ordering keys in Pub/Sub:** Symptom: one unacked message for a shared `ordering_key` stalls thousands of unrelated downstream events behind head-of-line blocking. Fix: use fine-grained entity keys (`device_id`) only where strict order is mandatory, or rely on Beam event-time sorting instead.
+- **Running `WriteToBigQuery` with legacy `STREAMING_INSERTS` instead of `STORAGE_WRITE_API`:** Symptom: duplicate rows appear after Dataflow worker restarts and streaming insert charges stay unnecessarily high. Fix: switch to `STORAGE_WRITE_API` for exactly-once semantics and lower ingestion cost.
+
+## Practice
+
+Apply Apache Beam event-time windowing and architect GCP streaming pipelines across these exercises:
+
+- <a href={withBase('/problems/py-77-apache-beam-event-time-window-aggregator/')}>Simulate Apache Beam Event-Time Windows and Allowed Lateness</a>: implement `FixedWindows`, watermark progression,
+  allowed lateness, and DLQ routing in Python.
+- <a href={withBase('/problems/sys-19-multi-cloud-aws-gcp-kubernetes-data-platform/')}>Architect a Multi-Cloud GCP and Kubernetes Data Platform</a>: integrate Pub/Sub, Dataflow Streaming Engine,
+  BigQuery Storage Write API, and VPC security controls.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="infra-gcp-beam-dataflow"
+  questions={[
+    {
+      id: 'q1-beam-allowed-lateness',
+      prompt: 'In Apache Beam, what happens to an event whose timestamp falls behind the watermark, yet within window_end + allowed_lateness?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'It is permanently dropped before entering any DoFn.',
+          explanation: 'Events are only dropped once the watermark exceeds window_end + allowed_lateness.',
+        },
+        {
+          label: 'B',
+          text: 'It updates the retained window state and triggers a late firing according to the configured accumulation mode.',
+          explanation: 'Allowed lateness keeps window state alive past the watermark so late-arriving records refine results.',
+        },
+        {
+          label: 'C',
+          text: 'Pub/Sub automatically moves it to the dead-letter topic.',
+          explanation: 'Pub/Sub DLQs handle unacknowledged delivery failures, not Beam event-time lateness.',
+        },
+        {
+          label: 'D',
+          text: 'Dataflow pauses the global watermark indefinitely.',
+          explanation: 'Watermarks continue advancing while late panes emit updates within the lateness horizon.',
+        },
+      ],
+    },
+    {
+      id: 'q2-streaming-engine',
+      prompt: 'Why is enabling Dataflow Streaming Engine recommended for stateful streaming pipelines?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'It offloads shuffle and window state from worker VM persistent disks to managed backend services, improving autoscaling and reducing worker CPU/memory overhead.',
+          explanation: 'Decoupling state from worker VMs prevents disk bottlenecks during scale-in and scale-out.',
+        },
+        {
+          label: 'B',
+          text: 'It converts Java pipelines into SQL stored procedures.',
+          explanation: 'Streaming Engine executes the compiled Apache Beam graph without rewriting logic into SQL.',
+        },
+        {
+          label: 'C',
+          text: 'It eliminates the need for Pub/Sub acknowledgments.',
+          explanation: 'Dataflow still acks Pub/Sub messages only after checkpointing downstream state.',
+        },
+        {
+          label: 'D',
+          text: 'It forces all jobs to run on DirectRunner.',
+          explanation: 'DirectRunner is for local testing; Streaming Engine runs on managed Cloud Dataflow.',
+        },
+      ],
+    },
+    {
+      id: 'q3-pubsub-direct-sub',
+      prompt: 'When should a team choose a Pub/Sub BigQuery or Cloud Storage subscription instead of a Dataflow pipeline?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'When computing 1-hour sliding windows with complex sessionization.',
+          explanation: 'Stateful event-time windowing and sessionization require Apache Beam on Dataflow.',
+        },
+        {
+          label: 'B',
+          text: 'When joining two real-time Kafka streams in memory.',
+          explanation: 'Stream-to-stream joins require a stateful engine like Dataflow or Flink.',
+        },
+        {
+          label: 'C',
+          text: 'When landing raw events straight into BigQuery or GCS with zero custom transformations or window aggregations.',
+          explanation: 'Direct subscriptions eliminate Dataflow worker management and cost for pure pass-through ingestion.',
+        },
+        {
+          label: 'D',
+          text: 'When running PySpark MLlib training jobs.',
+          explanation: 'Spark workloads belong on Dataproc or Dataproc Serverless.',
+        },
+      ],
+    },
+    {
+      id: 'q4-bq-write-api',
+      prompt: 'What key guarantee does BigQuery Storage Write API provide to Cloud Dataflow sinks compared to legacy streaming inserts?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Automatic schema deletion on every batch.',
+          explanation: 'Storage Write API appends/streams typed rows; it does not delete schemas.',
+        },
+        {
+          label: 'B',
+          text: 'Disabling partitioning on destination tables.',
+          explanation: 'Storage Write API writes directly into partitioned and clustered Capacitor storage.',
+        },
+        {
+          label: 'C',
+          text: 'Bypassing IAM permissions on BigQuery datasets.',
+          explanation: 'Dataflow worker service accounts still require explicit BigQuery write IAM roles.',
+        },
+        {
+          label: 'D',
+          text: 'Exactly-once write semantics using deterministic stream offsets alongside lower per-GB ingestion pricing.',
+          explanation: 'Storage Write API eliminates duplicate rows during worker retries and lowers streaming ingestion costs.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (allowed lateness keeps window state open for late panes), 2-A (Streaming Engine offloads state and shuffle from
+    worker disks), 3-C (direct Pub/Sub subscriptions fit zero-transform raw ingestion), 4-D (Storage Write API provides exactly-once streaming writes at lower cost).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Apache Beam Programming Guide: Windowing and Watermarks',
+      url: 'https://beam.apache.org/documentation/programming-guide/#windowing',
+      note: 'Official reference covering FixedWindows, SlidingWindows, Sessions, triggers, and allowed lateness.',
+    },
+    {
+      title: 'Google Cloud Dataflow: Streaming Engine Overview',
+      url: 'https://cloud.google.com/dataflow/docs/streaming-engine',
+      note: 'How Dataflow offloads state and shuffle from worker VMs for predictable autoscaling.',
+    },
+    {
+      title: 'Google Cloud Pub/Sub: Dead-Letter Topics and Ordering Keys',
+      url: 'https://cloud.google.com/pubsub/docs/dead-letter-topics',
+      note: 'Configuring max delivery attempts, dead-letter forwarding, and pull subscription acknowledgment deadlines.',
+    },
+  ]}
+/>

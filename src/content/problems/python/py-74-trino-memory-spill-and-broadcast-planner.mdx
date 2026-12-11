@@ -1,0 +1,149 @@
+---
+id: py-74-trino-memory-spill-and-broadcast-planner
+title: Trino Join Strategy and Memory Spill Planner
+type: python
+difficulty: intermediate
+module: batch-processing
+tags:
+  - trino
+  - query-planning
+  - broadcast-join
+  - memory-spill
+  - distributed-sql
+prompt: Implement plan_trino_join(left_mb, right_mb, worker_count, worker_memory_mb, broadcast_limit_mb=100.0) to select BROADCAST vs PARTITIONED join execution, compute per-worker hash table memory and network shuffle volume, and determine IN_MEMORY vs SPILL_TO_DISK against the 70% worker memory threshold.
+starterCode: |
+  def plan_trino_join(
+      left_mb: float,
+      right_mb: float,
+      worker_count: int,
+      worker_memory_mb: float,
+      broadcast_limit_mb: float = 100.0,
+  ) -> dict[str, object]:
+      raise NotImplementedError
+hints:
+  - Validate worker_count >= 1, left_mb >= 0, right_mb >= 0, worker_memory_mb > 0, and broadcast_limit_mb >= 0, raising ValueError on invalid inputs.
+  - Set build_side_mb = min(left_mb, right_mb) and probe_side_mb = max(left_mb, right_mb). Compare build_side_mb <= broadcast_limit_mb to pick BROADCAST or PARTITIONED.
+  - For BROADCAST, per_worker_hash_mb = round(build_side_mb, 2) and shuffle_network_mb = round(build_side_mb * worker_count, 2). For PARTITIONED, per_worker_hash_mb = round(build_side_mb / worker_count, 2) and shuffle_network_mb = round(left_mb + right_mb, 2).
+solution: |
+  def plan_trino_join(
+      left_mb: float,
+      right_mb: float,
+      worker_count: int,
+      worker_memory_mb: float,
+      broadcast_limit_mb: float = 100.0,
+  ) -> dict[str, object]:
+      if (
+          worker_count < 1
+          or left_mb < 0
+          or right_mb < 0
+          or worker_memory_mb <= 0
+          or broadcast_limit_mb < 0
+      ):
+          raise ValueError("Invalid Trino join planning parameters")
+
+      build_side_mb = float(min(left_mb, right_mb))
+      probe_side_mb = float(max(left_mb, right_mb))
+
+      if build_side_mb <= broadcast_limit_mb:
+          strategy = "BROADCAST"
+          per_worker_hash_mb = round(build_side_mb, 2)
+          shuffle_network_mb = round(build_side_mb * worker_count, 2)
+      else:
+          strategy = "PARTITIONED"
+          per_worker_hash_mb = round(build_side_mb / worker_count, 2)
+          shuffle_network_mb = round(left_mb + right_mb, 2)
+
+      memory_action = (
+          "IN_MEMORY"
+          if per_worker_hash_mb <= worker_memory_mb * 0.7
+          else "SPILL_TO_DISK"
+      )
+
+      return {
+          "strategy": strategy,
+          "build_side_mb": round(build_side_mb, 2),
+          "probe_side_mb": round(probe_side_mb, 2),
+          "per_worker_hash_mb": per_worker_hash_mb,
+          "shuffle_network_mb": shuffle_network_mb,
+          "memory_action": memory_action,
+      }
+tests: |
+  def test_broadcast_join_in_memory():
+      res = plan_trino_join(
+          left_mb=5000.0,
+          right_mb=40.0,
+          worker_count=8,
+          worker_memory_mb=1024.0,
+          broadcast_limit_mb=100.0,
+      )
+      assert res == {
+          "strategy": "BROADCAST",
+          "build_side_mb": 40.0,
+          "probe_side_mb": 5000.0,
+          "per_worker_hash_mb": 40.0,
+          "shuffle_network_mb": 320.0,
+          "memory_action": "IN_MEMORY",
+      }
+
+
+  def test_partitioned_join_spills_to_disk():
+      res = plan_trino_join(
+          left_mb=800.0,
+          right_mb=3200.0,
+          worker_count=4,
+          worker_memory_mb=250.0,
+          broadcast_limit_mb=100.0,
+      )
+      assert res == {
+          "strategy": "PARTITIONED",
+          "build_side_mb": 800.0,
+          "probe_side_mb": 3200.0,
+          "per_worker_hash_mb": 200.0,
+          "shuffle_network_mb": 4000.0,
+          "memory_action": "SPILL_TO_DISK",
+      }
+
+
+  def test_boundary_broadcast_and_threshold():
+      res = plan_trino_join(
+          left_mb=100.0,
+          right_mb=200.0,
+          worker_count=1,
+          worker_memory_mb=142.86,
+          broadcast_limit_mb=100.0,
+      )
+      assert res["strategy"] == "BROADCAST"
+      assert res["memory_action"] == "IN_MEMORY"
+
+
+  def test_invalid_inputs_raise_value_error():
+      for kwargs in [
+          {"left_mb": -1.0, "right_mb": 10.0, "worker_count": 2, "worker_memory_mb": 100.0},
+          {"left_mb": 10.0, "right_mb": -5.0, "worker_count": 2, "worker_memory_mb": 100.0},
+          {"left_mb": 10.0, "right_mb": 10.0, "worker_count": 0, "worker_memory_mb": 100.0},
+          {"left_mb": 10.0, "right_mb": 10.0, "worker_count": 2, "worker_memory_mb": 0.0},
+      ]:
+          try:
+              plan_trino_join(**kwargs)
+              assert False, f"Expected ValueError for {kwargs}"
+          except ValueError:
+              pass
+explanation: Broadcast joins avoid reshuffling the large probe table by replicating the smaller build table to every worker, whereas partitioned joins split both sides across workers to keep per-node hash tables below the spill threshold.
+---
+
+Implement `plan_trino_join(left_mb, right_mb, worker_count, worker_memory_mb, broadcast_limit_mb=100.0)` to model Trino's cost-based join distribution and spill behavior.
+
+Rules:
+
+- Raise `ValueError` if `worker_count < 1`, `left_mb < 0`, `right_mb < 0`, `worker_memory_mb <= 0`, or `broadcast_limit_mb < 0`.
+- Set `build_side_mb = min(left_mb, right_mb)` and `probe_side_mb = max(left_mb, right_mb)`.
+- If `build_side_mb <= broadcast_limit_mb`:
+  - `strategy = "BROADCAST"`
+  - `per_worker_hash_mb = round(build_side_mb, 2)`
+  - `shuffle_network_mb = round(build_side_mb * worker_count, 2)`
+- Otherwise:
+  - `strategy = "PARTITIONED"`
+  - `per_worker_hash_mb = round(build_side_mb / worker_count, 2)`
+  - `shuffle_network_mb = round(left_mb + right_mb, 2)`
+- Set `memory_action = "IN_MEMORY"` when `per_worker_hash_mb <= worker_memory_mb * 0.7`, else `"SPILL_TO_DISK"`.
+- Return a dictionary containing `strategy`, `build_side_mb`, `probe_side_mb`, `per_worker_hash_mb`, `shuffle_network_mb`, and `memory_action`.

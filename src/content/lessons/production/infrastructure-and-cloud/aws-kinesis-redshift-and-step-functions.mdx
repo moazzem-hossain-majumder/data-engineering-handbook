@@ -1,0 +1,348 @@
+---
+title: AWS Kinesis, Redshift, and Step Functions
+description: Size Kinesis Data Streams and Firehose Parquet delivery, tune Redshift RA3 DISTKEY/SORTKEY tables and Serverless RPUs, and choose between AWS Step Functions and MWAA.
+track: production
+module: infrastructure-and-cloud
+moduleNumber: 15
+order: 9
+difficulty: intermediate
+estimatedMinutes: 25
+prerequisites:
+  - aws-glue-emr-athena-and-lake-formation
+tags:
+  - aws
+  - kinesis
+  - redshift
+  - step-functions
+  - mwaa
+lastReviewed: '2026-12-11'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Batch lakehouse pipelines alone cannot satisfy sub-minute operational feeds or low-latency BI concurrency across hundreds of analysts. On AWS, **Amazon Kinesis** ingests real-time event streams, **Amazon Redshift** serves high-concurrency columnar warehouse SQL, and **AWS Step Functions** or **Amazon MWAA** orchestrates multi-step pipelines reliably. Mis-sizing a single layer quickly causes production pain: choosing a low-cardinality Kinesis partition key triggers `ProvisionedThroughputExceededException` on a single hot shard, picking a skewed Redshift `DISTKEY` leaves 15 compute slices idle waiting on 1 overloaded slice, and running lightweight event-driven Glue steps inside an always-on MWAA Airflow environment wastes hundreds of dollars per month.
+
+## Core idea
+
+### 1. Amazon Kinesis Data Streams & Data Firehose
+
+AWS splits streaming ingestion into two complementary services:
+
+- **Kinesis Data Streams (KDS):** Ordered, replayable shard logs (`24h` to `365d` retention). Each **Provisioned shard** accepts up to **`1 MB/s` or `1,000 records/s` ingress** and serves **`2 MB/s` shared egress** across standard polling consumers. When three or more independent consumer apps read concurrently without starving each other, enable **Enhanced Fan-Out (EFO)** for a dedicated `2 MB/s` HTTP/2 push pipe per consumer per shard. **On-Demand mode** autoscales shards dynamically for unpredictable traffic spikes up to `200 MB/s+` without manual resharding (`SplitShard`/`MergeShards`), while **hot-shard mitigation** hashes high-volume keys (`customer_id + '_' + random_bucket`) so traffic spreads evenly across shards.
+- **Amazon Data Firehose:** Fully serverless delivery stream requiring zero shard administration (`60s` to `900s` or `64 MB` to `128 MB` buffering) that converts incoming JSON records directly into **Apache Parquet** or **Apache Iceberg** in S3 via Glue Catalog schemas, optionally writing date or tenant prefixes automatically with Dynamic Partitioning.
+
+### 2. Amazon Redshift Internals: RA3, Distribution, Sort Keys, and Serverless
+
+Modern **Amazon Redshift** runs on **RA3 nodes** with **Redshift Managed Storage**, separating local high-speed SSD cache/compute nodes from durable **S3-backed storage** so storage scales independently of compute:
+
+- **Data Distribution (`DISTSTYLE`):**
+  - `DISTSTYLE KEY`: hashes rows onto compute slices by one column (`customer_id`). Co-locating two large joined tables on the same `DISTKEY` eliminates network shuffle; picking a skewed key (for example, `country` where one country holds 60% of rows) causes severe slice skew.
+  - `DISTSTYLE ALL`: copies small dimension tables (`< 5` million rows) to every node for zero-shuffle joins.
+  - `DISTSTYLE EVEN` / `AUTO`: distributes rows round-robin (or starts small tables as `ALL` and switches to `EVEN`/`KEY` automatically as they grow).
+- **Sort Keys (`SORTKEY`):** **Compound sort keys** (`SORTKEY (order_date, customer_id)`) accelerate range scans and prefix filters using Redshift block-level **Zone Maps** (`min`/`max` per 1 MB block); **Interleaved sort keys** give equal weight to multiple independent filter columns at higher `VACUUM REINDEX` maintenance cost.
+- **Ingestion & Maintenance:** Load bulk data in parallel across all slices using `COPY ... FROM 's3://...' FORMAT AS PARQUET` (never row-by-row `INSERT`), run `VACUUM` to reclaim deleted tuple space and restore sort order after large updates, and run `ANALYZE` so the query planner holds accurate column histograms for join ordering (automated largely by Auto Vacuum and Auto Analyze on RA3). Query cold S3 Parquet tables directly via **Redshift Spectrum**, or run **Redshift Serverless** billed per **RPU-hour** (`$0.36/RPU-hour`, 60-second minimum per wake-up) for intermittent BI schedules.
+
+```sql
+CREATE TABLE analytics.fact_orders (
+  order_id        BIGINT NOT NULL,
+  customer_id     BIGINT NOT NULL,
+  billing_country VARCHAR(64) NOT NULL,
+  invoice_at      TIMESTAMP NOT NULL,
+  total_usd       DECIMAL(12, 2) NOT NULL
+)
+DISTSTYLE KEY
+DISTKEY (customer_id)
+COMPOUND SORTKEY (invoice_at, customer_id);
+```
+
+### 3. Orchestration: AWS Step Functions vs Amazon MWAA
+
+- **AWS Step Functions:** Serverless state machines defined in JSON (**Amazon States Language, ASL**) with native AWS SDK integrations (`Glue StartJobRun.sync`, `EMR Serverless`, `Lambda`, `SNS`), built-in exponential `Retry`/`Catch` blocks, and pay-per-state-transition pricing (Standard) or high-volume sub-second pricing (Express). Ideal for event-driven AWS-native pipelines triggered by EventBridge/S3 uploads.
+- **Amazon MWAA (Managed Workflows for Apache Airflow):** Managed Airflow environments billed continuously per environment size (`mw1.small/medium/large`) plus autoscaling Celery/Fargate workers. Choose MWAA when teams rely on Python DAG authoring, rich non-AWS operator ecosystems (dbt, Snowflake, Postgres), custom sensors, and cross-DAG backfills.
+
+```json
+{
+  "StartAt": "RunSilverGlueJob",
+  "States": {
+    "RunSilverGlueJob": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::glue:startJobRun.sync",
+      "Parameters": { "JobName": "compact-orders-silver" },
+      "Retry": [{ "ErrorEquals": ["States.TaskFailed"], "IntervalSeconds": 30, "MaxAttempts": 2, "BackoffRate": 2.0 }],
+      "Next": "LoadRedshiftCopy"
+    },
+    "LoadRedshiftCopy": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::redshift-data:executeStatement.sync",
+      "Parameters": {
+        "WorkgroupName": "bi-serverless",
+        "Database": "analytics",
+        "Sql": "COPY analytics.fact_orders FROM 's3://acme-lake-silver/orders/' IAM_ROLE DEFAULT FORMAT AS PARQUET;"
+      },
+      "End": true
+    }
+  }
+}
+```
+
+```mermaid
+flowchart LR
+  App["App & IoT Producers"] -->|"1 MB/s or 1000 rec/s per Shard"| KDS["Kinesis Data Streams (Shared 2 MB/s or EFO)"]
+  KDS -->|"Zero-Code Buffer + Parquet Convert"| FH["Amazon Data Firehose"]
+  FH -->|"Parquet Files"| S3["Amazon S3 Silver"]
+  SFN["AWS Step Functions (ASL State Machine)"] -->|"StartJobRun.sync / Redshift Data API"| RS["Redshift RA3 / Serverless (DISTKEY + SORTKEY)"]
+  S3 -->|"Parallel COPY / Redshift Spectrum"| RS
+```
+
+## Worked example
+
+First, inspect `retail_orders` in DuckDB to measure `billing_country` skew before choosing a Redshift `DISTKEY`:
+
+```sql
+SELECT
+  billing_country,
+  COUNT(*) AS order_count,
+  ROUND(100.0 * COUNT(*) / SUM(COUNT(*)) OVER (), 2) AS pct_of_orders,
+  ROUND(SUM(total), 2) AS country_revenue
+FROM retail_orders
+GROUP BY billing_country
+ORDER BY order_count DESC, billing_country
+LIMIT 8;
+```
+
+DuckDB output:
+
+```text
+billing_country | order_count | pct_of_orders | country_revenue
+----------------+-------------+---------------+----------------
+USA             |          91 |         22.09 |          523.06
+Canada          |          56 |         13.59 |          303.96
+Brazil          |          35 |          8.50 |          190.10
+France          |          35 |          8.50 |          195.10
+Germany         |          28 |          6.80 |          156.48
+United Kingdom  |          21 |          5.10 |          112.86
+Czech Republic  |          14 |          3.40 |           90.24
+Portugal        |          14 |          3.40 |           77.24
+```
+
+With only `24` distinct countries and `USA` alone holding `22.09%` of all orders (`35.68%` across just the top two countries), setting `DISTKEY (billing_country)` creates heavy slice skew and limits parallelism; choose `DISTKEY (customer_id)` (high cardinality, co-located with `retail_customers`) or `DISTSTYLE AUTO` instead!
+
+Second, run a pure-Python sizing calculator for Kinesis Data Streams shards, Enhanced Fan-Out triggers, Firehose Parquet conversion cost, and Redshift Serverless RPU-hour monthly spend:
+
+```python
+import math
+
+
+def estimate_streaming_and_redshift_cost(
+    peak_records_per_sec: int,
+    avg_record_kb: float,
+    consumer_apps: int,
+    daily_ingest_gb: float,
+    redshift_rpus: int,
+    active_hours_per_day: float,
+) -> dict[str, float | int | bool]:
+    ingress_mb_s = (peak_records_per_sec * avg_record_kb) / 1024.0
+    shards_by_mb = math.ceil(ingress_mb_s / 1.0)
+    shards_by_rec = math.ceil(peak_records_per_sec / 1000.0)
+    shards_needed = max(shards_by_mb, shards_by_rec)
+    shared_egress_mb_s = shards_needed * 2.0
+    required_egress_mb_s = ingress_mb_s * consumer_apps
+    needs_enhanced_fanout = required_egress_mb_s > shared_egress_mb_s
+
+    monthly_gb = daily_ingest_gb * 30.0
+    firehose_ingest_usd = monthly_gb * 0.029
+    firehose_parquet_conv_usd = monthly_gb * 0.018
+    redshift_monthly_usd = redshift_rpus * active_hours_per_day * 30.0 * 0.36
+    return {
+        "ingress_mb_s": round(ingress_mb_s, 2),
+        "shards_needed": shards_needed,
+        "needs_enhanced_fanout": needs_enhanced_fanout,
+        "firehose_monthly_usd": round(firehose_ingest_usd + firehose_parquet_conv_usd, 2),
+        "redshift_serverless_monthly_usd": round(redshift_monthly_usd, 2),
+    }
+
+
+estimate = estimate_streaming_and_redshift_cost(
+    peak_records_per_sec=4500,
+    avg_record_kb=1.5,
+    consumer_apps=4,
+    daily_ingest_gb=180.0,
+    redshift_rpus=32,
+    active_hours_per_day=3.5,
+)
+print("Monthly streaming + Redshift Serverless estimate:", estimate)
+```
+
+Python output:
+
+```text
+Monthly streaming + Redshift Serverless estimate: {'ingress_mb_s': 6.59, 'shards_needed': 7, 'needs_enhanced_fanout': True, 'firehose_monthly_usd': 253.8, 'redshift_serverless_monthly_usd': 1209.6}
+```
+
+At `6.59 MB/s` across `4` independent consumer apps, aggregate read demand (`26.36 MB/s`) exceeds the `14 MB/s` shared egress pool across `7` shards (`7 * 2 MB/s`), flagging the exact threshold where Enhanced Fan-Out prevents consumer throttling. Meanwhile, Redshift Serverless bills `$1,209.60/month` at `32 RPUs` for `3.5` active hours daily, assuming continuous query bursts rather than short 10-second pings triggering repeated 60-second minimum wake-up charges.
+
+## Common mistakes
+
+- **Using a low-cardinality or skewed Kinesis partition key (such as `'default'` or `country`):** Symptom: overall stream utilization sits at 15%, yet `PutRecord` calls fail with `ProvisionedThroughputExceededException` because one hot shard receives over `1 MB/s` or `1,000 records/s`! Fix: use high-cardinality IDs (`device_id`, `uuid`) or salt hot keys with a bounded suffix before hashing.
+- **Attaching 5 independent consumer microservices to one Provisioned Kinesis stream without Enhanced Fan-Out:** Symptom: consumers hit `ReadProvisionedThroughputExceeded` and lag behind real time as they compete for the single `2 MB/s` per-shard egress cap. Fix: enable Enhanced Fan-Out for multi-consumer streams or fan out downstream via EventBridge/Firehose.
+- **Choosing a skewed Redshift `DISTKEY` (such as `status`, `country`, or `NULL`-heavy columns):** Symptom: one compute node hits 100% disk and CPU during joins while sibling nodes sit idle! Fix: pick a high-cardinality, uniformly distributed join key (`customer_id`), or let `DISTSTYLE AUTO` manage small and medium tables.
+- **Using single-row `INSERT` statements into Redshift or polling Glue jobs in Step Functions with tight `Lambda` loops:** Symptom: Redshift commits crawl at tiny throughput and Lambda polling wastes invocations. Fix: batch loads via S3 `COPY` and use Step Functions `.sync` service integrations (`glue:startJobRun.sync`) that pause cleanly at zero polling cost until completion.
+
+## Practice
+
+Size Kinesis shards alongside Athena Parquet scan savings and design a resilient cloud platform across these problems:
+
+- <a href={withBase('/problems/py-76-aws-kinesis-shard-and-athena-cost-estimator/')}>Estimate AWS Kinesis Shards and Athena Scan Costs</a>: implement shard ingress/egress sizing, Enhanced Fan-Out
+  checks, and Athena cost formulas in Python.
+- <a href={withBase('/problems/sys-19-multi-cloud-aws-gcp-kubernetes-data-platform/')}>Architect a Multi-Cloud Kubernetes Data Platform</a>: compare managed cloud streaming, warehouse compute, and
+  orchestration patterns across AWS and GCP.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="infra-aws-kinesis-redshift"
+  questions={[
+    {
+      id: 'q1-kinesis-hot-shard',
+      prompt: 'A 10-shard Kinesis Data Stream receives 3 MB/s total yet throws ProvisionedThroughputExceededException. What is the most likely cause?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Kinesis shards only accept 100 KB/s each.',
+          explanation: 'Each shard accepts up to 1 MB/s or 1,000 records/s.',
+        },
+        {
+          label: 'B',
+          text: 'A skewed PartitionKey routes more than 1 MB/s or 1,000 records/s onto a single hot shard while other shards sit nearly empty.',
+          explanation: 'Throughput quotas apply per individual shard, not averaged across the whole stream.',
+        },
+        {
+          label: 'C',
+          text: 'Firehose deleted the shards automatically.',
+          explanation: 'Firehose consumes from streams without deleting provisioned shards.',
+        },
+        {
+          label: 'D',
+          text: 'Enhanced Fan-Out blocks producer PutRecord calls.',
+          explanation: 'Enhanced Fan-Out governs consumer egress, not producer ingress.',
+        },
+      ],
+    },
+    {
+      id: 'q2-redshift-distkey',
+      prompt: 'When joining two multi-billion-row Redshift tables on customer_id, which distribution style avoids cross-node network shuffle without creating slice skew?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'DISTSTYLE ALL on both billion-row tables.',
+          explanation: 'Copying multi-billion-row tables to every node wastes massive storage and slows writes dramatically.',
+        },
+        {
+          label: 'B',
+          text: 'DISTSTYLE KEY on billing_country where one country accounts for 55% of rows.',
+          explanation: 'Skewed distribution keys overload a single node and bottleneck parallel queries.',
+        },
+        {
+          label: 'C',
+          text: 'DISTSTYLE KEY (customer_id) on both tables when customer_id has high cardinality and uniform distribution.',
+          explanation: 'Matching rows land on the exact same compute slice, allowing local co-located joins with zero network broadcast.',
+        },
+        {
+          label: 'D',
+          text: 'Disabling SORTKEY on both tables.',
+          explanation: 'SORTKEY controls intra-slice block ordering and Zone Map pruning, not cross-node row placement.',
+        },
+      ],
+    },
+    {
+      id: 'q3-step-functions-vs-mwaa',
+      prompt: 'When should a team prefer AWS Step Functions over Amazon MWAA?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'For event-driven AWS-native workflows calling Glue, EMR Serverless, Lambda, and Redshift Data API with zero always-on orchestrator servers.',
+          explanation: 'Step Functions scales to zero between triggers and uses native .sync SDK integrations without paying 24/7 MWAA environment fees.',
+        },
+        {
+          label: 'B',
+          text: 'When engineers require custom Python Airflow operators and complex calendar backfill UIs across 200 multi-cloud DAGs.',
+          explanation: 'Rich Python Airflow ecosystems and cross-cloud DAG schedules strongly favor MWAA.',
+        },
+        {
+          label: 'C',
+          text: 'To replace S3 storage buckets with JSON state history.',
+          explanation: 'Step Functions tracks workflow state payloads (max 256 KB), never bulk lakehouse datasets.',
+        },
+        {
+          label: 'D',
+          text: 'To stream 50,000 Kafka events per second.',
+          explanation: 'Step Functions is an orchestrator, not a streaming event broker.',
+        },
+      ],
+    },
+    {
+      id: 'q4-redshift-copy-vs-insert',
+      prompt: 'What is the recommended way to load 100 GB of Parquet files from S3 into Amazon Redshift?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Execute 50 million single-row INSERT statements from a Python loop.',
+          explanation: 'Single-row INSERTs hammer the leader node and create extreme commit overhead.',
+        },
+        {
+          label: 'B',
+          text: 'Load raw CSVs through Step Functions state payloads.',
+          explanation: 'State payloads cap at 256 KB and cannot carry bulk tables.',
+        },
+        {
+          label: 'C',
+          text: 'Convert Parquet back to XML before uploading.',
+          explanation: 'Redshift reads columnar Parquet natively at high speed.',
+        },
+        {
+          label: 'D',
+          text: 'Issue a parallel COPY command from S3 Parquet prefixes so every compute slice ingests files concurrently.',
+          explanation: 'COPY parallelizes S3 reads directly across all compute nodes and slices.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (skewed PartitionKey saturates one shard at 1 MB/s or 1,000 rec/s), 2-C (matching high-cardinality DISTKEY
+    co-locates joins locally), 3-A (Step Functions fits event-driven AWS-native pipelines with zero idle servers), 4-D (parallel S3 COPY distributes ingestion across all Redshift slices).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Amazon Kinesis Data Streams Developer Guide: Key Concepts & Shards',
+      url: 'https://docs.aws.amazon.com/streams/latest/dev/key-concepts.html',
+      note: 'Shard ingress/egress limits, partition keys, Enhanced Fan-Out, and On-Demand capacity mode.',
+    },
+    {
+      title: 'Amazon Redshift Database Developer Guide: Distribution Styles & Sort Keys',
+      url: 'https://docs.aws.amazon.com/redshift/latest/dg/c_best-practices-best-dist-key.html',
+      note: 'Choosing DISTSTYLE KEY/ALL/AUTO, avoiding skew, and optimizing parallel S3 COPY loads.',
+    },
+    {
+      title: 'AWS Step Functions Developer Guide: Service Integrations',
+      url: 'https://docs.aws.amazon.com/step-functions/latest/dg/welcome.html',
+      note: 'Orchestrating Glue, EMR, and Redshift Data API tasks declaratively with .sync callbacks and Retry policies.',
+    },
+  ]}
+/>

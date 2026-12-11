@@ -1,0 +1,139 @@
+---
+id: py-75-k8s-spark-executor-resource-calculator
+title: Kubernetes Spark Executor Pod Resource Calculator
+type: python
+difficulty: intermediate
+module: infrastructure-and-cloud
+tags:
+  - kubernetes
+  - spark
+  - resource-sizing
+  - executor-memory
+  - finops
+prompt: Implement size_spark_k8s_pod(executor_heap_gb, executor_cores, node_allocatable_gb=64.0, node_allocatable_cores=16, overhead_ratio=0.10, min_overhead_gb=0.384) to calculate Spark on Kubernetes executor memory overhead, total pod memory limit, max pods per node by CPU and memory, and node memory utilization percentage.
+starterCode: |
+  def size_spark_k8s_pod(
+      executor_heap_gb: float,
+      executor_cores: int,
+      node_allocatable_gb: float = 64.0,
+      node_allocatable_cores: int = 16,
+      overhead_ratio: float = 0.10,
+      min_overhead_gb: float = 0.384,
+  ) -> dict[str, object]:
+      raise NotImplementedError
+hints:
+  - Validate that all numeric arguments are strictly positive (> 0), raising ValueError otherwise.
+  - Compute memory_overhead_gb = round(max(min_overhead_gb, executor_heap_gb * overhead_ratio), 3) and pod_memory_limit_gb = round(executor_heap_gb + memory_overhead_gb, 3).
+  - Compute pods_per_node = min(int(node_allocatable_gb // pod_memory_limit_gb), int(node_allocatable_cores // executor_cores)) and memory_utilization_pct = round((pods_per_node * pod_memory_limit_gb / node_allocatable_gb) * 100.0, 2).
+solution: |
+  def size_spark_k8s_pod(
+      executor_heap_gb: float,
+      executor_cores: int,
+      node_allocatable_gb: float = 64.0,
+      node_allocatable_cores: int = 16,
+      overhead_ratio: float = 0.10,
+      min_overhead_gb: float = 0.384,
+  ) -> dict[str, object]:
+      if (
+          executor_heap_gb <= 0
+          or executor_cores <= 0
+          or node_allocatable_gb <= 0
+          or node_allocatable_cores <= 0
+          or overhead_ratio <= 0
+          or min_overhead_gb <= 0
+      ):
+          raise ValueError("All Kubernetes Spark sizing inputs must be positive")
+
+      memory_overhead_gb = round(max(min_overhead_gb, executor_heap_gb * overhead_ratio), 3)
+      pod_memory_limit_gb = round(executor_heap_gb + memory_overhead_gb, 3)
+
+      max_by_mem = int(node_allocatable_gb // pod_memory_limit_gb)
+      max_by_cpu = int(node_allocatable_cores // executor_cores)
+      pods_per_node = min(max_by_mem, max_by_cpu)
+      fits_node = pods_per_node >= 1
+      memory_utilization_pct = round(
+          (pods_per_node * pod_memory_limit_gb / node_allocatable_gb) * 100.0, 2
+      )
+
+      return {
+          "memory_overhead_gb": memory_overhead_gb,
+          "pod_memory_limit_gb": pod_memory_limit_gb,
+          "max_by_mem": max_by_mem,
+          "max_by_cpu": max_by_cpu,
+          "pods_per_node": pods_per_node,
+          "fits_node": fits_node,
+          "memory_utilization_pct": memory_utilization_pct,
+      }
+tests: |
+  def test_standard_executor_bin_packing():
+      res = size_spark_k8s_pod(
+          executor_heap_gb=16.0,
+          executor_cores=4,
+          node_allocatable_gb=64.0,
+          node_allocatable_cores=16,
+      )
+      assert res == {
+          "memory_overhead_gb": 1.6,
+          "pod_memory_limit_gb": 17.6,
+          "max_by_mem": 3,
+          "max_by_cpu": 4,
+          "pods_per_node": 3,
+          "fits_node": True,
+          "memory_utilization_pct": 82.5,
+      }
+
+
+  def test_min_overhead_floor_applied():
+      res = size_spark_k8s_pod(
+          executor_heap_gb=2.0,
+          executor_cores=1,
+          node_allocatable_gb=32.0,
+          node_allocatable_cores=8,
+      )
+      assert res["memory_overhead_gb"] == 0.384
+      assert res["pod_memory_limit_gb"] == 2.384
+      assert res["max_by_cpu"] == 8
+      assert res["max_by_mem"] == 13
+      assert res["pods_per_node"] == 8
+      assert res["fits_node"] is True
+
+
+  def test_oversized_pod_does_not_fit():
+      res = size_spark_k8s_pod(
+          executor_heap_gb=60.0,
+          executor_cores=4,
+          node_allocatable_gb=64.0,
+          node_allocatable_cores=16,
+      )
+      assert res["memory_overhead_gb"] == 6.0
+      assert res["pod_memory_limit_gb"] == 66.0
+      assert res["pods_per_node"] == 0
+      assert res["fits_node"] is False
+      assert res["memory_utilization_pct"] == 0.0
+
+
+  def test_invalid_inputs_raise_value_error():
+      for kwargs in [
+          {"executor_heap_gb": 0.0, "executor_cores": 4},
+          {"executor_heap_gb": 8.0, "executor_cores": 0},
+          {"executor_heap_gb": 8.0, "executor_cores": 4, "node_allocatable_gb": -1.0},
+          {"executor_heap_gb": 8.0, "executor_cores": 4, "overhead_ratio": 0.0},
+      ]:
+          try:
+              size_spark_k8s_pod(**kwargs)
+              assert False, f"Expected ValueError for {kwargs}"
+          except ValueError:
+              pass
+explanation: Spark adds off-heap JVM and Python/Netty overhead (max of 384 MiB or 10% of heap) to every Kubernetes executor pod limit, which often turns a naive 16 GB x 4 executor node layout into a 3-pod fit rather than 4.
+---
+
+Implement `size_spark_k8s_pod(executor_heap_gb, executor_cores, node_allocatable_gb=64.0, node_allocatable_cores=16, overhead_ratio=0.10, min_overhead_gb=0.384)`.
+
+Requirements:
+
+- Raise `ValueError` if any input parameter is `<= 0`.
+- Compute `memory_overhead_gb = round(max(min_overhead_gb, executor_heap_gb * overhead_ratio), 3)`.
+- Compute `pod_memory_limit_gb = round(executor_heap_gb + memory_overhead_gb, 3)`.
+- Compute `max_by_mem = int(node_allocatable_gb // pod_memory_limit_gb)` and `max_by_cpu = int(node_allocatable_cores // executor_cores)`.
+- Set `pods_per_node = min(max_by_mem, max_by_cpu)`, `fits_node = pods_per_node >= 1`, and `memory_utilization_pct = round((pods_per_node * pod_memory_limit_gb / node_allocatable_gb) * 100.0, 2)`.
+- Return all 7 computed fields in a dictionary.

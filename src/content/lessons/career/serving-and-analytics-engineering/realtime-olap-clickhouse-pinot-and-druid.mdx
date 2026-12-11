@@ -1,0 +1,339 @@
+---
+title: Real-Time OLAP with ClickHouse, Apache Pinot, and Druid
+description: Compare high-QPS user-facing real-time OLAP engines including ClickHouse MergeTree and Materialized Views, Apache Pinot Star-Tree indexes, Apache Druid segments, and StarRocks lakehouse serving.
+track: career
+module: serving-and-analytics-engineering
+moduleNumber: 18
+order: 3
+difficulty: advanced
+estimatedMinutes: 25
+prerequisites:
+  - bi-performance-extracts-and-aggregates
+tags:
+  - clickhouse
+  - apache-pinot
+  - apache-druid
+  - starrocks
+  - realtime-olap
+lastReviewed: '2026-12-11'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Internal executive dashboards might serve 20 analysts at 5 queries per second (QPS), where a 400 ms cloud warehouse query feels fine. Customer-facing analytics are completely different: a SaaS product dashboard, ad-tech campaign console, or fraud monitor can fire `1,000+` concurrent QPS with strict `< 100 ms` p99 latency budgets on freshly streamed Kafka events. Cloud warehouses struggle here due to per-query planning overhead, concurrency queue limits, and cold object-store fetches. Purpose-built **real-time OLAP** stores bridge streaming ingestion and sub-second high-concurrency serving.
+
+## Core idea
+
+### 1. ClickHouse: MergeTree, Sparse Granule Indexes, and Materialized Views
+
+**ClickHouse** achieves single-node and sharded columnar speeds through vectorized C++ execution and the **MergeTree** storage family:
+
+- **Primary Sparse Index & Granules:** Unlike B-tree row indexes that index every key, MergeTree sorts rows on disk by `ORDER BY (...)` and stores **one primary index mark per granule** (`8,192` rows by default). Binary search on the tiny in-memory primary index pinpoints matching granules in microseconds.
+- **`ORDER BY` Low-to-High Cardinality Rule:** Put low-cardinality, frequently filtered leading keys first, such as `ORDER BY (tenant_id, event_date, event_id)`, rather than high-cardinality timestamps first. When `tenant_id` leads, all events for one customer sit contiguously inside consecutive granules; putting `event_date` or `event_ts` first scatters a single tenant across hundreds of discontinuous granules.
+- **`ReplacingMergeTree` & `AggregatingMergeTree`:** Background part merges are asynchronous. `ReplacingMergeTree(updated_at)` keeps the latest version per sort key **only after merges complete**, so read queries must use `FINAL` or `argMax(..., updated_at) GROUP BY key` to stay deduplicated before merges finish. `AggregatingMergeTree` stores binary intermediate aggregate states (`-State` combinators like `sumState`, `uniqState`) that merge incrementally in `O(1)` per new batch.
+- **Insert-Time Materialized Views:** ClickHouse Materialized Views act as synchronous insert triggers: every incoming batch inserted into the raw table is aggregated on the fly and appended into a compact target `AggregatingMergeTree` table, cutting serving scan costs by orders of magnitude.
+
+```sql
+-- ClickHouse MergeTree + Insert-Time AggregatingMergeTree Materialized View
+CREATE TABLE events.taxi_trips_raw (
+  borough LowCardinality(String),
+  pickup_hour DateTime,
+  trip_count UInt64,
+  fare_amount Float64,
+  total_amount Float64
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(pickup_hour)
+ORDER BY (borough, pickup_hour);
+
+CREATE TABLE events.taxi_borough_hourly_agg (
+  borough LowCardinality(String),
+  pickup_hour DateTime,
+  trips_state AggregateFunction(count, UInt64),
+  fare_state AggregateFunction(sum, Float64),
+  total_state AggregateFunction(sum, Float64)
+)
+ENGINE = AggregatingMergeTree
+ORDER BY (borough, pickup_hour);
+
+CREATE MATERIALIZED VIEW events.taxi_borough_hourly_mv
+TO events.taxi_borough_hourly_agg AS
+SELECT
+  borough,
+  toStartOfHour(pickup_hour) AS pickup_hour,
+  countState(trip_count) AS trips_state,
+  sumState(fare_amount) AS fare_state,
+  sumState(total_amount) AS total_state
+FROM events.taxi_trips_raw
+GROUP BY borough, pickup_hour;
+```
+
+```mermaid
+flowchart LR
+  Kafka["Kafka / Streaming Events"] -->|"Ingests Batches"| Engine["Real-Time OLAP Storage"]
+  Engine -->|"ClickHouse Path"| CH["MergeTree + Insert-Time MV (8,192-Row Granules)"]
+  Engine -->|"Pinot Path"| Pinot["Hybrid Real-Time + Offline Segments (Star-Tree & Inverted Index)"]
+  Engine -->|"Druid Path"| Druid["MiddleManager Indexing -> Immutable Time-Chunked Historical Segments"]
+  CH -->|"Sub-100ms Serving"| App["High-QPS User-Facing Analytics (1,000+ QPS)"]
+  Pinot -->|"Sub-100ms Serving"| App
+  Druid -->|"Sub-100ms Serving"| App
+```
+
+### 2. Apache Pinot, Apache Druid, and StarRocks
+
+| Engine           | Ingestion & Segment Model                                                                                     | Key Indexing / Acceleration Trick                                          | Sweet Spot                                                       |
+| :--------------- | :------------------------------------------------------------------------------------------------------------ | :------------------------------------------------------------------------- | :--------------------------------------------------------------- |
+| **ClickHouse**   | LSM-style immutable `MergeTree` parts merged in background                                                    | Sparse granule index (`8,192` rows) + insert-time Materialized Views       | Log analytics, SaaS product metrics, fast SQL transforms         |
+| **Apache Pinot** | Hybrid tables: Kafka **Real-time** consuming segments + **Offline** deep-store segments                       | **Inverted**, **Sorted**, and **Star-Tree** pre-aggregated segment indexes | Ultra-high QPS (`10,000+`) user-facing LinkedIn/Uber-style feeds |
+| **Apache Druid** | **MiddleManager** tasks index streams into **time-chunked** immutable segments served by **Historical** nodes | **Ingestion-time rollup** + dictionary-encoded roaring bitmaps             | Time-series telemetry, clickstream funnels, slice-and-dice UIs   |
+| **StarRocks**    | Vectorized C++ MPP over local storage or direct **Apache Iceberg / Hudi / Delta** tables                      | Cost-based optimizer + asynchronous multi-table Materialized Views         | High-concurrency BI + joins directly on open lakehouse tables    |
+
+Choosing among them hinges on workload shape:
+
+- **Apache Pinot** excels when thousands of end users concurrently slice and dice high-cardinality dimensions (such as LinkedIn "Who Viewed My Profile" or Uber Eats merchant dashboards). Its **Hybrid Table** architecture queries live **Real-time** Kafka-consuming segments transparently alongside immutable **Offline** deep-store segments, while **Star-Tree** indexes pre-compute upper dimension combinations inside each segment to bound tail latency.
+- **Apache Druid** shines on append-heavy time-series telemetry and clickstream funnels with strict time-window retention. **MiddleManager** tasks ingest streaming events, apply **ingestion-time rollup** and dictionary-encoded roaring bitmaps, and hand off immutable time-chunked segments to **Historical** nodes while **Broker** nodes scatter-gather queries across both tiers.
+- **ClickHouse** wins on single-node compression, rich SQL functions, and synchronous insert-time Materialized Views. When serving dashboards require sub-50 ms responses over billions of log or product events, ClickHouse combines high vector throughput with low operational footprint.
+- **StarRocks** reduces ETL duplication when you need cost-based multi-table joins directly over open Apache Iceberg or Hudi lakehouse tables alongside asynchronous local materialized views, eliminating separate export pipelines for moderately complex star-schema analytics.
+
+## Worked example
+
+First, run a DuckDB query over `nyc_yellow_taxi` and `nyc_taxi_zones` computing the exact borough + hour rollup that our ClickHouse `AggregatingMergeTree` Materialized View maintains incrementally on insert:
+
+```sql
+SELECT
+  z.borough,
+  EXTRACT(HOUR FROM t.pickup_at)::INTEGER AS pickup_hour,
+  COUNT(*) AS trip_count,
+  ROUND(SUM(t.fare_amount), 2) AS sum_fare_usd,
+  ROUND(SUM(t.total_amount), 2) AS sum_total_usd
+FROM nyc_yellow_taxi t
+JOIN nyc_taxi_zones z
+  ON t.pu_location_id = z.location_id
+WHERE t.fare_amount > 0
+GROUP BY 1, 2
+ORDER BY trip_count DESC, z.borough ASC
+LIMIT 8;
+```
+
+DuckDB output:
+
+```text
+borough   | pickup_hour | trip_count | sum_fare_usd | sum_total_usd
+----------+-------------+------------+--------------+--------------
+Manhattan |          18 |       2603 |     37324.28 |      60337.86
+Manhattan |          17 |       2519 |     37150.76 |      59630.38
+Manhattan |          16 |       2312 |     35543.45 |      56225.35
+Manhattan |          15 |       2288 |     35137.25 |      51433.57
+Manhattan |          13 |       2163 |     33034.92 |      48299.79
+Manhattan |          19 |       2146 |     29970.91 |      48792.17
+Manhattan |          14 |       2127 |     33124.77 |      48291.10
+Manhattan |          12 |       1964 |     29700.62 |      43652.27
+```
+
+Second, simulate ClickHouse `MergeTree` sparse granule scan amplification (`8,192` rows per granule) when filtering for a single tenant (`WHERE tenant_id = 42 AND event_date >= ...`) under `ORDER BY (tenant_id, event_date)` versus `ORDER BY (event_date, tenant_id)` in pure Python:
+
+```python
+def compare_granule_amplification(
+    days: int,
+    tenants: int,
+    rows_per_tenant_per_day: int,
+    query_days: int,
+    granule_size: int = 8192,
+) -> dict[str, object]:
+    matching_rows = rows_per_tenant_per_day * query_days
+    # ORDER BY (tenant_id, event_date): matching tenant rows are contiguous across days
+    granules_tenant_first = (matching_rows + granule_size - 1) // granule_size
+    # ORDER BY (event_date, tenant_id): each day forces at least 1 separate granule seek
+    granules_per_day_for_tenant = (rows_per_tenant_per_day + granule_size - 1) // granule_size
+    granules_date_first = granules_per_day_for_tenant * query_days
+    rows_read_tenant_first = granules_tenant_first * granule_size
+    rows_read_date_first = granules_date_first * granule_size
+    return {
+        "query_days": query_days,
+        "matching_rows": matching_rows,
+        "granules_tenant_first": granules_tenant_first,
+        "granules_date_first": granules_date_first,
+        "scan_amplification_x": round(rows_read_date_first / rows_read_tenant_first, 2),
+    }
+
+
+for q_days in (7, 30, 90):
+    print(compare_granule_amplification(days=90, tenants=1000, rows_per_tenant_per_day=1000, query_days=q_days))
+```
+
+Python output:
+
+```text
+{'query_days': 7, 'matching_rows': 7000, 'granules_tenant_first': 1, 'granules_date_first': 7, 'scan_amplification_x': 7.0}
+{'query_days': 30, 'matching_rows': 30000, 'granules_tenant_first': 4, 'granules_date_first': 30, 'scan_amplification_x': 7.5}
+{'query_days': 90, 'matching_rows': 90000, 'granules_tenant_first': 11, 'granules_date_first': 90, 'scan_amplification_x': 8.18}
+```
+
+When `event_date` leads `ORDER BY (event_date, tenant_id)`, each day's `1,000` rows for one tenant sit inside a distinct `8,192`-row granule packed alongside other tenants, forcing ClickHouse to read `90` granules instead of `11` (`8.18x` I/O amplification) over a 90-day tenant query.
+
+## Common mistakes
+
+- **Querying `ReplacingMergeTree` without `FINAL` or `argMax` and expecting immediate deduplication:** Symptom: user-facing charts temporarily show duplicate rows or inflated metrics right after streaming upserts arrive because background merges have not run yet. Fix: wrap reads with `argMax(metric, updated_at) GROUP BY entity_id` or `SELECT ... FROM tbl FINAL` (using `do_not_merge_across_partitions_select_final = 1` when partitioned cleanly).
+- **Putting high-cardinality `event_ts` before `tenant_id` in ClickHouse `ORDER BY`:** Symptom: single-tenant product dashboards scan gigabytes across nearly every granule in the partition. Fix: place low-cardinality, equality-filtered columns (`tenant_id`, `org_id`) before coarser time buckets (`toDate(event_ts)`) in `ORDER BY`, and keep high-precision timestamps trailing.
+- **Inserting single rows one at a time via HTTP into ClickHouse `MergeTree`:** Symptom: `Too many parts` exceptions crash ingestion because every row creates a separate filesystem part directory. Fix: batch inserts to `10,000` to `100,000` rows per insert (or enable `async_insert = 1`) and stream via Kafka/Vector buffers.
+- **Routing 2,000 QPS user-facing product APIs directly to a cloud warehouse:** Symptom: connection pools exhaust, concurrency queues spike above 10 seconds, and warehouse auto-scaling bills skyrocket. Fix: stream serving aggregates into ClickHouse, Pinot, Druid, or StarRocks so customer-facing endpoints stay isolated from heavy ad-hoc warehouse scans.
+
+## Practice
+
+Model ClickHouse sort keys, clustering tradeoffs, and `ReplacingMergeTree` deduplication in SQL and Python:
+
+- <a href={withBase('/problems/sql-161-clickhouse-replacing-mergetree-rollup/')}>Deduplicate ClickHouse ReplacingMergeTree State in SQL</a>: compute latest-state rollups safely before background part
+  merges complete.
+- <a href={withBase('/problems/mod-27-clickhouse-mergetree-and-snowflake-clustering-keys/')}>Model ClickHouse MergeTree and Snowflake Clustering Keys</a>: evaluate scan amplification and pruning
+  efficiency across competing sort key designs.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="serving-realtime-olap"
+  questions={[
+    {
+      id: 'q1-ch-granules',
+      prompt: 'How does ClickHouse MergeTree avoid reading an entire table when filtering on leading ORDER BY columns?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'It maintains a row-level B-tree pointer for every single record.',
+          explanation: 'Row-level B-trees consume huge RAM and slow bulk ingestion; ClickHouse avoids them.',
+        },
+        {
+          label: 'B',
+          text: 'It sorts data on disk by the ORDER BY key and stores a sparse primary index mark once every 8,192-row granule, skipping non-matching granules in microseconds.',
+          explanation: 'Sparse granule marks keep the primary index tiny in RAM while enabling fast range seeks on disk.',
+        },
+        {
+          label: 'C',
+          text: 'It forwards every query to Snowflake Cloud Services.',
+          explanation: 'ClickHouse evaluates its own local or sharded MergeTree parts directly.',
+        },
+        {
+          label: 'D',
+          text: 'It caches every SQL query string in browser cookies.',
+          explanation: 'Granule pruning happens inside ClickHouse server storage engines.',
+        },
+      ],
+    },
+    {
+      id: 'q2-ch-replacing',
+      prompt: 'Why can a plain SELECT SUM(amount) FROM orders_replacing_mt return inflated numbers immediately after updating rows in ClickHouse?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'ReplacingMergeTree deduplicates matching sort keys asynchronously during background part merges, so unmerged parts still contain both old and new versions until query-time deduplication (FINAL or argMax) is applied.',
+          explanation: 'Background merges happen eventually, not synchronously on insert.',
+        },
+        {
+          label: 'B',
+          text: 'ReplacingMergeTree deletes rows randomly after 60 seconds.',
+          explanation: 'ReplacingMergeTree retains the latest version based on sort key and version column.',
+        },
+        {
+          label: 'C',
+          text: 'SUM() in ClickHouse multiplies floating-point numbers by 2.',
+          explanation: 'SUM() behaves deterministically over whatever rows remain unmerged.',
+        },
+        {
+          label: 'D',
+          text: 'Materialized Views disable ReplacingMergeTree merges permanently.',
+          explanation: 'Materialized Views trigger on insert and do not block background merges.',
+        },
+      ],
+    },
+    {
+      id: 'q3-pinot-druid',
+      prompt: 'Which indexing feature makes Apache Pinot especially effective for sub-100 ms multi-dimensional slice-and-dice queries at thousands of QPS?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Re-scanning raw JSON files from S3 on every API call.',
+          explanation: 'Scanning raw JSON from S3 cannot sustain sub-100 ms latency at high QPS.',
+        },
+        {
+          label: 'B',
+          text: 'Running single-threaded SQLite inside each Kafka broker.',
+          explanation: 'Pinot runs dedicated Real-time and Offline segment servers.',
+        },
+        {
+          label: 'C',
+          text: 'Star-Tree indexes combined with inverted and sorted segment indexes that pre-aggregate upper dimension rollups inside each segment.',
+          explanation: 'Star-Tree indexes bound the maximum number of records scanned per query regardless of dataset growth.',
+        },
+        {
+          label: 'D',
+          text: 'Disabling segment partitioning across servers.',
+          explanation: 'Pinot shards segments across servers to parallelize high-QPS workloads.',
+        },
+      ],
+    },
+    {
+      id: 'q4-starrocks-druid',
+      prompt: 'When might a team choose StarRocks over classic real-time OLAP stores for high-concurrency BI serving?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'When they only need to run batch Python scripts once a month.',
+          explanation: 'Monthly batch Python scripts fit Spark or DuckDB better than a high-QPS MPP cluster.',
+        },
+        {
+          label: 'B',
+          text: 'When they want to eliminate SQL completely.',
+          explanation: 'StarRocks is a MySQL-protocol ANSI SQL MPP engine.',
+        },
+        {
+          label: 'C',
+          text: 'When they require 90-day Snowflake Time Travel.',
+          explanation: 'Time Travel retention up to 90 days is a Snowflake warehouse feature.',
+        },
+        {
+          label: 'D',
+          text: 'When they need vectorized MPP multi-table joins and async materialized views directly over open Apache Iceberg/Hudi lakes alongside local high-QPS serving.',
+          explanation: 'StarRocks combines lakehouse direct-query federation with fast local columnar execution and CBO join planning.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (sparse primary index marks every 8,192-row granule), 2-A (ReplacingMergeTree deduplicates asynchronously during
+    background merges, requiring FINAL or argMax at query time), 3-C (Pinot Star-Tree and inverted indexes bound scan work at high QPS), 4-D (StarRocks excels at vectorized multi-table joins over
+    Iceberg/Hudi lakes plus local serving).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'ClickHouse Documentation: MergeTree Table Engine',
+      url: 'https://clickhouse.com/docs/en/engines/table-engines/mergetree-family/mergetree',
+      note: 'How primary sparse granule indexes, data parts, and ORDER BY key ordering control scan latency.',
+    },
+    {
+      title: 'Apache Pinot Documentation: Star-Tree Index',
+      url: 'https://docs.pinot.apache.org/basics/indexing/star-tree-index',
+      note: 'Configuring pre-aggregated Star-Tree indexes for bounded-latency multi-dimensional OLAP.',
+    },
+    {
+      title: 'Apache Druid Documentation: Design and Architecture',
+      url: 'https://druid.apache.org/docs/latest/design/',
+      note: 'Time-chunked immutable segments, ingestion-time rollup, Historical vs. MiddleManager nodes.',
+    },
+  ]}
+/>

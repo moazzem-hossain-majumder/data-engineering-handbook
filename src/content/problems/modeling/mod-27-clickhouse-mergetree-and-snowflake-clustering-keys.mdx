@@ -1,0 +1,135 @@
+---
+id: mod-27-clickhouse-mergetree-and-snowflake-clustering-keys
+title: ClickHouse MergeTree Sorting Keys and Snowflake Dynamic Table Clustering
+type: modeling
+difficulty: advanced
+module: serving-and-analytics-engineering
+tags:
+  - clickhouse
+  - snowflake
+  - mergetree
+  - clustering-keys
+  - dynamic-tables
+datasets:
+  - nyc_yellow_taxi
+  - retail_orders
+prompt: Design a ClickHouse MergeTree base table, AggregatingMergeTree Materialized View, and Snowflake clustered base table plus Dynamic Table (with TARGET_LAG) for a 500M events/day multi-tenant SaaS analytics workload.
+starterCode: |
+  -- 1. ClickHouse MergeTree base table + AggregatingMergeTree MV
+  CREATE TABLE events_raw (...) ENGINE = MergeTree() ...;
+  CREATE MATERIALIZED VIEW mv_tenant_hourly_metrics ...;
+
+  -- 2. Snowflake clustered base table + Dynamic Table
+  CREATE TABLE raw_events (...) CLUSTER BY (...);
+  CREATE DYNAMIC TABLE dt_tenant_hourly_metrics TARGET_LAG = '...' ...;
+hints:
+  - Order the ClickHouse MergeTree sorting key from lower-cardinality filter columns to higher-cardinality drill-down keys, such as (tenant_id, event_type, toStartOfHour(event_ts), event_id), with monthly partitioning (toYYYYMM(event_ts)) and TTL retention.
+  - Pair the ClickHouse raw table with an AggregatingMergeTree target table and Materialized View using -State combinators (uniqState, sumState, countState) so rollups update incrementally on insert rather than scanning 500M rows/day at query time.
+  - In Snowflake, cluster the high-volume base table on (tenant_id, DATE_TRUNC('DAY', event_ts)) to align micro-partitions with tenant point lookups and date pruning, then materialize incremental hourly metrics using a Dynamic Table with TARGET_LAG and REFRESH_MODE = INCREMENTAL.
+solution: |
+  -- ============================================================================
+  -- PART 1: ClickHouse Base MergeTree + Incremental AggregatingMergeTree MV
+  -- ============================================================================
+  CREATE TABLE analytics.saas_events_raw (
+    tenant_id       LowCardinality(String),
+    event_type      LowCardinality(String),
+    event_ts        DateTime64(3, 'UTC'),
+    event_id        UUID,
+    user_id         UInt64,
+    amount_cents    Int64,
+    latency_ms      UInt32
+  )
+  ENGINE = MergeTree()
+  PARTITION BY toYYYYMM(event_ts)
+  ORDER BY (tenant_id, event_type, toStartOfHour(event_ts), event_id)
+  TTL toDateTime(event_ts) + INTERVAL 90 DAY DELETE
+  SETTINGS index_granularity = 8192;
+
+  CREATE TABLE analytics.tenant_hourly_agg (
+    tenant_id       LowCardinality(String),
+    event_type      LowCardinality(String),
+    event_hour      DateTime('UTC'),
+    event_count     AggregateFunction(count),
+    unique_users    AggregateFunction(uniq, UInt64),
+    revenue_cents   AggregateFunction(sum, Int64),
+    p95_latency_ms  AggregateFunction(quantile(0.95), UInt32)
+  )
+  ENGINE = AggregatingMergeTree()
+  PARTITION BY toYYYYMM(event_hour)
+  ORDER BY (tenant_id, event_hour, event_type);
+
+  CREATE MATERIALIZED VIEW analytics.mv_tenant_hourly_agg
+  TO analytics.tenant_hourly_agg
+  AS
+  SELECT
+    tenant_id,
+    event_type,
+    toStartOfHour(event_ts) AS event_hour,
+    countState()            AS event_count,
+    uniqState(user_id)      AS unique_users,
+    sumState(amount_cents)  AS revenue_cents,
+    quantileState(0.95)(latency_ms) AS p95_latency_ms
+  FROM analytics.saas_events_raw
+  GROUP BY tenant_id, event_type, event_hour;
+
+  -- Query-time merge reads only pre-aggregated hourly states:
+  -- SELECT
+  --   tenant_id,
+  --   event_hour,
+  --   countMerge(event_count) AS events,
+  --   uniqMerge(unique_users) AS dau,
+  --   sumMerge(revenue_cents) / 100.0 AS revenue_usd,
+  --   quantileMerge(0.95)(p95_latency_ms) AS p95_ms
+  -- FROM analytics.tenant_hourly_agg
+  -- WHERE tenant_id = 'acme' AND event_hour >= now() - INTERVAL 7 DAY
+  -- GROUP BY tenant_id, event_hour;
+
+  -- ============================================================================
+  -- PART 2: Snowflake Clustered Base Table + Incremental Dynamic Table
+  -- ============================================================================
+  CREATE OR REPLACE TABLE ANALYTICS.RAW.SAAS_EVENTS (
+    TENANT_ID       VARCHAR(64)    NOT NULL,
+    EVENT_TYPE      VARCHAR(64)    NOT NULL,
+    EVENT_TS        TIMESTAMP_NTZ  NOT NULL,
+    EVENT_ID        VARCHAR(36)    NOT NULL,
+    USER_ID         NUMBER(38, 0)  NOT NULL,
+    AMOUNT_CENTS    NUMBER(18, 0)  NOT NULL,
+    LATENCY_MS      NUMBER(10, 0)  NOT NULL
+  )
+  CLUSTER BY (TENANT_ID, TO_DATE(EVENT_TS))
+  DATA_RETENTION_TIME_IN_DAYS = 7;
+
+  CREATE OR REPLACE DYNAMIC TABLE ANALYTICS.SERVING.DT_TENANT_HOURLY_METRICS
+    TARGET_LAG = '5 minutes'
+    WAREHOUSE = WH_DYNAMIC_TABLES_M
+    REFRESH_MODE = INCREMENTAL
+    INITIALIZE = ON_CREATE
+  AS
+  SELECT
+    TENANT_ID,
+    EVENT_TYPE,
+    DATE_TRUNC('HOUR', EVENT_TS) AS EVENT_HOUR,
+    COUNT(*)                     AS EVENT_COUNT,
+    COUNT(DISTINCT USER_ID)      AS EXACT_UNIQUE_USERS,
+    SUM(AMOUNT_CENTS) / 100.0    AS REVENUE_USD,
+    APPROX_PERCENTILE(LATENCY_MS, 0.95) AS P95_LATENCY_MS
+  FROM ANALYTICS.RAW.SAAS_EVENTS
+  GROUP BY TENANT_ID, EVENT_TYPE, DATE_TRUNC('HOUR', EVENT_TS);
+rubric:
+  - 'Uses monthly ClickHouse partitioning (toYYYYMM(event_ts)) rather than daily or per-tenant partitioning to prevent too-many-parts errors at 500M events/day.'
+  - 'Places tenant_id and event_type before timestamp and event_id in ClickHouse ORDER BY so tenant dashboards skip nearly all granules via primary sparse index.'
+  - 'Uses ClickHouse AggregatingMergeTree with -State/-Merge combinators (countState, uniqState, sumState, quantileState) in a Materialized View TO target table.'
+  - 'Applies Snowflake CLUSTER BY (TENANT_ID, TO_DATE(EVENT_TS)) with truncated date expression rather than raw timestamp to keep micro-partition clustering depth shallow.'
+  - 'Configures Snowflake Dynamic Table with explicit TARGET_LAG, dedicated WAREHOUSE, and incremental refresh semantics (or notes exact-distinct vs HLL incremental constraints).'
+  - 'Includes lifecycle/retention controls (ClickHouse TTL and Snowflake DATA_RETENTION_TIME_IN_DAYS) matching storage and query SLA tiers.'
+explanation: Both ClickHouse MergeTree primary sparse indexes and Snowflake micro-partition clustering rely on prefix ordering and coarse time truncation (month/day) so multi-tenant filters prune >95% of data blocks before aggregation.
+---
+
+You are designing the physical storage and incremental serving layer for a multi-tenant SaaS analytics platform ingesting **500M events/day** (`~6,000 events/sec` average, `3x` burst).
+
+Product dashboards always filter by `tenant_id` and recent time windows (last `1h` to `30d`), frequently slice by `event_type`, and query hourly event counts, unique active users, revenue, and `p95` latency.
+
+Produce DDL for both engines:
+
+1. **ClickHouse**: `MergeTree` raw events table (`PARTITION BY`, `ORDER BY`, `LowCardinality`, `TTL`), an `AggregatingMergeTree` rollup table, and a `MATERIALIZED VIEW ... TO` incremental pipeline using `-State` combinators.
+2. **Snowflake**: Clustered base table (`CLUSTER BY`) and an incremental `DYNAMIC TABLE` with `TARGET_LAG` and warehouse assignment.

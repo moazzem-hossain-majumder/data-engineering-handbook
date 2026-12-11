@@ -1,0 +1,350 @@
+---
+title: Kubernetes for Data Engineering
+description: Run stateful brokers, SparkApplication pipelines via SparkOperator, and isolated Airflow tasks on Kubernetes while preventing cgroup OOMKills and sizing executor bin-packing.
+track: production
+module: infrastructure-and-cloud
+moduleNumber: 15
+order: 2
+difficulty: intermediate
+estimatedMinutes: 25
+prerequisites:
+  - docker-and-compose-for-data-stacks
+tags:
+  - kubernetes
+  - spark-on-k8s
+  - airflow
+  - helm
+  - statefulset
+lastReviewed: '2026-12-11'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Single-host Docker Compose breaks down as soon as a data team runs 15 concurrent Spark jobs, an Airflow scheduler, and stateful Kafka brokers that must survive machine failures. **Kubernetes** turns fleets of cloud VMs into one declarative compute fabric: failed workers reschedule onto healthy nodes, Spark drivers spin up isolated executors in containers instead of sharing a brittle YARN cluster, and Airflow tasks run with conflicting Python dependencies without polluting each other. Understanding cgroup memory limits, `StatefulSet` storage bindings, and node autoscaling prevents silent `OOMKilled` (`exit code 137`) crashes and runaway cloud cluster bills.
+
+## Core idea
+
+### 1. Kubernetes Primitives for Data Workloads
+
+Data platforms rely on five core Kubernetes objects, usually packaged and upgraded via **Helm** charts (templated YAML bundles with versioned `values.yaml` overrides):
+
+- **Pod:** The smallest scheduling unit, wrapping one or more co-located containers sharing a network IP and ephemeral scratch disk. Batch jobs run pods to completion; never rely on a bare Pod directly because it is not recreated if a node dies.
+- **Deployment:** Manages stateless, interchangeable replicas (Airflow Webserver, Trino coordinator, Superset, dbt docs) behind a stable ClusterIP `Service`.
+- **StatefulSet:** Manages stateful distributed systems (**Kafka**, **PostgreSQL**, **ZooKeeper**, **ClickHouse**) that require deterministic DNS identities (`kafka-0`, `kafka-1`, `kafka-2`) and dedicated **PersistentVolumeClaims (PVCs)** (`volumeClaimTemplates`) so restarting `kafka-1` reattaches to its exact EBS/PD disk volume rather than wiping broker logs.
+- **ConfigMap & Secret:** Inject non-sensitive YAML/SQL configs (`ConfigMap`) and credentials or TLS keys (`Secret`, backed by external KMS/Vault sync in production) into pods as environment variables or mounted files.
+
+### 2. Requests, Limits, and Linux cgroup OOMKill (Exit Code 137)
+
+Every container declares `resources.requests` (guaranteed CPU/RAM used by `kube-scheduler` for node placement) and `resources.limits` (hard ceiling enforced by Linux kernel **cgroups**):
+
+- **CPU is compressible:** Exceeding `limits.cpu` throttles the process (`CFS quota`) without killing it, causing slow Spark shuffles.
+- **Memory is incompressible:** Exceeding `limits.memory` triggers the kernel OOM killer immediately, terminating the container with `OOMKilled` (**exit code 137** = `128 + 9 SIGKILL`).
+- **Spark JVM + Overhead Trap:** A Spark executor pod holds more than its JVM heap (`spark.executor.memory`). Off-heap Netty shuffle buffers, DirectByteBuffers, and **PySpark Python worker / Arrow processes** consume additional RAM inside the same container cgroup. Kubernetes sets the pod memory limit to `spark.executor.memory + spark.executor.memoryOverhead` (defaulting to `max(384m, 0.10 * heap)`). Setting `memoryOverhead` to `10%` on heavy PyArrow UDF jobs almost guarantees `OOMKilled` even when the JVM heap stays half empty.
+
+### 3. Spark-on-Kubernetes (`SparkOperator`) vs YARN
+
+Running Spark natively on Kubernetes replaces YARN ResourceManager with the Kubernetes API server and the **Spark on Kubernetes Operator** (`SparkApplication` CRD). Instead of maintaining a shared long-lived YARN cluster with global Java/Python versions, each `SparkApplication` submits an isolated driver pod using its own immutable Docker image (Spark 3.5 + Delta Lake + pinned `pyarrow`) and tears down executor pods as soon as stages complete.
+
+```yaml
+apiVersion: sparkoperator.k8s.io/v1beta2
+kind: SparkApplication
+metadata:
+  name: daily-events-compaction
+  namespace: data-prod
+spec:
+  type: Python
+  mode: cluster
+  image: ghcr.io/acme/spark-py:3.5.1-arrow16
+  mainApplicationFile: local:///opt/spark/jobs/compact_events.py
+  sparkVersion: 3.5.1
+  driver:
+    cores: 2
+    memory: 4096m
+    serviceAccount: spark-driver-sa
+  executor:
+    cores: 4
+    instances: 8
+    memory: 12288m
+    memoryOverhead: 3072m
+  restartPolicy:
+    type: OnFailure
+    onFailureRetries: 2
+```
+
+### 4. Airflow `KubernetesExecutor` vs `KubernetesPodOperator`
+
+Airflow offers two distinct Kubernetes execution patterns:
+
+- **`KubernetesExecutor`:** Launches a dedicated ephemeral Airflow worker pod for every single task instance (`BashOperator`, `PythonOperator`, dbt CLI), executing that task inside the Airflow image and terminating the pod afterward. It delivers elastic scaling to zero and per-task resource sizing, at the cost of `15` to `45` seconds of pod scheduling and image-pull latency per task (plus node autoscaler cold-start time when no warm capacity exists).
+- **`KubernetesPodOperator`:** Runs inside _any_ Airflow executor (`CeleryExecutor` or `KubernetesExecutor`) and spawns a custom container image (for example, Rust data validator, GPU ML scorer, or isolated `pandas==1.5` legacy script) completely decoupled from Airflow's Python dependencies.
+
+Use **separate Kubernetes Node Pools** (`taints` + `tolerations` + `nodeSelector`): keep lightweight stateful services and Airflow schedulers on steady on-demand nodes, and route bursty Spark executors and `KubernetesPodOperator` tasks onto autoscaling Spot node pools (via Cluster Autoscaler or Karpenter).
+
+```mermaid
+flowchart LR
+  Helm["Helm Chart (values.yaml + CRDs)"] -->|"Deploys"| Control["Airflow Scheduler & SparkOperator"]
+  Control -->|"KubernetesExecutor Task Pod"| SpotPool["Autoscaling Spot Node Pool (Tainted compute=batch)"]
+  Control -->|"SparkApplication Driver & Executors"| SpotPool
+  Control -->|"Pinned Image (K8sPodOperator)"| SpotPool
+  Stateful["StatefulSet (kafka-0..2 + PVC Disks)"] -->|"On-Demand Node Pool"| CorePool["Core Storage Pool (ConfigMap & Secret)"]
+```
+
+## Worked example
+
+First, query `github_events` in DuckDB to inspect arrival-rate burstiness across active minutes inside the hourly `date_trunc('hour', created_at)` window, illustrating why fixed-size clusters either waste idle capacity or throttle bursts:
+
+```sql
+WITH minute_rates AS (
+  SELECT
+    date_trunc('hour', created_at) AS event_hour,
+    date_trunc('minute', created_at) AS event_minute,
+    COUNT(*) AS events_per_min,
+    SUM(COALESCE(commit_count, 0)) AS commits_per_min
+  FROM github_events
+  GROUP BY 1, 2
+)
+SELECT
+  event_hour,
+  COUNT(*) AS observed_minutes,
+  SUM(events_per_min) AS total_events,
+  ROUND(AVG(events_per_min), 1) AS avg_events_per_min,
+  MIN(events_per_min) AS min_events_per_min,
+  MAX(events_per_min) AS peak_events_per_min,
+  ROUND(MAX(events_per_min) * 1.0 / AVG(events_per_min), 2) AS burst_ratio
+FROM minute_rates
+GROUP BY event_hour
+ORDER BY event_hour;
+```
+
+DuckDB output:
+
+```text
+event_hour          | observed_minutes | total_events | avg_events_per_min | min_events_per_min | peak_events_per_min | burst_ratio
+--------------------+------------------+--------------+--------------------+--------------------+---------------------+------------
+2024-01-15 15:00:00 |               31 |        20000 |              645.2 |                493 |                 694 |        1.08
+```
+
+Over a full 24-hour cycle, production webhook and clickstream traffic exhibits far sharper morning/batch spikes than this 31-minute slice, making node-pool autoscaling essential so idle nodes scale down overnight while bursts add capacity on demand.
+
+Second, write a pure-Python Spark-on-Kubernetes resource calculator to compute pod memory limits (`heap + memoryOverhead`), node bin-packing density, stranded CPU/RAM slack, and cgroup `OOMKilled` exposure:
+
+```python
+import math
+
+
+def plan_spark_k8s_node_packing(
+    executor_cores: int,
+    executor_heap_mib: int,
+    overhead_ratio: float,
+    node_alloc_cores: float,
+    node_alloc_mib: int,
+    target_executors: int,
+    expected_rss_spike_mib: int,
+) -> dict[str, float | int | bool]:
+    overhead_mib = max(384, math.ceil(executor_heap_mib * overhead_ratio))
+    pod_limit_mib = executor_heap_mib + overhead_mib
+    pods_by_cpu = int(node_alloc_cores // executor_cores)
+    pods_by_mem = int(node_alloc_mib // pod_limit_mib)
+    pods_per_node = max(1, min(pods_by_cpu, pods_by_mem))
+    nodes_needed = math.ceil(target_executors / pods_per_node)
+    stranded_cpu = round(node_alloc_cores - (pods_per_node * executor_cores), 2)
+    stranded_mem_mib = node_alloc_mib - (pods_per_node * pod_limit_mib)
+    oom_risk = expected_rss_spike_mib > pod_limit_mib
+    return {
+        "overhead_mib": overhead_mib,
+        "pod_limit_mib": pod_limit_mib,
+        "pods_per_node": pods_per_node,
+        "nodes_needed": nodes_needed,
+        "stranded_cpu_per_node": stranded_cpu,
+        "stranded_mem_mib_per_node": stranded_mem_mib,
+        "oom_kill_risk": oom_risk,
+    }
+
+
+for label, ratio in [("default_10pct_overhead", 0.10), ("tuned_25pct_overhead", 0.25)]:
+    plan = plan_spark_k8s_node_packing(
+        executor_cores=4,
+        executor_heap_mib=12288,
+        overhead_ratio=ratio,
+        node_alloc_cores=15.2,
+        node_alloc_mib=61440,
+        target_executors=12,
+        expected_rss_spike_mib=14800,
+    )
+    print(f"{label}: {plan}")
+```
+
+Python output:
+
+```text
+default_10pct_overhead: {'overhead_mib': 1229, 'pod_limit_mib': 13517, 'pods_per_node': 3, 'nodes_needed': 4, 'stranded_cpu_per_node': 3.2, 'stranded_mem_mib_per_node': 20889, 'oom_kill_risk': True}
+tuned_25pct_overhead: {'overhead_mib': 3072, 'pod_limit_mib': 15360, 'pods_per_node': 3, 'nodes_needed': 4, 'stranded_cpu_per_node': 3.2, 'stranded_mem_mib_per_node': 15360, 'oom_kill_risk': False}
+```
+
+Raising `memoryOverhead` from `10%` to `25%` adds `1,843 MiB` of cgroup headroom per executor, eliminating the `OOMKilled` (`14,800 > 13,517`) failure while packing the exact same `3` pods onto each of the `4` CPU-bound nodes using otherwise stranded RAM.
+
+## Common mistakes
+
+- **Deploying Kafka or PostgreSQL as a Kubernetes `Deployment` with `emptyDir`:** Symptom: pod eviction or rolling upgrade deletes broker segments or database tables, causing silent data loss! Fix: use a `StatefulSet` with `volumeClaimTemplates` backed by persistent block storage (`gp3` / `pd-ssd`).
+- **Leaving `spark.executor.memoryOverhead` at the 10% default for PySpark / Arrow workloads:** Symptom: Spark executors fail midway through wide transformations with `OOMKilled` (`exit code 137`) even though JVM garbage collection logs show free heap. Fix: budget `20%` to `30%` `memoryOverhead` (or set `spark.executor.pyspark.memory`) so Python/Arrow buffers fit inside the pod cgroup limit.
+- **Requesting `16` cores per pod on `16-vCPU` cloud nodes:** Symptom: pods stay stuck in `Pending` forever because kubelet and `kube-proxy` reserve `~0.8` to `1.5` cores per node, leaving only `14.5` allocatable cores! Fix: size executor requests against node _allocatable_ capacity (`kubectl describe node`), leaving room for system daemonsets.
+- **Running thousands of 3-second micro-tasks directly on `KubernetesExecutor` without batching:** Symptom: Airflow spends `30` seconds pulling images and scheduling pods for every 3-second SQL check, inflating DAG duration tenfold. Fix: group lightweight tasks or run short sensors on a warm `CeleryExecutor` queue while reserving `KubernetesPodOperator` / `KubernetesExecutor` for heavier isolated steps.
+
+## Practice
+
+Apply Spark-on-Kubernetes memory sizing, node bin-packing, and multi-cloud Kubernetes architecture design across these problems:
+
+- <a href={withBase('/problems/py-75-k8s-spark-executor-resource-calculator/')}>Calculate Spark-on-Kubernetes Executor Limits and Bin-Packing</a>: compute executor pod memory limits, allocatable pods
+  per node, stranded slack, and OOMKill exposure in Python.
+- <a href={withBase('/problems/sys-19-multi-cloud-aws-gcp-kubernetes-data-platform/')}>Architect a Multi-Cloud Kubernetes Data Platform</a>: design portable Helm-managed Spark, Airflow, and stateful
+  storage layers across cloud Kubernetes clusters.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="infra-k8s-data"
+  questions={[
+    {
+      id: 'q1-statefulset-vs-deployment',
+      prompt: 'Why should an Apache Kafka broker cluster on Kubernetes run as a StatefulSet rather than a Deployment?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Deployments cannot mount ConfigMaps or Secrets.',
+          explanation: 'Deployments support ConfigMaps and Secrets normally, just like StatefulSets.',
+        },
+        {
+          label: 'B',
+          text: 'StatefulSets guarantee stable pod network identities (kafka-0, kafka-1) and bind each replica to its own persistent PVC volume across restarts.',
+          explanation: 'Kafka brokers store partition logs locally on disk and rely on deterministic broker hostnames and persistent volumes.',
+        },
+        {
+          label: 'C',
+          text: 'StatefulSets automatically compile Java bytecode inside containers.',
+          explanation: 'Container images must already include compiled binaries regardless of controller kind.',
+        },
+        {
+          label: 'D',
+          text: 'StatefulSets disable Kubernetes CPU throttling.',
+          explanation: 'CPU limits apply identically across Pods created by Deployments and StatefulSets.',
+        },
+      ],
+    },
+    {
+      id: 'q2-spark-oom-137',
+      prompt: 'A PySpark executor pod configured with 12 GiB JVM heap crashes with exit code 137 (OOMKilled) while executing a Pandas/Arrow UDF. What is the root cause?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Spark drivers forbid Python UDFs on Kubernetes.',
+          explanation: 'PySpark runs on Kubernetes whenever Python and PyArrow dependencies exist in the executor image.',
+        },
+        {
+          label: 'B',
+          text: 'Kubernetes killed the container because CPU usage hit 100%.',
+          explanation: 'CPU limits throttle execution rather than killing containers with exit code 137.',
+        },
+        {
+          label: 'C',
+          text: 'Combined JVM heap, Netty buffers, and Python/Arrow worker RSS exceeded the container cgroup memory limit (heap + spark.executor.memoryOverhead).',
+          explanation: 'Linux cgroups enforce total process tree RAM inside the pod; PySpark workers live outside the JVM heap and require higher memoryOverhead.',
+        },
+        {
+          label: 'D',
+          text: 'The Helm chart lacked an Ingress resource.',
+          explanation: 'Ingress rules handle HTTP routing and do not affect executor memory ceilings.',
+        },
+      ],
+    },
+    {
+      id: 'q3-airflow-executors',
+      prompt: 'When does pairing Airflow with KubernetesPodOperator beat running every task directly in a shared Celery worker environment?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'When tasks require conflicting OS libraries, custom binaries, or pinned Python/ML package versions packaged in separate Docker images.',
+          explanation: 'KubernetesPodOperator launches any container image per task, isolating dependencies completely from Airflow itself.',
+        },
+        {
+          label: 'B',
+          text: 'When tasks execute in 200 milliseconds and require zero scheduling latency.',
+          explanation: 'Spinning up a fresh Kubernetes pod incurs multi-second scheduling and container startup overhead.',
+        },
+        {
+          label: 'C',
+          text: 'When you want all tasks to share one global mutable virtualenv.',
+          explanation: 'KubernetesPodOperator explicitly isolates environments rather than sharing a mutable virtualenv.',
+        },
+        {
+          label: 'D',
+          text: 'When Kubernetes clusters have zero worker nodes.',
+          explanation: 'Pods still require active or autoscaled worker nodes to schedule.',
+        },
+      ],
+    },
+    {
+      id: 'q4-node-allocatable',
+      prompt: 'Why can a Spark executor requesting 16 vCPU never schedule onto a cluster composed strictly of 16-vCPU worker nodes?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'SparkOperator caps executors at 8 cores.',
+          explanation: 'SparkOperator imposes no 8-core ceiling on executors.',
+        },
+        {
+          label: 'B',
+          text: 'Kubernetes always reserves half of every node for etcd.',
+          explanation: 'etcd runs on control-plane nodes, while worker nodes reserve a smaller share for kubelet and OS daemons.',
+        },
+        {
+          label: 'C',
+          text: 'Helm charts reject powers of two in CPU requests.',
+          explanation: 'Powers of two are completely valid resource values.',
+        },
+        {
+          label: 'D',
+          text: 'kubelet, container runtime, and system DaemonSets reserve CPU/RAM on each node, leaving node allocatable CPU below 16 vCPU.',
+          explanation: 'kube-scheduler checks allocatable capacity after system reservations, so a full-node request remains Pending indefinitely.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (StatefulSets provide stable network IDs and per-replica PVCs), 2-C (combined JVM + PySpark/Arrow RAM exceeded heap
+    + memoryOverhead cgroup limit), 3-A (KubernetesPodOperator isolates conflicting task dependencies per image), 4-D (system/kubelet reservations leave allocatable node CPU below raw VM cores).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Kubernetes Docs: Resource Management for Pods and Containers',
+      url: 'https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/',
+      note: 'How kube-scheduler uses requests and how Linux cgroups enforce CPU throttling and memory OOMKills.',
+    },
+    {
+      title: 'Apache Spark Docs: Running Spark on Kubernetes',
+      url: 'https://spark.apache.org/docs/latest/running-on-kubernetes.html',
+      note: 'Driver/executor pod lifecycle, memoryOverhead formulas, dynamic allocation, and container image configuration.',
+    },
+    {
+      title: 'Apache Airflow Docs: KubernetesExecutor & KubernetesPodOperator',
+      url: 'https://airflow.apache.org/docs/apache-airflow-providers-cncf-kubernetes/stable/kubernetes_executor.html',
+      note: 'Comparing ephemeral per-task Airflow workers against isolated task containers.',
+    },
+  ]}
+/>

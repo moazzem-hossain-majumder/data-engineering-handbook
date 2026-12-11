@@ -1,0 +1,350 @@
+---
+title: AWS Glue, EMR, Athena, and Lake Formation
+description: Architect an open S3 lakehouse using AWS Glue Data Catalog and PySpark jobs, Amazon EMR on EC2/EKS/Serverless, Athena Partition Projection, and Lake Formation governance.
+track: production
+module: infrastructure-and-cloud
+moduleNumber: 15
+order: 8
+difficulty: intermediate
+estimatedMinutes: 25
+prerequisites:
+  - terraform-iac-for-buckets-and-iam
+  - cloud-object-storage-internals
+  - parquet-partition-and-storage-tiering
+tags:
+  - aws
+  - aws-glue
+  - emr
+  - athena
+  - lake-formation
+lastReviewed: '2026-12-11'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Teams building an **AWS S3 data lakehouse** quickly discover that object storage alone is just a pile of files without metadata, compute engines, and access controls. Picking the wrong engine or misconfiguring partitions turns a routine daily analytics pipeline into a slow, expensive mess: Athena queries scan terabytes of raw CSVs at `$5/TB`, Glue Crawlers silently break downstream schemas when a single nested JSON field shifts type, and coarse S3 bucket policies expose PII columns to every analyst. Pairing the **AWS Glue Data Catalog** with **EMR**, **Athena Partition Projection**, and **AWS Lake Formation** decouples storage, compute, and governance cleanly.
+
+## Core idea
+
+### 1. AWS Glue Data Catalog, Crawlers vs Schema-in-Code, and Glue Jobs
+
+The **AWS Glue Data Catalog** serves as the central Hive-compatible (and Apache Iceberg) metastore across Athena, EMR, Spark, and Redshift Spectrum:
+
+- **Glue Crawlers vs Schema-in-Code:** Crawlers infer schemas by sampling S3 prefixes, which works for ad-hoc exploration yet introduces schema drift, unexpected partition splits, and extra S3 `LIST` overhead in production. Production pipelines should declare table DDLs explicitly in **Terraform (`aws_glue_catalog_table`)** or SQL (`CREATE TABLE`), reserving Crawlers for raw discovery zones.
+- **AWS Glue PySpark Jobs:** Managed serverless Spark billed per **DPU-hour** (`$0.44/DPU-hour`, where `G.1X` = 1 DPU = 4 vCPU + 16 GB RAM, `G.2X` = 2 DPUs = 8 vCPU + 32 GB RAM). Enable **Glue Job Bookmarks** so Spark tracks previously processed S3 objects/timestamps across scheduled runs and skips already-ingested files automatically.
+
+### 2. Amazon EMR: EC2 vs EMR on EKS vs EMR Serverless
+
+When workloads exceed Glue's opinionated runtime or need fine-grained Spark/Trino/Flink tuning, **Amazon EMR** provides three deployment models:
+
+- **EMR on EC2:** Dedicated clusters with full YARN/HDFS access, ideal for steady long-running Spark pipelines using **EC2 Spot Instances** for task nodes alongside **EMR Managed Scaling** to shrink clusters between batches.
+- **EMR on EKS:** Runs optimized EMR Spark containers directly on an existing Kubernetes cluster, sharing node pools and IAM Roles for Service Accounts (IRSA) with other platform services.
+- **EMR Serverless:** Zero cluster provisioning; workers scale per stage (`vCPU-hour` + `GB-hour`) in seconds for spiky batch jobs without paying for idle master nodes.
+
+### 3. Amazon Athena: Trino SQL, `$5/TB` Scanning, and Partition Projection
+
+**Amazon Athena** executes serverless interactive SQL (powered by Trino) directly over S3 and charges **`$5.00` per TB scanned** (`10 MB` minimum per query). Two optimizations routinely cut Athena bills by `95%+`:
+
+1. **Columnar Parquet/Iceberg + Zstd:** Column pruning reads only the columns named in `SELECT`/`WHERE`, and Zstd/Snappy compression shrinks bytes read from S3.
+2. **Partition Projection:** Traditional `MSCK REPAIR TABLE` or `ALTER TABLE ADD PARTITION` slows down once a table hits tens of thousands of `year/month/day` partitions. Setting `projection.enabled = 'true'` in table properties lets Athena compute partition S3 paths mathematically in memory with **zero Glue `GetPartitions` API calls**.
+
+```hcl
+resource "aws_glue_catalog_database" "lakehouse" {
+  name = "prod_mobility"
+}
+
+resource "aws_glue_catalog_table" "yellow_taxi" {
+  name          = "yellow_taxi_parquet"
+  database_name = aws_glue_catalog_database.lakehouse.name
+  table_type    = "EXTERNAL_TABLE"
+
+  parameters = {
+    classification        = "parquet"
+    "projection.enabled"  = "true"
+    "projection.dt.type"  = "date"
+    "projection.dt.range" = "2024-01-01,NOW"
+    "projection.dt.format" = "yyyy-MM-dd"
+    "storage.location.template" = "s3://acme-lake-silver/yellow_taxi/dt=$${dt}/"
+  }
+
+  storage_descriptor {
+    location      = "s3://acme-lake-silver/yellow_taxi/"
+    input_format  = "org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat"
+    output_format = "org.apache.hadoop.hive.ql.io.parquet.MapredParquetOutputFormat"
+    ser_de_info {
+      serialization_library = "org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe"
+    }
+    columns { name = "trip_distance"; type = "double" }
+    columns { name = "fare_amount";   type = "double" }
+    columns { name = "total_amount";  type = "double" }
+  }
+
+  partition_keys {
+    name = "dt"
+    type = "string"
+  }
+}
+```
+
+### 4. AWS Lake Formation Governance
+
+Plain S3 IAM policies operate only at the bucket or prefix level. **AWS Lake Formation** adds centralized **table, column, row-filter, and cell-level permissions** enforced consistently across Athena, EMR, Glue ETL, and Redshift Spectrum using vended temporary S3 credentials, tag-based access control (`LF-Tags` such as `sensitivity=pii`), and optional cross-account catalog sharing.
+
+```mermaid
+flowchart LR
+  S3["Amazon S3 Lake (Parquet & Iceberg)"] -->|"Schema & Partition Projection"| GlueCat["AWS Glue Data Catalog"]
+  GlueJob["Glue PySpark / EMR Serverless"] -->|"Read Raw & Compact Silver"| S3
+  GlueCat -->|"Metadata & LF-Tags"| LF["AWS Lake Formation (Row & Column Policies)"]
+  LF -->|"Vended Scoped Credentials"| Athena["Amazon Athena (Trino SQL, $5/TB)"]
+  LF -->|"Fine-Grained Auth"| EMR["EMR on EC2 / EKS"]
+```
+
+## Worked example
+
+First, query `nyc_yellow_taxi` in DuckDB over a single 7-day window (`2024-01-08` through `2024-01-14`) grouped by `CAST(pickup_at AS DATE)` to mirror how Athena Partition Projection (`WHERE dt BETWEEN '2024-01-08' AND '2024-01-14'`) restricts reads strictly to matching date prefixes instead of scanning the full month or year:
+
+```sql
+SELECT
+  CAST(pickup_at AS DATE) AS pickup_date,
+  COUNT(*) AS trip_rows,
+  ROUND(SUM(trip_distance), 1) AS total_miles,
+  ROUND(AVG(fare_amount), 2) AS avg_fare,
+  ROUND(SUM(total_amount), 2) AS gross_revenue
+FROM nyc_yellow_taxi
+WHERE pickup_at >= TIMESTAMP '2024-01-08 00:00:00'
+  AND pickup_at < TIMESTAMP '2024-01-15 00:00:00'
+GROUP BY CAST(pickup_at AS DATE)
+ORDER BY pickup_date;
+```
+
+DuckDB output:
+
+```text
+pickup_date | trip_rows | total_miles | avg_fare | gross_revenue
+------------+-----------+-------------+----------+--------------
+2024-01-08  |      1051 |      3754.3 |    19.25 |      30012.47
+2024-01-09  |      1255 |      3563.7 |    17.26 |      32248.58
+2024-01-10  |      1225 |      3981.6 |    18.54 |      33722.68
+2024-01-11  |      1472 |      5135.6 |    19.21 |      42204.15
+2024-01-12  |      1402 |      4940.6 |    19.67 |      40833.82
+2024-01-13  |      1446 |      4372.1 |    17.63 |      37398.23
+2024-01-14  |      1248 |      3978.3 |    17.60 |      32425.92
+```
+
+Second, implement a pure-Python AWS lakehouse cost estimator comparing Glue DPU-hour ETL cost, EMR Serverless vCPU/memory cost, and Athena `$5.00/TB` scan savings from converting `2,500 GB` of raw CSV into `450 GB` of partitioned Zstd Parquet queried across 7 out of 365 days and `25%` of columns:
+
+```python
+def compare_aws_lakehouse_run(
+    raw_csv_gb: float,
+    parquet_gb: float,
+    pruned_partition_share: float,
+    column_projection_share: float,
+    glue_dpus: int,
+    glue_minutes: float,
+    emr_vcpu: int,
+    emr_mem_gb: int,
+    emr_minutes: float,
+) -> dict[str, float]:
+    glue_cost = glue_dpus * (glue_minutes / 60.0) * 0.44
+    emr_hrs = emr_minutes / 60.0
+    emr_cost = (emr_vcpu * 0.052624 + emr_mem_gb * 0.0057785) * emr_hrs
+    athena_full_csv_usd = (raw_csv_gb / 1024.0) * 5.00
+    scanned_parquet_gb = parquet_gb * pruned_partition_share * column_projection_share
+    athena_pruned_parquet_usd = max(10.0 / 1024.0, scanned_parquet_gb / 1024.0) * 5.00
+    savings_pct = (1.0 - athena_pruned_parquet_usd / athena_full_csv_usd) * 100.0
+    return {
+        "glue_job_usd": round(glue_cost, 3),
+        "emr_serverless_usd": round(emr_cost, 3),
+        "athena_csv_full_usd": round(athena_full_csv_usd, 3),
+        "athena_parquet_pruned_usd": round(athena_pruned_parquet_usd, 4),
+        "athena_scan_savings_pct": round(savings_pct, 2),
+    }
+
+
+result = compare_aws_lakehouse_run(
+    raw_csv_gb=2500.0,
+    parquet_gb=450.0,
+    pruned_partition_share=7.0 / 365.0,
+    column_projection_share=0.25,
+    glue_dpus=10,
+    glue_minutes=18.0,
+    emr_vcpu=40,
+    emr_mem_gb=160,
+    emr_minutes=15.0,
+)
+print("Daily lakehouse comparison:", result)
+```
+
+Python output:
+
+```text
+Daily lakehouse comparison: {'glue_job_usd': 1.32, 'emr_serverless_usd': 0.757, 'athena_csv_full_usd': 12.207, 'athena_parquet_pruned_usd': 0.0488, 'athena_scan_savings_pct': 99.6}
+```
+
+Converting raw CSVs to partitioned Parquet once in EMR Serverless (`$0.76`) or Glue (`$1.32`) drops each analytical Athena query from `$12.21` to under five cents (`99.6%` scan reduction).
+
+## Common mistakes
+
+- **Pointing Glue Crawlers at production Silver/Gold tables on every run:** Symptom: one late file with a slightly altered JSON subfield causes the Crawler to mutate column types (`int` to `string`) or create duplicate `partition_0` tables, breaking BI dashboards! Fix: manage Silver/Gold schemas explicitly via Terraform or Iceberg/SQL DDL and disable automatic Crawler overwrites.
+- **Querying unpartitioned CSV or JSON files in Athena with `SELECT *`:** Symptom: each analyst query scans multiple terabytes at `$5/TB` and times out reading slow row-oriented text. Fix: compact files into Zstd/Snappy Parquet (`128 MB` to `512 MB` targets) partitioned by query filter keys and project only required columns.
+- **Storing 50,000+ daily/hourly partitions in Glue Catalog without Partition Projection:** Symptom: Athena spends 20+ seconds per query just fetching partition metadata from Glue and hits `GetPartitions` API throttling. Fix: enable Athena Partition Projection (`projection.enabled = 'true'`) for predictable date/region S3 paths, or migrate to Apache Iceberg tables.
+- **Granting direct `s3:GetObject` bucket access alongside Lake Formation:** Symptom: analysts bypass Lake Formation column-masking and row-filtering rules by reading underlying Parquet files directly via S3 APIs or notebooks. Fix: revoke direct IAM S3 read permissions for end users and enforce Lake Formation data-location registration so all engines receive scoped temporary credentials.
+
+## Practice
+
+Model Athena scan costs alongside AWS streaming ingestion and architect a multi-cloud lakehouse platform:
+
+- <a href={withBase('/problems/py-76-aws-kinesis-shard-and-athena-cost-estimator/')}>Estimate AWS Kinesis Shards and Athena Scan Costs</a>: calculate partitioned Parquet Athena scan savings and
+  streaming shard provisioning in Python.
+- <a href={withBase('/problems/sys-19-multi-cloud-aws-gcp-kubernetes-data-platform/')}>Architect a Multi-Cloud Kubernetes Data Platform</a>: combine Glue/Iceberg catalogs, EMR on EKS, and portable
+  governance patterns across cloud providers.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="infra-aws-lakehouse"
+  questions={[
+    {
+      id: 'q1-partition-projection',
+      prompt: 'What problem does enabling Athena Partition Projection (projection.enabled = true) solve on large date-partitioned S3 tables?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'It converts CSV files into Parquet automatically during SELECT queries.',
+          explanation: 'Partition Projection accelerates partition discovery; file conversion still requires Glue, EMR, or CTAS jobs.',
+        },
+        {
+          label: 'B',
+          text: 'Athena calculates partition S3 locations in memory from table properties, eliminating Glue GetPartitions API latency and MSCK REPAIR TABLE runs.',
+          explanation: 'Skipping tens of thousands of catalog metadata lookups cuts query planning overhead from tens of seconds to milliseconds.',
+        },
+        {
+          label: 'C',
+          text: 'It makes Athena queries completely free regardless of bytes scanned.',
+          explanation: 'Athena still bills $5/TB for data bytes read inside matched partitions.',
+        },
+        {
+          label: 'D',
+          text: 'It disables SQL WHERE clauses.',
+          explanation: 'WHERE predicates on the projected partition key trigger path pruning cleanly.',
+        },
+      ],
+    },
+    {
+      id: 'q2-glue-crawlers-vs-iac',
+      prompt: 'Why do production data teams replace Glue Crawlers with Terraform or SQL DDL for curated Silver and Gold tables?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Glue Crawlers cannot read Parquet files.',
+          explanation: 'Crawlers support Parquet, JSON, Avro, and CSV, though sampling introduces drift risk.',
+        },
+        {
+          label: 'B',
+          text: 'Terraform runs Spark transformations inside the Glue Catalog.',
+          explanation: 'Terraform provisions metadata definitions and IAM, not Spark execution.',
+        },
+        {
+          label: 'C',
+          text: 'Explicit schema-in-code prevents unexpected schema drift, unwanted column type mutations, and noisy S3 LIST scans from Crawler heuristics.',
+          explanation: 'Declarative DDLs keep schemas version-controlled and strictly reviewed in CI before touching production catalogs.',
+        },
+        {
+          label: 'D',
+          text: 'SQL DDL bypasses IAM permissions.',
+          explanation: 'All Glue Catalog changes remain governed by IAM and Lake Formation policies.',
+        },
+      ],
+    },
+    {
+      id: 'q3-emr-deployment-modes',
+      prompt: 'Which Amazon EMR deployment option best fits spiky daily batch Spark jobs when a team wants zero master-node idle costs and does not already operate EKS?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'EMR Serverless, which provisions stage-level vCPU and memory workers on demand and shuts down to zero between runs.',
+          explanation: 'EMR Serverless removes EC2 cluster management and master-node uptime charges for intermittent workloads.',
+        },
+        {
+          label: 'B',
+          text: 'An always-on 20-node On-Demand EMR on EC2 cluster running 24/7.',
+          explanation: 'Always-on On-Demand clusters waste compute during idle hours.',
+        },
+        {
+          label: 'C',
+          text: 'Running Athena inside an S3 Glacier Deep Archive vault.',
+          explanation: 'Glacier Deep Archive cannot be queried directly by Athena without restoring objects first.',
+        },
+        {
+          label: 'D',
+          text: 'Glue Crawlers.',
+          explanation: 'Crawlers inspect schemas and do not run general Spark batch pipelines.',
+        },
+      ],
+    },
+    {
+      id: 'q4-lake-formation-bypass',
+      prompt: 'An analyst filtered out of a PII email column in AWS Lake Formation can still read raw emails by running boto3 s3.get_object() in a notebook. Why?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Lake Formation does not support column-level permissions.',
+          explanation: 'Lake Formation enforces table, column, row, and cell permissions across integrated engines.',
+        },
+        {
+          label: 'B',
+          text: 'Parquet disables column security.',
+          explanation: 'Parquet stores columns separately, making column filtering efficient when enforced by Lake Formation.',
+        },
+        {
+          label: 'C',
+          text: 'Athena Partition Projection ignores Lake Formation.',
+          explanation: 'Athena honors Lake Formation governance whenever queries run through the Glue Catalog.',
+        },
+        {
+          label: 'D',
+          text: 'The analyst IAM role still holds direct S3 bucket read permissions, bypassing Lake Formation vended credentials.',
+          explanation: 'Direct S3 IAM access circumvents catalog governance; lock down raw S3 bucket reads to Lake Formation service roles only.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (Partition Projection computes S3 partition paths in memory without Glue GetPartitions calls), 2-C (explicit DDL
+    prevents Crawler schema drift), 3-A (EMR Serverless scales workers per job with zero idle master nodes), 4-D (direct S3 IAM GetObject permissions bypass Lake Formation column/row rules).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'AWS Glue Developer Guide: Data Catalog, Crawlers, and ETL Jobs',
+      url: 'https://docs.aws.amazon.com/glue/latest/dg/what-is-glue.html',
+      note: 'Reference for Glue Data Catalog tables, Job Bookmarks, and DPU worker sizing.',
+    },
+    {
+      title: 'Amazon Athena Docs: Partition Projection',
+      url: 'https://docs.aws.amazon.com/athena/latest/ug/partition-projection.html',
+      note: 'Configure date, integer, and injected partition projection properties to avoid catalog bottlenecks.',
+    },
+    {
+      title: 'AWS Lake Formation Developer Guide',
+      url: 'https://docs.aws.amazon.com/lake-formation/latest/dg/what-is-lake-formation.html',
+      note: 'Centralized row-, column-, and LF-Tag-based governance across Athena, EMR, and Glue.',
+    },
+  ]}
+/>

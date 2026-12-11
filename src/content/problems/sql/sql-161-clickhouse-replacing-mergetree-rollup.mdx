@@ -1,0 +1,154 @@
+---
+id: sql-161-clickhouse-replacing-mergetree-rollup
+title: ClickHouse ReplacingMergeTree Deduplication and Borough Rollup
+type: sql
+difficulty: intermediate
+module: serving-and-analytics-engineering
+tags:
+  - clickhouse
+  - replacing-mergetree
+  - deduplication
+  - window-functions
+  - nyc-taxi
+datasets:
+  - nyc_yellow_taxi
+  - nyc_taxi_zones
+prompt: Simulate uncompacted ClickHouse ReplacingMergeTree(ver) deduplication over nyc_yellow_taxi joined to nyc_taxi_zones, combining ver=1 base trips with ver=2 tip corrections (fare_amount >= 20, total_amount + 1.50), keeping the highest version per unique trip, and aggregating by borough.
+starterCode: |
+  WITH base_trips AS (
+    SELECT
+      ROW_NUMBER() OVER (
+        ORDER BY pickup_at, dropoff_at, pu_location_id, do_location_id, fare_amount, tip_amount, total_amount
+      ) AS trip_seq,
+      pu_location_id,
+      fare_amount,
+      total_amount
+    FROM nyc_yellow_taxi
+  ),
+  uncompacted_parts AS (
+    SELECT trip_seq, pu_location_id, total_amount AS amt, 1 AS ver
+    FROM base_trips
+    -- UNION ALL ver = 2 tip corrections where fare_amount >= 20
+  )
+  -- Deduplicate by trip_seq keeping ver DESC, join nyc_taxi_zones, and aggregate by borough
+  SELECT 1;
+hints:
+  - Number base rows first with ROW_NUMBER() OVER (ORDER BY pickup_at, dropoff_at, pu_location_id, do_location_id, fare_amount, tip_amount, total_amount) AS trip_seq so every trip has a deterministic unique key before UNION ALL.
+  - Union ver = 1 (all rows with amt = total_amount) and ver = 2 (rows where fare_amount >= 20 with amt = ROUND(total_amount + 1.50, 2)).
+  - Use ROW_NUMBER() OVER (PARTITION BY trip_seq ORDER BY ver DESC) to keep rn = 1, join nyc_taxi_zones on pu_location_id = location_id, group by z.borough, and order by trip_count DESC, z.borough ASC.
+expectedQuery: |
+  WITH base_trips AS (
+    SELECT
+      ROW_NUMBER() OVER (
+        ORDER BY
+          pickup_at,
+          dropoff_at,
+          pu_location_id,
+          do_location_id,
+          fare_amount,
+          tip_amount,
+          total_amount
+      ) AS trip_seq,
+      pu_location_id,
+      fare_amount,
+      total_amount
+    FROM nyc_yellow_taxi
+  ),
+  uncompacted_parts AS (
+    SELECT
+      trip_seq,
+      pu_location_id,
+      total_amount AS amt,
+      1 AS ver
+    FROM base_trips
+    UNION ALL
+    SELECT
+      trip_seq,
+      pu_location_id,
+      ROUND(total_amount + 1.50, 2) AS amt,
+      2 AS ver
+    FROM base_trips
+    WHERE fare_amount >= 20
+  ),
+  deduped AS (
+    SELECT
+      trip_seq,
+      pu_location_id,
+      amt,
+      ROW_NUMBER() OVER (PARTITION BY trip_seq ORDER BY ver DESC) AS rn
+    FROM uncompacted_parts
+  )
+  SELECT
+    z.borough,
+    COUNT(*) AS trip_count,
+    ROUND(AVG(d.amt), 2) AS avg_final_total
+  FROM deduped d
+  JOIN nyc_taxi_zones z
+    ON d.pu_location_id = z.location_id
+  WHERE d.rn = 1
+  GROUP BY z.borough
+  ORDER BY trip_count DESC, z.borough ASC;
+orderByMatters: true
+solution: |
+  WITH base_trips AS (
+    SELECT
+      ROW_NUMBER() OVER (
+        ORDER BY
+          pickup_at,
+          dropoff_at,
+          pu_location_id,
+          do_location_id,
+          fare_amount,
+          tip_amount,
+          total_amount
+      ) AS trip_seq,
+      pu_location_id,
+      fare_amount,
+      total_amount
+    FROM nyc_yellow_taxi
+  ),
+  uncompacted_parts AS (
+    SELECT
+      trip_seq,
+      pu_location_id,
+      total_amount AS amt,
+      1 AS ver
+    FROM base_trips
+    UNION ALL
+    SELECT
+      trip_seq,
+      pu_location_id,
+      ROUND(total_amount + 1.50, 2) AS amt,
+      2 AS ver
+    FROM base_trips
+    WHERE fare_amount >= 20
+  ),
+  deduped AS (
+    SELECT
+      trip_seq,
+      pu_location_id,
+      amt,
+      ROW_NUMBER() OVER (PARTITION BY trip_seq ORDER BY ver DESC) AS rn
+    FROM uncompacted_parts
+  )
+  SELECT
+    z.borough,
+    COUNT(*) AS trip_count,
+    ROUND(AVG(d.amt), 2) AS avg_final_total
+  FROM deduped d
+  JOIN nyc_taxi_zones z
+    ON d.pu_location_id = z.location_id
+  WHERE d.rn = 1
+  GROUP BY z.borough
+  ORDER BY trip_count DESC, z.borough ASC;
+explanation: ClickHouse ReplacingMergeTree(ver) deduplicates rows asynchronously during background part merges, so read-time queries (or FINAL) must select the latest ver per sorting key to avoid double-counting unmerged parts.
+---
+
+Simulate ClickHouse `ReplacingMergeTree(ver)` read-time deduplication over `nyc_yellow_taxi` joined to `nyc_taxi_zones` on `pu_location_id = location_id`.
+
+1. Assign a unique deterministic row key `trip_seq` in a `base_trips` CTE using `ROW_NUMBER() OVER (ORDER BY pickup_at, dropoff_at, pu_location_id, do_location_id, fare_amount, tip_amount, total_amount)`.
+2. Combine two uncompacted parts via `UNION ALL`:
+   - `ver = 1`: all trips with `total_amount AS amt`
+   - `ver = 2`: updated tip corrections where `fare_amount >= 20` with `ROUND(total_amount + 1.50, 2) AS amt`
+3. Deduplicate by `trip_seq` keeping the highest `ver` (`ROW_NUMBER() OVER (PARTITION BY trip_seq ORDER BY ver DESC) = 1`).
+4. Join `nyc_taxi_zones` on `pu_location_id = location_id` and return `borough`, `trip_count` (`COUNT(*)`), and `avg_final_total` (`ROUND(AVG(amt), 2)`), ordered by `trip_count DESC, borough ASC`.

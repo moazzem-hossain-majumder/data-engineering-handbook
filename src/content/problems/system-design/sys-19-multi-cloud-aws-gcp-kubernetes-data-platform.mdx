@@ -1,0 +1,66 @@
+---
+id: sys-19-multi-cloud-aws-gcp-kubernetes-data-platform
+title: Multi-Cloud AWS and GCP Kubernetes Data Platform with ClickHouse and Trino
+type: system-design
+difficulty: advanced
+module: infrastructure-and-cloud
+tags:
+  - multi-cloud
+  - kubernetes
+  - aws
+  - gcp
+  - clickhouse
+  - trino
+datasets:
+  - github_events
+  - wikimedia_pageviews
+prompt: Architect a multi-cloud data platform running Spark (SparkOperator) and Airflow (KubernetesExecutor) on Kubernetes alongside AWS (Kinesis, Glue Catalog, Athena, Redshift) and GCP (Pub/Sub, Dataflow/Apache Beam, BigQuery) with sub-second user-facing OLAP serving via ClickHouse and Trino federated SQL, including quantitative sizing, IAM/VPC/FinOps controls, and tradeoffs.
+starterCode: |
+  1. Quantitative Capacity & Egress Sizing:
+     - Streaming & Daily Volume: ...
+     - Cross-Cloud Egress Budget: ...
+  2. Multi-Cloud Ingestion & Processing (AWS + GCP + Kubernetes):
+     - AWS Path (Kinesis -> Iceberg/Glue -> Athena/Redshift): ...
+     - GCP Path (Pub/Sub -> Dataflow/Beam -> BigQuery): ...
+     - Kubernetes Orchestration & Compute (Airflow KubernetesExecutor + SparkOperator): ...
+  3. Sub-Second Serving & Federated Querying (ClickHouse + Trino):
+     - ...
+  4. IAM, VPC Networking & FinOps Controls:
+     - ...
+hints:
+  - 'Keep raw Bronze/Silver processing inside the cloud where the data originates (AWS Kinesis -> S3/Glue/Redshift; GCP Pub/Sub -> Dataflow/Beam -> BigQuery) and transfer only compact Gold Iceberg snapshots or aggregated Parquet increments across clouds to control egress fees.'
+  - 'Run Airflow KubernetesExecutor and SparkOperator in dedicated autoscaling node pools (spot/preemptible workers for executors, on-demand nodes for Spark drivers and Airflow scheduler/webserver) using IRSA on EKS and Workload Identity on GKE.'
+  - 'Serve sub-second customer dashboards from ClickHouse AggregatingMergeTree replicas populated from regional streams, and place Trino over Iceberg + Glue + BigQuery connectors for cross-cloud ad-hoc joins without duplicating raw tables.'
+solution: |
+  1. Quantitative Capacity & Egress Sizing:
+     - Workload Baseline: 30,000 events/sec combined (20,000/sec AWS telemetry at 600 B = 12 MB/sec = ~1.04 TB/day raw; 10,000/sec GCP product events at 800 B = 8 MB/sec = ~691 GB/day raw). ZSTD Parquet/Iceberg compression (4.5:1) yields ~385 GB/day net lakehouse growth (~11.5 TB/month).
+     - AWS Kinesis: 20 shards (1 MB/sec and 1,000 rec/sec per shard headroom for 20,000 rec/sec). GCP Pub/Sub auto-scales partitions with Dataflow Streaming Engine (20-35 n2-standard-4 workers).
+     - Cross-Cloud Egress Control: Replicating raw 1.73 TB/day across clouds over public internet costs ~$0.09-$0.12/GB (~$4,700-$6,200/month). Instead, aggregate Silver/Gold in-region and sync only ~40 GB/day of Gold Iceberg/Parquet metrics (~$120/month) via Cloud Interconnect / AWS Direct Connect partner peering.
+  2. Regional Ingestion & Kubernetes Compute Plane:
+     - AWS Region (us-east-1): Producers -> Amazon Kinesis Data Streams -> Flink/Spark Structured Streaming writing Apache Iceberg on S3 registered in AWS Glue Data Catalog. Ad-hoc SQL uses Amazon Athena; enterprise BI warehouse workloads land in Amazon Redshift (RA3 managed storage + S3 zero-ETL/COPY).
+     - GCP Region (us-central1): Producers -> Cloud Pub/Sub -> Cloud Dataflow (Apache Beam with event-time fixed windows + allowed lateness + dead-letter sink in GCS) writing partitioned/clustered BigQuery tables and Iceberg-compatible GCS exports.
+     - Kubernetes Control & Batch Plane (EKS + GKE):
+       * Airflow `KubernetesExecutor` launches one isolated pod per task, using on-demand system nodes for Scheduler/Triggerer and Karpenter/GKE Autopilot Spot nodes for worker pods.
+       * `SparkOperator` (`SparkApplication` CRDs) schedules dynamic-allocation Spark jobs: drivers on on-demand nodes (preventing OOM/preemption cascades) and executors on Spot nodes with `spark.kubernetes.executor.volumes` ephemeral NVMe scratch for shuffle spill.
+  3. Sub-Second Serving & Federated Federation (ClickHouse + Trino):
+     - User-Facing Sub-Second OLAP: ClickHouse cluster (3 shards x 2 replicas on NVMe SSDs) ingests compact enriched streams / Gold rollups into `ReplacingMergeTree` and `AggregatingMergeTree` tables, guaranteeing <150 ms p95 dashboard latency at 1,500 QPS.
+     - Cross-Cloud Federated Analytics: Trino coordinator + autoscaling worker deployment queries AWS Glue/Iceberg on S3, BigQuery Storage Read API, and ClickHouse via catalog connectors, pushing down predicates (`tenant_id`, `event_date`) to minimize cross-cloud scan bytes.
+  4. Security (IAM/VPC) & FinOps Guardrails:
+     - Identity Federation: Zero long-lived static IAM keys in Kubernetes Secrets. EKS uses IRSA (IAM Roles for Service Accounts) scoped to specific S3 prefixes and Glue databases; GKE uses Workload Identity bound to GCP Service Accounts; cross-cloud Trino uses short-lived OIDC STS tokens.
+     - Network Isolation: Private VPCs (`10.10.0.0/16` AWS, `10.20.0.0/16` GCP) linked via redundant HA VPN / Dedicated Interconnect; VPC Endpoints for S3/Glue/Kinesis and Private Google Access for GCS/BigQuery/Pub/Sub so traffic never traverses public endpoints.
+     - FinOps Controls: S3 Intelligent-Tiering + Iceberg snapshot expiration (`7d` snapshots, orphan file cleanup), BigQuery slot reservations + `maximum_bytes_billed` caps, Athena workgroup per-query scan limits (`50 GB`), and Kubernetes pod `ResourceQuota` + Spot fallback policies.
+tradeoffs:
+  - Keeping raw Bronze/Silver pipelines local to AWS and GCP avoids multi-TB daily cross-cloud egress bills, at the cost of maintaining dual ingestion stacks (Kinesis/Glue vs Pub/Sub/Dataflow) and federated Trino metadata governance.
+  - Using Airflow KubernetesExecutor plus SparkOperator eliminates idle cluster capacity and isolates dependency versions per DAG/job, while introducing 15-45 second pod cold-start latency compared to warm persistent pools.
+  - Serving customer-facing dashboards from ClickHouse rather than directly from Trino/Athena/BigQuery delivers predictable sub-second p95 latency under high concurrency, while requiring an extra Gold-tier sync pipeline and schema alignment.
+explanation: Processing raw telemetry in-region on AWS and GCP before syncing compact Gold Iceberg layers and ClickHouse rollups minimizes cross-cloud egress costs while Kubernetes-native Airflow/Spark and Trino/ClickHouse cleanly separate batch orchestration, federated SQL, and sub-second OLAP serving.
+---
+
+Design a production multi-cloud data platform spanning **AWS**, **GCP**, and **Kubernetes** for an analytics product receiving `20,000 events/sec` in AWS and `10,000 events/sec` in GCP, alongside sub-second customer dashboards (`1,500 QPS`, `<150 ms p95`).
+
+Your architecture must cover:
+
+1. Quantitative throughput, storage, shard/worker, and cross-cloud egress sizing.
+2. Regional pipelines on AWS (Kinesis, Glue Catalog, Athena, Redshift) and GCP (Pub/Sub, Dataflow/Apache Beam, BigQuery).
+3. Kubernetes execution via Airflow `KubernetesExecutor` and `SparkOperator` (spot vs on-demand node pool isolation and shuffle spill handling).
+4. Sub-second OLAP serving with ClickHouse and federated cross-cloud SQL with Trino, plus IAM (IRSA / Workload Identity), private VPC peering, and FinOps guardrails.

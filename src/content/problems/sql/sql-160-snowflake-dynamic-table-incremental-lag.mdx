@@ -1,0 +1,95 @@
+---
+id: sql-160-snowflake-dynamic-table-incremental-lag
+title: Snowflake Stream and Dynamic Table Incremental Revenue Refresh
+type: sql
+difficulty: intermediate
+module: warehouses-and-lakehouses
+tags:
+  - snowflake
+  - dynamic-tables
+  - streams
+  - incremental-refresh
+  - aggregation
+datasets:
+  - retail_orders
+  - retail_customers
+prompt: Simulate a Snowflake Stream and Dynamic Table incremental refresh by joining retail_orders to retail_customers on customer_id, applying a +2.00 late adjustment when invoice_id % 7 = 0, and aggregating by country (country, order_count, net_revenue, high_value_orders) ordered by net_revenue DESC, country ASC.
+starterCode: |
+  WITH staged_orders AS (
+    SELECT
+      c.country,
+      -- Compute final_total with +2.00 adjustment when o.invoice_id % 7 = 0
+      o.total AS final_total
+    FROM retail_orders o
+    JOIN retail_customers c
+      ON o.customer_id = c.customer_id
+  )
+  SELECT
+    country,
+    COUNT(*) AS order_count
+    -- Add net_revenue and high_value_orders
+  FROM staged_orders
+  GROUP BY country
+  ORDER BY net_revenue DESC, country ASC;
+hints:
+  - Use a CTE to compute final_total with CASE WHEN o.invoice_id % 7 = 0 THEN o.total + 2.00 ELSE o.total END while joining retail_orders to retail_customers on customer_id.
+  - Aggregate by c.country (or staged country) using COUNT(*) AS order_count and ROUND(SUM(final_total), 2) AS net_revenue.
+  - Count high-value orders via SUM(CASE WHEN final_total >= 10.00 THEN 1 ELSE 0 END) AS high_value_orders and sort by net_revenue DESC, country ASC.
+expectedQuery: |
+  WITH staged_orders AS (
+    SELECT
+      c.country,
+      CASE
+        WHEN o.invoice_id % 7 = 0 THEN o.total + 2.00
+        ELSE o.total
+      END AS final_total
+    FROM retail_orders o
+    JOIN retail_customers c
+      ON o.customer_id = c.customer_id
+  )
+  SELECT
+    country,
+    COUNT(*) AS order_count,
+    ROUND(SUM(final_total), 2) AS net_revenue,
+    SUM(CASE WHEN final_total >= 10.00 THEN 1 ELSE 0 END) AS high_value_orders
+  FROM staged_orders
+  GROUP BY country
+  ORDER BY net_revenue DESC, country ASC;
+orderByMatters: true
+solution: |
+  WITH staged_orders AS (
+    SELECT
+      c.country,
+      CASE
+        WHEN o.invoice_id % 7 = 0 THEN o.total + 2.00
+        ELSE o.total
+      END AS final_total
+    FROM retail_orders o
+    JOIN retail_customers c
+      ON o.customer_id = c.customer_id
+  )
+  SELECT
+    country,
+    COUNT(*) AS order_count,
+    ROUND(SUM(final_total), 2) AS net_revenue,
+    SUM(CASE WHEN final_total >= 10.00 THEN 1 ELSE 0 END) AS high_value_orders
+  FROM staged_orders
+  GROUP BY country
+  ORDER BY net_revenue DESC, country ASC;
+explanation: Computing the adjusted final_total inside a staging CTE mirrors how a Snowflake Dynamic Table incrementally recomputes downstream country aggregates when late CDC rows arrive via a Stream.
+---
+
+Simulate a Snowflake Stream + Dynamic Table incremental refresh over `retail_orders` joined to `retail_customers` on `customer_id`.
+
+Apply a simulated late-arriving fee adjustment of `+2.00` whenever `o.invoice_id % 7 = 0`:
+
+- `final_total = CASE WHEN o.invoice_id % 7 = 0 THEN o.total + 2.00 ELSE o.total END`
+
+Aggregate by `country` and return:
+
+- `country`
+- `order_count` (`COUNT(*)`)
+- `net_revenue` (`ROUND(SUM(final_total), 2)`)
+- `high_value_orders` (`SUM(CASE WHEN final_total >= 10.00 THEN 1 ELSE 0 END)`)
+
+Order results by `net_revenue DESC, country ASC`.

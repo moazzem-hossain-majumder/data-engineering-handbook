@@ -1,0 +1,114 @@
+---
+id: py-77-apache-beam-event-time-window-aggregator
+title: Apache Beam Fixed Event-Time Window and Allowed Lateness Aggregator
+type: python
+difficulty: advanced
+module: infrastructure-and-cloud
+tags:
+  - apache-beam
+  - dataflow
+  - streaming
+  - watermarks
+  - windowing
+prompt: Implement run_beam_fixed_window(events, window_sec, allowed_lateness_sec) to assign events to fixed event-time windows, drop events arriving past window_end + allowed_lateness_sec according to the event watermark, and aggregate kept values under (key, window_start) keys.
+starterCode: |
+  def run_beam_fixed_window(
+      events: list[dict[str, object]],
+      window_sec: int,
+      allowed_lateness_sec: int,
+  ) -> dict[str, object]:
+      # Each event: {"event_ts": int, "watermark": int, "key": str, "value": float}
+      # Return {"windows": {(key, window_start): rounded_sum}, "kept_count": int, "dropped_count": int}
+      raise NotImplementedError
+hints:
+  - Validate window_sec > 0 and allowed_lateness_sec >= 0, raising ValueError if violated.
+  - Compute window_start = (event_ts // window_sec) * window_sec and window_end = window_start + window_sec.
+  - Drop the event if watermark > window_end + allowed_lateness_sec; otherwise accumulate float(event["value"]) under (str(event["key"]), window_start) and round final sums to 2 decimal places.
+solution: |
+  def run_beam_fixed_window(
+      events: list[dict[str, object]],
+      window_sec: int,
+      allowed_lateness_sec: int,
+  ) -> dict[str, object]:
+      if window_sec <= 0 or allowed_lateness_sec < 0:
+          raise ValueError("window_sec must be > 0 and allowed_lateness_sec >= 0")
+
+      totals: dict[tuple[str, int], float] = {}
+      kept_count = 0
+      dropped_count = 0
+
+      for ev in events:
+          event_ts = int(ev["event_ts"])
+          watermark = int(ev["watermark"])
+          key = str(ev["key"])
+          value = float(ev["value"])
+
+          window_start = (event_ts // window_sec) * window_sec
+          window_end = window_start + window_sec
+
+          if watermark > window_end + allowed_lateness_sec:
+              dropped_count += 1
+              continue
+
+          kept_count += 1
+          bucket = (key, window_start)
+          totals[bucket] = totals.get(bucket, 0.0) + value
+
+      windows = {bucket: round(total, 2) for bucket, total in totals.items()}
+      return {
+          "windows": windows,
+          "kept_count": kept_count,
+          "dropped_count": dropped_count,
+      }
+tests: |
+  def test_aggregates_on_time_and_allowed_late_events():
+      events = [
+          {"event_ts": 10, "watermark": 20, "key": "us", "value": 12.345},
+          {"event_ts": 55, "watermark": 70, "key": "us", "value": 7.655},
+          {"event_ts": 59, "watermark": 90, "key": "us", "value": 5.0},
+          {"event_ts": 59, "watermark": 91, "key": "us", "value": 99.0},
+          {"event_ts": 65, "watermark": 100, "key": "eu", "value": 4.2},
+      ]
+      res = run_beam_fixed_window(events, window_sec=60, allowed_lateness_sec=30)
+      assert res["kept_count"] == 4
+      assert res["dropped_count"] == 1
+      assert res["windows"] == {("us", 0): 25.0, ("eu", 60): 4.2}
+
+
+  def test_empty_events_and_zero_allowed_lateness():
+      assert run_beam_fixed_window([], window_sec=60, allowed_lateness_sec=0) == {
+          "windows": {},
+          "kept_count": 0,
+          "dropped_count": 0,
+      }
+      events = [
+          {"event_ts": 15, "watermark": 60, "key": "k1", "value": 3.5},
+          {"event_ts": 15, "watermark": 61, "key": "k1", "value": 10.0},
+      ]
+      res = run_beam_fixed_window(events, window_sec=60, allowed_lateness_sec=0)
+      assert res["kept_count"] == 1
+      assert res["dropped_count"] == 1
+      assert res["windows"] == {("k1", 0): 3.5}
+
+
+  def test_invalid_window_parameters_raise_value_error():
+      for window_sec, lateness in [(0, 10), (-5, 10), (60, -1)]:
+          try:
+              run_beam_fixed_window([], window_sec=window_sec, allowed_lateness_sec=lateness)
+              assert False, "Expected ValueError"
+          except ValueError:
+              pass
+explanation: In Apache Beam and Google Cloud Dataflow, fixed event-time windows stay open until the watermark passes window_end + allowed_lateness, after which late arriving elements are expired and dropped rather than mutating closed state.
+---
+
+Implement `run_beam_fixed_window(events, window_sec, allowed_lateness_sec)` to simulate Apache Beam fixed event-time windowing with watermark-based lateness expiration.
+
+Each item in `events` is a dictionary with keys `event_ts` (int seconds), `watermark` (int seconds), `key` (str), and `value` (float).
+
+Requirements:
+
+- Validate `window_sec > 0` and `allowed_lateness_sec >= 0`, raising `ValueError` otherwise.
+- Compute `window_start = (event_ts // window_sec) * window_sec` and `window_end = window_start + window_sec`.
+- If `watermark > window_end + allowed_lateness_sec`, drop the event and increment `dropped_count`.
+- Otherwise, keep the event, increment `kept_count`, and sum `value` under `(key, window_start)`.
+- Round each window total to 2 decimal places and return `{"windows": windows, "kept_count": kept_count, "dropped_count": dropped_count}`.
