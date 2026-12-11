@@ -1,0 +1,316 @@
+---
+title: Azure Databricks, Synapse, and Microsoft Fabric
+description: Compare Azure Databricks, Azure Synapse Analytics, and Microsoft Fabric OneLake, deploy VNet-injected Databricks + Unity Catalog with Terraform, and model Azure serving costs.
+track: production
+module: infrastructure-and-cloud
+moduleNumber: 15
+order: 9
+difficulty: advanced
+estimatedMinutes: 25
+prerequisites:
+  - azure-data-factory-and-event-hubs
+  - databricks-lakehouse-architecture-and-unity-catalog
+  - terraform-iac-for-buckets-and-iam
+tags:
+  - azure
+  - azure-databricks
+  - synapse
+  - microsoft-fabric
+  - terraform
+lastReviewed: '2026-12-11'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Azure teams choosing a lakehouse transformation and analytics engine face three first-party and flagship services: **Azure Databricks**, **Azure Synapse Analytics**, and **Microsoft Fabric**. Selecting the wrong engine, skipping **VNet Injection** with Private Link, or running Power BI in **Import Mode** when **Direct Lake** fits creates duplicated storage pipelines and six-figure annual bills. Equally important, production Azure data teams provision `ADLS Gen2 + Databricks + Key Vault` declaratively using **Terraform (`azurerm`)** rather than portal clicks.
+
+## Core idea
+
+### 1. Comparing Azure Analytics Platforms
+
+| Capability            | Azure Databricks                      | Azure Synapse Analytics                | Microsoft Fabric (OneLake)           |
+| :-------------------- | :------------------------------------ | :------------------------------------- | :----------------------------------- |
+| **Core Engine**       | Photon Spark + Delta Lake + Unity     | Dedicated MPP SQL / Serverless / Spark | SaaS Capacity Units (F-SKUs) + Delta |
+| **Catalog & Lineage** | Unity Catalog (3-level + masking)     | Workspace metastore / Purview link     | OneLake unified tenant catalog       |
+| **Storage Location**  | Customer-owned ADLS Gen2 (`abfss://`) | Customer ADLS Gen2 + MPP disks         | OneLake SaaS storage + **Shortcuts** |
+| **Power BI Serving**  | DirectQuery / Serverless SQL / Import | DirectQuery / Import                   | **Direct Lake** (zero-copy Parquet)  |
+| **Best Workload Fit** | Heavy Spark/ML/CDC + multi-cloud IaC  | Legacy SQL Server DW migrations        | SaaS BI-first orgs standardizing CU  |
+
+Notice how **Fabric Shortcuts** mount external ADLS Gen2 Delta tables (written by Azure Databricks!) virtually into OneLake with zero physical file copies, allowing Power BI **Direct Lake** to stream Parquet columns straight from ADLS Gen2 into memory.
+
+### 2. Securing Azure Databricks (VNet Injection & Access Connector)
+
+1. **VNet Injection:** Deploys Databricks worker subnets inside your own Azure VNet rather than a Databricks-managed VNet, letting Network Security Groups (NSGs), custom route tables, and ExpressRoute firewalls control egress strictly.
+2. **Unity Catalog Access Connector:** A dedicated Azure resource carrying a System-Assigned Managed Identity that Unity Catalog uses to read/write ADLS Gen2 containers cleanly without exposing Storage Keys inside Databricks notebooks.
+
+### 3. Declarative Azure Infrastructure with Terraform (`azurerm`)
+
+Provision ADLS Gen2, Private Access defaults, and Azure Databricks workspaces declaratively in Git-reviewed HCL (`terraform fmt` -> `terraform validate` -> `terraform plan`):
+
+```hcl
+resource "azurerm_storage_account" "lake" {
+  name                            = "acmedatalakeprod01"
+  resource_group_name             = azurerm_resource_group.data.name
+  location                        = azurerm_resource_group.data.location
+  account_tier                    = "Standard"
+  account_replication_type        = "ZRS"
+  is_hns_enabled                  = true  # Mandatory for ADLS Gen2
+  public_network_access_enabled   = false # Enforces Private Endpoints
+  allow_nested_items_to_be_public = false
+}
+
+resource "azurerm_databricks_workspace" "analytics" {
+  name                        = "dbw-acme-prod"
+  resource_group_name         = azurerm_resource_group.data.name
+  location                    = azurerm_resource_group.data.location
+  sku                         = "premium" # Required for Unity Catalog & RBAC
+  managed_resource_group_name = "rg-dbw-acme-prod-managed"
+}
+```
+
+```mermaid
+flowchart LR
+  ADF["ADF + Event Hubs"] -->|"abfss:// Bronze/Silver"| ADLS["ADLS Gen2 (HNS=true, ZRS, Private Link)"]
+  DBW["Azure Databricks (VNet Injected + Premium SKU)"] -->|"Access Connector (Managed Identity)"| UC["Unity Catalog (Delta + Liquid Clustering)"]
+  UC --> ADLS
+  ADLS -.->|"Zero-Copy OneLake Shortcut"| Fabric["Microsoft Fabric / Power BI Direct Lake"]
+  DBW -->|"Serverless SQL Warehouse"| BI["BI Dashboards & Data Apps"]
+```
+
+## Worked example
+
+First, calculate total daily invoice volume and revenue across `retail_orders` in DuckDB SQL to benchmark how much compressed Parquet data a Gold mart produces when served by Databricks Serverless SQL vs Synapse Serverless ($5/TB scanned):
+
+```sql
+SELECT
+  billing_country,
+  COUNT(*) AS invoice_count,
+  ROUND(SUM(total), 2) AS gross_revenue,
+  ROUND(MIN(total), 2) AS min_order,
+  ROUND(MAX(total), 2) AS max_order
+FROM retail_orders
+GROUP BY billing_country
+ORDER BY gross_revenue DESC
+LIMIT 10;
+```
+
+DuckDB output:
+
+```text
+billing_country | invoice_count | gross_revenue | min_order | max_order
+----------------+---------------+---------------+-----------+----------
+USA             |            91 |        523.06 |      0.99 |     23.86
+Canada          |            56 |        303.96 |      0.99 |     13.86
+France          |            35 |        195.10 |      0.99 |     16.86
+Brazil          |            35 |        190.10 |      0.99 |     13.86
+Germany         |            28 |        156.48 |      0.99 |     14.86
+United Kingdom  |            21 |        112.85 |      0.99 |     13.86
+Czech Republic  |            14 |         90.24 |      0.99 |     25.86
+Portugal        |            14 |         77.24 |      0.99 |     13.86
+India           |            13 |         75.26 |      1.98 |     13.86
+Chile           |             7 |         46.62 |      0.99 |     17.91
+```
+
+Second, compare monthly Azure serving bills in Python across **Synapse Serverless SQL** (`$5/TB` scanned, minimum 10 MB/query rounding), **Databricks Serverless SQL Warehouse** (auto-stopped compute pools), and **Microsoft Fabric F8 Capacity** (`reserved vs pay-as-you-go`) for an analytics team running `25,000` dashboard queries scanning uncompacted vs Liquid-Clustered Delta tables:
+
+```python
+def compare_azure_serving_costs(
+    queries_per_month: int,
+    gb_scanned_per_query_unclustered: float,
+    clustering_pruning_factor: float,
+) -> dict[str, float]:
+    # 1. Synapse Serverless: $5 per TB scanned; Liquid Clustering/partition pruning cuts bytes scanned
+    unclustered_tb = (queries_per_month * gb_scanned_per_query_unclustered) / 1024.0
+    clustered_tb = unclustered_tb / clustering_pruning_factor
+    synapse_unclustered_usd = round(unclustered_tb * 5.0, 2)
+    synapse_clustered_usd = round(clustered_tb * 5.0, 2)
+
+    # 2. Databricks Serverless SQL Small (auto-stop 5m): 12 DBUs/hr * $0.70/DBU ~ $8.40/hr * ~180 active hrs/mo
+    dbx_serverless_usd = round(180 * 8.40, 2)
+
+    # 3. Microsoft Fabric F8 Reserved (~$0.18/CU-hr * 8 CUs * 730 hrs * 0.60 RI discount ~ $630/mo flat cap)
+    fabric_f8_reserved_usd = round(0.18 * 8 * 730 * 0.60, 2)
+
+    return {
+        "synapse_serverless_unclustered_usd": synapse_unclustered_usd,
+        "synapse_serverless_clustered_usd": synapse_clustered_usd,
+        "databricks_serverless_sql_usd": dbx_serverless_usd,
+        "fabric_f8_reserved_usd": fabric_f8_reserved_usd,
+    }
+
+
+print(compare_azure_serving_costs(25000, gb_scanned_per_query_unclustered=15.0, clustering_pruning_factor=10.0))
+```
+
+Python output:
+
+```text
+{'synapse_serverless_unclustered_usd': 1831.05, 'synapse_serverless_clustered_usd': 183.11, 'databricks_serverless_sql_usd': 1512.0, 'fabric_f8_reserved_usd': 630.72}
+```
+
+## Common mistakes
+
+- **Deploying Azure Databricks with the `standard` SKU instead of `premium`:** Symptom: Unity Catalog, Entra credential passthrough/ACL controls, and cluster policies stay locked out, forcing an awkward workspace upgrade later. Fix: always deploy `sku = "premium"` in Terraform.
+- **Querying Synapse Serverless SQL over millions of small unpartitioned JSON/CSV blobs:** Symptom: `$5/TB` bills explode alongside 10 MB minimum rounding per query and sluggish folder listing. Fix: materialize Parquet/Delta tables cleanly with Liquid Clustering or partition pruning before exposing Serverless views.
+- **Duplicating data physically between ADLS Gen2 Databricks Gold layers and Microsoft Fabric Lakehouses:** Symptom: engineering runs an extra nightly copy pipeline doubling storage bills and skewing metrics. Fix: create zero-copy **OneLake Shortcuts** directly pointing to Databricks Gold ADLS containers.
+- **Using Synapse Dedicated SQL Pools (legacy MPP DW) for bursty 2-hour/day ETL:** Symptom: Dedicated DWU nodes bill 24/7 unless paused explicitly, costing thousands per month even while idle overnight. Fix: reserve Dedicated Pools strictly for constant high-concurrency BI, or use Databricks Job/Serverless SQL pools.
+
+## Practice
+
+Design the complete Azure platform architecture, model Unity Catalog hierarchies, and verify Terraform IaC planning locally:
+
+- <a href={withBase('/problems/sys-18-azure-databricks-adf-delta-lakehouse/')}>Design an Enterprise Azure Lakehouse Platform</a>: integrate SHIR, Event Hubs, ADLS Gen2, Azure Databricks, and Power BI
+  Direct Lake.
+- <a href={withBase('/problems/mod-26-unity-catalog-three-level-medallion/')}>Design Unity Catalog Three-Level Namespace and Delta Medallion Governance</a>: structure catalogs, external locations, and
+  dynamic PII masking.
+- <a href={withBase('/labs/07-terraform-s3-iam-plan/')}>Lab 07: Terraform Cloud Storage & IAM Plan</a>: run `terraform fmt`, `validate`, and offline `plan` JSON assertions in Docker.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="infra-azure-databricks-fabric"
+  questions={[
+    {
+      id: 'q1-dbx-premium-uc',
+      prompt: 'Which Azure Databricks workspace SKU is required in Terraform to enable Unity Catalog and role-based access controls?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'standard',
+          explanation: 'Standard lacks Unity Catalog and enterprise RBAC controls.',
+        },
+        {
+          label: 'B',
+          text: 'premium',
+          explanation: 'Premium enables Unity Catalog, conditional access, and fine-grained workspace RBAC.',
+        },
+        {
+          label: 'C',
+          text: 'free_trial',
+          explanation: 'Community/trial environments do not support production Unity Catalog VNets.',
+        },
+        {
+          label: 'D',
+          text: 'legacy_hive',
+          explanation: 'No such Terraform SKU exists.',
+        },
+      ],
+    },
+    {
+      id: 'q2-fabric-shortcuts',
+      prompt: 'How do teams share Delta Gold tables produced by Azure Databricks into Microsoft Fabric / Power BI Direct Lake without copying Parquet files?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Create OneLake Shortcuts pointing directly to the existing ADLS Gen2 abfss:// Delta container.',
+          explanation: 'Shortcuts expose external ADLS Gen2 Delta tables inside Fabric Lakehouses with zero physical duplication.',
+        },
+        {
+          label: 'B',
+          text: 'Export nightly CSV dumps via FTP.',
+          explanation: 'CSV copies lose Delta schema/columnar performance and duplicate data.',
+        },
+        {
+          label: 'C',
+          text: 'Disable Hierarchical Namespace on ADLS Gen2.',
+          explanation: 'Shortcuts and Delta work directly with ADLS Gen2 HNS enabled.',
+        },
+        {
+          label: 'D',
+          text: 'Run ADF Mapping Data Flows every 60 seconds to duplicate rows.',
+          explanation: 'Physical duplication wastes compute and storage unnecessarily.',
+        },
+      ],
+    },
+    {
+      id: 'q3-vnet-injection',
+      prompt: 'Why do regulated enterprises configure VNet Injection when provisioning Azure Databricks?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'To bypass Azure Virtual Networks entirely.',
+          explanation: 'VNet Injection places Databricks clusters explicitly inside your own VNet.',
+        },
+        {
+          label: 'B',
+          text: 'To make Storage Account access keys public.',
+          explanation: 'It restricts network paths instead of opening public endpoints.',
+        },
+        {
+          label: 'C',
+          text: 'So Databricks worker subnets reside inside the customer-controlled VNet, enabling Private Link, NSGs, and custom firewall egress rules.',
+          explanation: 'Customer VNet control enforces zero-trust network governance across compute and storage.',
+        },
+        {
+          label: 'D',
+          text: 'Because Unity Catalog stores Python code in ExpressRoute routers.',
+          explanation: 'ExpressRoute handles private WAN traffic, not Unity Catalog metadata.',
+        },
+      ],
+    },
+    {
+      id: 'q4-synapse-serverless-cost',
+      prompt: 'What is the primary billing lever when running Azure Synapse Serverless SQL ($5/TB scanned)?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Total number of columns stored as uncompressed CSV.',
+          explanation: 'Uncompressed CSV forces full row reads and maximizes TB scanned!',
+        },
+        {
+          label: 'B',
+          text: 'Always keeping a 24/7 Dedicated SQL Pool running alongside.',
+          explanation: 'Dedicated Pools bill fixed DWU hours separately.',
+        },
+        {
+          label: 'C',
+          text: 'Using SELECT * on every Power BI refresh.',
+          explanation: 'SELECT * prevents columnar Parquet projection pruning.',
+        },
+        {
+          label: 'D',
+          text: 'Columnar Parquet/Delta formatting, partition pruning, and clustering so each query scans the smallest byte subset possible.',
+          explanation: 'Cutting scanned bytes by 10x drops Serverless SQL bills proportionally.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (Premium SKU required for Unity Catalog), 2-A (OneLake Shortcuts share ADLS Gen2 Delta zero-copy), 3-C (VNet
+    Injection enables Private Link and NSG egress control), 4-D (Parquet/Delta pruning minimizes TB scanned on Serverless SQL).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Microsoft Learn: Enable Unity Catalog on Azure Databricks',
+      url: 'https://learn.microsoft.com/en-us/azure/databricks/data-governance/unity-catalog/',
+      note: 'Access Connectors, Managed Identities, VNet Injection, and ADLS Gen2 External Locations.',
+    },
+    {
+      title: 'Microsoft Learn: OneLake Shortcuts and Architecture Overview',
+      url: 'https://learn.microsoft.com/en-us/fabric/onelake/onelake-overview',
+      note: 'Mounting ADLS Gen2 Delta tables zero-copy into Microsoft Fabric and Power BI Direct Lake.',
+    },
+    {
+      title: 'Terraform azurerm_storage_account Resource Reference',
+      url: 'https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/storage_account',
+      note: 'Declarative provisioning for is_hns_enabled, ZRS replication, and public_network_access_enabled.',
+    },
+  ]}
+/>

@@ -1,0 +1,58 @@
+---
+id: sys-18-azure-databricks-adf-delta-lakehouse
+title: Enterprise Azure Data Platform with ADF, Event Hubs, ADLS Gen2, and Databricks
+type: system-design
+difficulty: advanced
+module: infrastructure-and-cloud
+tags:
+  - azure
+  - databricks
+  - adls-gen2
+  - azure-data-factory
+  - event-hubs
+datasets:
+  - nyc_yellow_taxi
+  - retail_orders
+prompt: Design a production Azure Data Engineering platform combining on-premises SQL Server batch ingestion (500 GB/day incremental + 5 TB initial load) via Azure Data Factory, real-time telemetry (15,000 events/sec) via Azure Event Hubs, ADLS Gen2 Delta Lakehouse layers, Azure Databricks (Auto Loader, Unity Catalog, Workflows), and Power BI / Synapse serving under strict Private Link security.
+starterCode: |
+  1. Sizing & Throughput:
+     - Batch SQL Server: ...
+     - Streaming Event Hubs: ...
+  2. Ingestion (ADF SHIR + Event Hubs):
+     - ...
+  3. Storage & Governance (ADLS Gen2 + Unity Catalog):
+     - ...
+  4. Processing & Serving (Azure Databricks + Fabric/Power BI):
+     - ...
+hints:
+  - 'Deploy a Self-Hosted Integration Runtime (SHIR) VM pair inside the private VNet peered to on-premises SQL Server so ADF Copy Activity pulls incremental slices over Private Link into ADLS Gen2 Bronze without exposing databases publicly.'
+  - 'Enable Hierarchical Namespace (HNS) on ADLS Gen2 and split Bronze/Silver/Gold containers with Microsoft Entra Managed Identities, Azure Key Vault secret scopes, and Private Endpoints.'
+  - 'Use Azure Databricks Auto Loader (cloudFiles with Event Grid queue notifications) and Delta Live Tables / Workflows for Silver MERGE/CDF transformations, serving Power BI via Serverless SQL Warehouses or OneLake/Direct Lake.'
+solution: |
+  1. Back-of-Envelope Sizing:
+     - Batch SQL Server: 500 GB/day incremental across 120 tables; chunked across 8 parallel range partitions completes in ~40 minutes over a 2 Gbps ExpressRoute circuit (~250 MB/sec sustained).
+     - Event Hubs stream: 15,000 events/sec * 800 B JSON = 12 MB/sec (~1.04 TB/day raw, ~210 GB/day ZSTD Delta Parquet). Provision 16 Event Hubs partitions (~1 MB/sec ingress capacity per partition/Throughput Unit headroom).
+  2. Ingestion & Hybrid Connectivity:
+     - On-Premises Batch: ADF Metadata-Driven Pipeline lookups watermark table (`last_modified_at`) -> `ForEach` executes Copy Activity over HA Self-Hosted Integration Runtime (2 VM nodes) writing Parquet into ADLS Gen2 `abfss://bronze@...`.
+     - Streaming: Producers publish to Azure Event Hubs (Standard/Premium, Kafka protocol enabled, Capture archiving 5-minute Avro batches to Bronze).
+  3. Storage, Security & Governance:
+     - ADLS Gen2 storage accounts with `is_hns_enabled = true` (atomic directory renames for Delta `_delta_log`), Private Endpoints bound inside Hub-Spoke VNet subnets (`public_network_access_enabled = false`), lifecycle tiering shifting Bronze snapshots older than 30 days to Cool and 90 days to Cold.
+     - Azure Databricks workspace deployed with VNet Injection + Unity Catalog Access Connector (Managed Identity RBAC + POSIX ACLs) and Azure Key Vault for upstream secrets.
+  4. Processing, Orchestration & Serving:
+     - Databricks Auto Loader (`cloudFiles` backed by Azure Queue Storage notifications instead of O(N) directory listings) reads Bronze into Delta Lake Silver (`MERGE INTO` with Deletion Vectors and Liquid Clustering).
+     - Databricks Asset Bundles (`databricks.yml`) deploy multi-task Workflows and Lakeflow/DLT expectation gates (`expect_or_drop`) via GitHub Actions CI.
+     - Serverless SQL Warehouses (auto-stop 5 minutes) or Microsoft Fabric Direct Lake Shortcuts serve Gold tables to Power BI with zero data duplication.
+tradeoffs:
+  - ADF Copy Activity is ~5x-10x cheaper than ADF Mapping Data Flows for raw extract-and-land into ADLS Gen2; reserve Databricks Spark clusters for heavy Silver/Gold transformations.
+  - ADLS Gen2 File Notification mode (Event Grid + Queue) adds minimal Azure Queue setup but avoids millions of LIST API calls compared to Directory Listing mode as Bronze scales past millions of files.
+  - Deploying Private Endpoints for Storage, Event Hubs, and Key Vault eliminates public internet exposure and NAT Gateway egress charges, while adding DNS Private Resolver management overhead.
+explanation: Separating ADF orchestration/hybrid extraction from Spark/Delta processing in Azure Databricks keeps ingestion simple and cheap while preserving ACID lakehouse governance across Unity Catalog and ADLS Gen2.
+---
+
+An enterprise analytics team is standardizing on **Azure** for both legacy on-premises SQL Server ERP extracts (`500 GB/day` incremental) and `15,000 events/sec` application telemetry.
+
+Design the end-to-end architecture meeting these requirements:
+
+- Zero public internet exposure for databases, storage accounts, or Databricks compute planes.
+- Incremental checkpointed Bronze ingestion paired with automated Silver `MERGE` quality gates.
+- Unified RBAC governance and predictable monthly storage, ADF, Event Hubs, and Databricks compute costs.

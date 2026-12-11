@@ -1,0 +1,129 @@
+---
+id: mod-26-unity-catalog-three-level-medallion
+title: Databricks Unity Catalog Three-Level Namespace and Delta Medallion Governance
+type: modeling
+difficulty: intermediate
+module: warehouses-and-lakehouses
+tags:
+  - databricks
+  - unity-catalog
+  - delta-lake
+  - liquid-clustering
+  - governance
+datasets:
+  - retail_orders
+  - retail_customers
+  - retail_order_items
+prompt: 'Design a Databricks Unity Catalog three-level namespace (prod_retail.bronze, prod_retail.silver, prod_retail.gold) over external cloud object storage, configuring Delta Liquid Clustering (CLUSTER BY), Change Data Feed, Deletion Vectors, RBAC grants, and customer PII masking.'
+starterCode: |
+  -- Design storage credential / external location, catalog, schemas, Delta tables,
+  -- and column masking functions in Unity Catalog:
+
+  CREATE CATALOG IF NOT EXISTS prod_retail;
+  -- Add bronze, silver, gold schemas + tables with Delta properties & governance grants
+hints:
+  - 'Use a storage credential + EXTERNAL LOCATION per medallion layer (for example abfss://lake@acct.dfs.core.windows.net/silver/) before declaring schemas.'
+  - 'Enable delta.enableChangeDataFeed = true and delta.enableDeletionVectors = true on Silver tables and declare CLUSTER BY (billing_country, invoice_date) instead of rigid static Hive partitioning for evolving query patterns.'
+  - "Attach a Unity Catalog SQL column masking function (CASE WHEN is_account_group_member('pii_readers') THEN val ELSE sha2(val, 256) END) and grant USE CATALOG / USE SCHEMA / SELECT strictly per consumer persona."
+solution: |
+  -- 1. Storage boundary and three-level namespace setup
+  CREATE STORAGE CREDENTIAL IF NOT EXISTS sc_adls_retail_prod
+    WITH AZURE_MANAGED_IDENTITY (ACCESS_CONNECTOR_ID '/subscriptions/000/resourceGroups/rg-data/providers/Microsoft.Databricks/accessConnectors/uc-mi');
+
+  CREATE EXTERNAL LOCATION IF NOT EXISTS ext_retail_managed
+    URL 'abfss://lakehouse@acmeretailprod.dfs.core.windows.net/unity/prod_retail/'
+    WITH (STORAGE CREDENTIAL sc_adls_retail_prod);
+
+  CREATE CATALOG IF NOT EXISTS prod_retail
+    MANAGED LOCATION 'abfss://lakehouse@acmeretailprod.dfs.core.windows.net/unity/prod_retail/';
+
+  CREATE SCHEMA IF NOT EXISTS prod_retail.bronze;
+  CREATE SCHEMA IF NOT EXISTS prod_retail.silver;
+  CREATE SCHEMA IF NOT EXISTS prod_retail.gold;
+
+  -- 2. Bronze raw landing table with Auto Loader rescued data column
+  CREATE TABLE IF NOT EXISTS prod_retail.bronze.orders_raw (
+    invoice_id BIGINT,
+    customer_id BIGINT,
+    invoice_at TIMESTAMP,
+    billing_city STRING,
+    billing_country STRING,
+    total DOUBLE,
+    _ingested_at TIMESTAMP,
+    _source_file STRING,
+    _rescued_data STRING
+  )
+  USING DELTA
+  TBLPROPERTIES (
+    'delta.enableDeletionVectors' = 'true',
+    'delta.appendOnly' = 'true'
+  );
+
+  -- 3. Unity Catalog PII masking function applied at Silver/Gold boundary
+  CREATE FUNCTION IF NOT EXISTS prod_retail.silver.mask_customer_name(raw_name STRING)
+  RETURNS STRING
+  RETURN CASE
+    WHEN is_account_group_member('retail_pii_stewards') THEN raw_name
+    ELSE concat('masked_', substring(sha2(raw_name, 256), 1, 12))
+  END;
+
+  -- 4. Silver cleaned Delta table with Change Data Feed & Liquid Clustering
+  CREATE TABLE IF NOT EXISTS prod_retail.silver.dim_customers (
+    customer_id BIGINT NOT NULL,
+    first_name STRING MASK prod_retail.silver.mask_customer_name,
+    last_name STRING MASK prod_retail.silver.mask_customer_name,
+    city STRING,
+    state STRING,
+    country STRING NOT NULL,
+    support_rep_id BIGINT,
+    CONSTRAINT pk_dim_customers PRIMARY KEY (customer_id) RELY
+  )
+  USING DELTA
+  CLUSTER BY (country, customer_id)
+  TBLPROPERTIES (
+    'delta.enableChangeDataFeed' = 'true',
+    'delta.enableDeletionVectors' = 'true',
+    'delta.autoOptimize.optimizeWrite' = 'true'
+  );
+
+  CREATE TABLE IF NOT EXISTS prod_retail.silver.fct_orders (
+    invoice_id BIGINT NOT NULL,
+    customer_id BIGINT NOT NULL,
+    invoice_date DATE NOT NULL,
+    invoice_at TIMESTAMP NOT NULL,
+    billing_country STRING NOT NULL,
+    total DECIMAL(12, 2) NOT NULL,
+    CONSTRAINT pk_fct_orders PRIMARY KEY (invoice_id) RELY,
+    CONSTRAINT fk_fct_orders_customer FOREIGN KEY (customer_id) REFERENCES prod_retail.silver.dim_customers(customer_id) RELY
+  )
+  USING DELTA
+  CLUSTER BY (billing_country, invoice_date)
+  TBLPROPERTIES (
+    'delta.enableChangeDataFeed' = 'true',
+    'delta.enableDeletionVectors' = 'true'
+  );
+
+  -- 5. Gold country revenue mart + least-privilege RBAC grants
+  CREATE TABLE IF NOT EXISTS prod_retail.gold.mart_country_daily_revenue (
+    invoice_date DATE NOT NULL,
+    billing_country STRING NOT NULL,
+    order_count BIGINT NOT NULL,
+    gross_revenue DECIMAL(14, 2) NOT NULL
+  )
+  USING DELTA
+  CLUSTER BY (billing_country, invoice_date);
+
+  GRANT USE CATALOG ON CATALOG prod_retail TO `analysts`;
+  GRANT USE SCHEMA ON SCHEMA prod_retail.gold TO `analysts`;
+  GRANT SELECT ON SCHEMA prod_retail.gold TO `analysts`;
+rubric:
+  - 'Declares a three-level Unity Catalog hierarchy (prod_retail.bronze / silver / gold) backed by a managed location and storage credential.'
+  - 'Configures Delta Lake Liquid Clustering (CLUSTER BY), Change Data Feed (delta.enableChangeDataFeed), and Deletion Vectors cleanly in TBLPROPERTIES.'
+  - 'Applies dynamic Unity Catalog column masking for customer PII using group-membership predicates rather than duplicating physical tables.'
+  - 'Separates consumer RBAC permissions (granting USE CATALOG, USE SCHEMA, and SELECT on gold while restricting raw bronze/PII tables).'
+explanation: 'Unity Catalog eliminates workspace-local Hive metastore silos by attaching storage credentials, column masks, constraints, and Delta Lake optimizations (CDF, Deletion Vectors, Liquid Clustering) to one consistent catalog.schema.table hierarchy.'
+---
+
+You are migrating an enterprise retail warehouse from legacy Hive Metastore paths into **Databricks Unity Catalog** with Delta Lake.
+
+Design the catalog, schemas, Bronze/Silver/Gold tables, Delta `TBLPROPERTIES`, Liquid Clustering keys, PII column masking function, and least-privilege analyst grants over `retail_customers`, `retail_orders`, and `retail_order_items`.

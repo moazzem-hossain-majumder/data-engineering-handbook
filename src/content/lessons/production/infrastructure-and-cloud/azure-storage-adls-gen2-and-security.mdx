@@ -1,0 +1,294 @@
+---
+title: Azure Storage, ADLS Gen2, and Entra Security
+description: Architect Azure Data Lake Storage Gen2 with Hierarchical Namespace, abfss URIs, Hot/Cool/Cold/Archive tiers, Microsoft Entra ID Managed Identities, POSIX ACLs, Key Vault, and Private Endpoints.
+track: production
+module: infrastructure-and-cloud
+moduleNumber: 15
+order: 7
+difficulty: intermediate
+estimatedMinutes: 25
+prerequisites:
+  - cloud-object-storage-internals
+  - networking-vpcs-and-private-endpoints
+  - parquet-partition-and-storage-tiering
+tags:
+  - azure
+  - adls-gen2
+  - entra-id
+  - key-vault
+  - private-link
+lastReviewed: '2026-12-11'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Unlike AWS S3's flat key-value namespace, enterprise Azure data platforms rely on **Azure Data Lake Storage Gen2 (ADLS Gen2)** backed by a real directory hierarchy. Forgetting to enable **Hierarchical Namespace (HNS)** at creation time forces distributed Spark and Delta Lake committers to fall back to expensive `O(N)` copy-plus-delete directory renames, silently inflating transaction bills. Equally critical, misconfigured SAS tokens or missing **execute (`x`)** directory ACL bits break production jobs while exposing storage accounts publicly without Private Endpoints.
+
+## Core idea
+
+### 1. Hierarchical Namespace (HNS) & `abfss://` Protocol
+
+ADLS Gen2 adds a true hierarchical file system namespace onto Azure Blob Storage (`is_hns_enabled = true`):
+
+- **Atomic `O(1)` Directory Operations:** Spark and Hadoop committers rename `_temporary/` staging folders into target date partitions in one metadata operation (`1` transaction) instead of copying and deleting thousands of individual blobs (`2N` transactions).
+- **`abfss://` vs Legacy `wasbs://`:** Always configure Spark, Databricks, and Trino with Azure Blob File System Secure (`abfss://<container>@<account>.dfs.core.windows.net/<path>`). Legacy `wasbs://` hits the `.blob.` endpoint, lacks POSIX ACL enforcement, and performs poorly on metadata-heavy Delta scans.
+
+### 2. Azure Storage Access Tiers & Early-Deletion Penalties
+
+| Tier        | Typical Rate (per GB-mo) | Min Retention Window | Best Data Engineering Use Case                |
+| :---------- | :----------------------- | :------------------- | :-------------------------------------------- |
+| **Hot**     | ~$0.0184                 | None                 | Active Silver/Gold Delta tables & checkpoints |
+| **Cool**    | ~$0.0100                 | 30 days              | Bronze landing files queried 1-2x/month       |
+| **Cold**    | ~$0.0036                 | 90 days              | Historical compliance snapshots (> 90 days)   |
+| **Archive** | ~$0.0010                 | 180 days (offline)   | Deep regulatory archives (hours to rehydrate) |
+
+Deleting or overwriting a Cool, Cold, or Archive blob before its minimum retention window ends triggers an **early-deletion penalty** billed for the remaining days, so never write streaming micro-batches or frequent `MERGE` targets directly into Cool or Cold tiers.
+
+### 3. Entra ID Security, RBAC vs POSIX ACLs, Key Vault & Private Link
+
+1. **Microsoft Entra ID (formerly Azure AD) Identities:** Replace static Storage Account Access Keys and long-lived SAS tokens with **System- or User-Assigned Managed Identities** (and Service Principals with federated OIDC credentials in GitHub Actions).
+2. **Coarse Azure RBAC + Fine-Grained POSIX ACLs:** Assign `Storage Blob Data Contributor` at the container level for pipeline identities, or use directory-scoped **POSIX ACLs** (`rwx` access + default ACLs for inheritance). Crucially, reading `/silver/orders/part-000.parquet` via ACLs requires **`--x` (execute/traverse)** on `/` and `/silver`, plus **`r-x`** on `/silver/orders/`.
+3. **Azure Key Vault & Private Link:** Store third-party API keys and SQL passwords inside **Azure Key Vault**, bind storage accounts behind **Azure Private Endpoints** inside your VNet (`public_network_access_enabled = false`), and keep intra-region data traffic off the public internet.
+
+```mermaid
+flowchart LR
+  Entra["Microsoft Entra Managed Identity"] -->|"Scoped OAuth Token"| ACL["ADLS Gen2 Access Check (RBAC + POSIX r-x ACL)"]
+  Worker["Databricks / ADF Compute Subnet"] -->|"Private Link (Zero Public Exposure)"| PE["Private Endpoint (10.2.4.x)"]
+  PE --> ADLS["ADLS Gen2 (is_hns_enabled=true, abfss://)"]
+  ADLS -->|"Lifecycle Policy (30d/90d)"| Tiers["Hot -> Cool -> Cold Lifecycle Tiers"]
+```
+
+## Worked example
+
+First, inspect `wikimedia_pageviews` compressed volume distribution across Wikimedia projects in DuckDB SQL to identify which active vs cold projects benefit from lifecycle tiering vs remaining in `Hot`:
+
+```sql
+SELECT
+  project,
+  COUNT(*) AS page_records,
+  SUM(views) AS total_views,
+  ROUND(SUM(response_bytes) / (1024.0 * 1024.0), 2) AS raw_payload_mib,
+  CASE
+    WHEN SUM(views) >= 50000 THEN 'Hot (Active Serving)'
+    WHEN SUM(views) >= 10000 THEN 'Cool (30d+ Retention)'
+    ELSE 'Cold (90d+ Archive Candidate)'
+  END AS recommended_adls_tier
+FROM wikimedia_pageviews
+GROUP BY project
+ORDER BY total_views DESC
+LIMIT 10;
+```
+
+DuckDB output:
+
+```text
+project | page_records | total_views | raw_payload_mib | recommended_adls_tier
+--------+--------------+-------------+-----------------+------------------------------
+en      |        15463 |     5303477 |         2105.75 | Hot (Active Serving)
+en.m    |         7322 |     2878366 |          436.68 | Hot (Active Serving)
+en.d    |          231 |      366556 |           12.31 | Hot (Active Serving)
+en.q    |          118 |      122625 |            6.62 | Hot (Active Serving)
+en.b    |          121 |       30365 |            3.87 | Cool (30d+ Retention)
+en.n    |           49 |       21431 |            1.40 | Cool (30d+ Retention)
+en.s    |          162 |       18530 |            4.25 | Cool (30d+ Retention)
+en.v    |           15 |        1536 |            0.29 | Cold (90d+ Archive Candidate)
+```
+
+Second, quantify both **ADLS Gen2 HNS directory-rename transaction savings** (`O(1)` vs `O(2N)` flat blob) and **early-deletion penalties** for Cool/Cold tiers in Python:
+
+```python
+def compare_adls_hns_vs_flat(num_part_files: int) -> dict[str, int]:
+    # Flat blob commit performs Copy + Delete per file; HNS commits in 1 directory rename
+    flat_txns = num_part_files * 2 + 1
+    hns_txns = 2
+    return {"files": num_part_files, "flat_blob_txns": flat_txns, "adls_hns_txns": hns_txns}
+
+
+def calculate_tier_cost_with_penalty(size_gb: float, tier: str, deleted_at_day: int | None) -> float:
+    rates = {"hot": 0.0184, "cool": 0.0100, "cold": 0.0036}
+    min_days = {"hot": 0, "cool": 30, "cold": 90}
+    cost = size_gb * rates[tier]
+    if deleted_at_day is not None and deleted_at_day < min_days[tier]:
+        cost += size_gb * rates[tier] * ((min_days[tier] - deleted_at_day) / 30.0)
+    return round(cost, 2)
+
+
+print("Rename transactions:", compare_adls_hns_vs_flat(2500))
+print("5 TB Cool deleted day 5 ($):", calculate_tier_cost_with_penalty(5000, "cool", deleted_at_day=5))
+print("5 TB Cool kept 30+ days ($):", calculate_tier_cost_with_penalty(5000, "cool", deleted_at_day=None))
+```
+
+Python output:
+
+```text
+Rename transactions: {'files': 2500, 'flat_blob_txns': 5001, 'adls_hns_txns': 2}
+5 TB Cool deleted day 5 ($): 91.67
+5 TB Cool kept 30+ days ($): 50.0
+```
+
+## Common mistakes
+
+- **Provisioning a standard Blob Storage account with `is_hns_enabled = false`:** Symptom: ADLS Gen2 cannot be retrofitted cleanly later without migrating terabytes, Spark renames crawl, and POSIX directory ACLs do not work. Fix: set `is_hns_enabled = true` on every lakehouse storage account at Terraform creation time.
+- **Granting `r--` ACL permissions without execute (`x`) on parent directories:** Symptom: analysts fail with `403 AuthorizationPermissionMismatch` even though leaf files have `r--`. Fix: apply `--x` traversal bits across ancestor directories plus default (`d:`) ACL entries for new subdirectories.
+- **Putting mutable Silver/Gold Delta tables on the `Cool` storage tier:** Symptom: `OPTIMIZE`, `VACUUM`, and frequent `MERGE` overwrites trigger 30-day early-deletion penalties and double storage cost. Fix: keep active Delta tables in `Hot` and apply lifecycle tiering strictly to immutable `Bronze/` files older than 30 to 90 days.
+- **Using static Storage Account Access Keys inside notebooks or CI scripts:** Symptom: full root-equivalent bucket access leaks in logs and cannot be scoped per dataset. Fix: authenticate exclusively via Entra ID Managed Identities (`Storage Blob Data Reader` / `Contributor`) and Azure Key Vault.
+
+## Practice
+
+Validate `abfss://` URIs, audit POSIX ACL masks, and estimate Azure tiering + early-deletion costs across these problems:
+
+- <a href={withBase('/problems/py-73-azure-adls-abfss-tier-and-acl-auditor/')}>Audit Azure ADLS Gen2 ABFSS URIs, POSIX ACLs, and Storage Tier Costs</a>: build a URI validator, ACL traversal checker,
+  and lifecycle penalty calculator in Python.
+- <a href={withBase('/problems/sql-137-wikimedia-hot-vs-cold-tier-bytes/')}>Classify Hot vs Cold Storage Tiers by Pageview Volume</a>: quantify hot/cold byte ratios over `wikimedia_pageviews`.
+- <a href={withBase('/problems/sys-18-azure-databricks-adf-delta-lakehouse/')}>Design an Enterprise Azure Lakehouse Platform</a>: combine Private Endpoints, Entra Managed Identities, ADLS Gen2, and
+  Databricks.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="infra-azure-adls-security"
+  questions={[
+    {
+      id: 'q1-hns-atomic-rename',
+      prompt: 'Why is enabling Hierarchical Namespace (HNS) critical for Spark and Delta Lake workloads on Azure?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'HNS disables TLS encryption for faster speeds.',
+          explanation: 'TLS remains enforced via abfss:// regardless of HNS.',
+        },
+        {
+          label: 'B',
+          text: 'HNS turns multi-thousand-file Spark staging directory renames into O(1) atomic metadata operations and enables POSIX directory ACLs.',
+          explanation: 'Without HNS, flat Blob Storage must copy and delete every individual file sequentially.',
+        },
+        {
+          label: 'C',
+          text: 'HNS converts Parquet rows into PostgreSQL tables automatically.',
+          explanation: 'HNS organizes cloud object paths inside Blob Storage.',
+        },
+        {
+          label: 'D',
+          text: 'HNS eliminates Azure billing for stored gigabytes.',
+          explanation: 'Standard GB-month rates still apply, though rename transaction costs plummet.',
+        },
+      ],
+    },
+    {
+      id: 'q2-acl-execute',
+      prompt: 'A user has POSIX ACL "r--" on /silver/orders/part-0.parquet and "---" on /silver. Why does reading the file fail?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Because Parquet requires write ("w") permission to read.',
+          explanation: 'Readers do not require write access.',
+        },
+        {
+          label: 'B',
+          text: 'Because abfss:// only works with Storage Account Master Keys.',
+          explanation: 'abfss:// is specifically designed for Entra ID OAuth and ACLs.',
+        },
+        {
+          label: 'C',
+          text: 'Every parent directory along the path requires the execute ("--x") bit so Entra ACL evaluation can traverse into child folders.',
+          explanation: 'Both traversal (--x) on ancestor directories and read (r--) on target files are mandatory.',
+        },
+        {
+          label: 'D',
+          text: 'Because Cool tier objects block ACL checks.',
+          explanation: 'Access tiers affect storage pricing and latency, not POSIX permission semantics.',
+        },
+      ],
+    },
+    {
+      id: 'q3-cool-delta-trap',
+      prompt: 'What happens if you store a frequently updated Delta MERGE table on the ADLS Cool or Cold access tier?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Deleting or compacting files before the 30-day Cool (or 90-day Cold) minimum triggers early-deletion penalties alongside higher per-GB read charges.',
+          explanation: 'Only immutable Bronze archives untouched for 30+ or 90+ days save money in Cool/Cold.',
+        },
+        {
+          label: 'B',
+          text: 'Delta switches automatically to Archive mode.',
+          explanation: 'Lifecycle transitions follow explicit storage policies.',
+        },
+        {
+          label: 'C',
+          text: 'Cool tier removes _delta_log files.',
+          explanation: 'Tiers preserve all committed files identically.',
+        },
+        {
+          label: 'D',
+          text: 'Nothing; Cool tier has zero minimum retention penalty.',
+          explanation: 'Cool enforces a 30-day minimum, Cold 90 days, and Archive 180 days.',
+        },
+      ],
+    },
+    {
+      id: 'q4-private-link',
+      prompt: 'How do teams eliminate public internet exposure between Azure Databricks compute subnets and ADLS Gen2?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Distribute static account connection strings over email.',
+          explanation: 'Static keys bypass least-privilege identity auditing and increase breach blast radius.',
+        },
+        {
+          label: 'B',
+          text: 'Allow 0.0.0.0/0 firewall rules on the storage account.',
+          explanation: 'Allowing 0.0.0.0/0 exposes the endpoint publicly.',
+        },
+        {
+          label: 'C',
+          text: 'Switch from abfss:// to HTTP.',
+          explanation: 'Plain HTTP is rejected by modern storage policies.',
+        },
+        {
+          label: 'D',
+          text: 'Attach an Azure Private Endpoint inside the VNet, set public_network_access_enabled = false, and authenticate via Entra Managed Identity.',
+          explanation: 'Private Link routes storage traffic entirely over the Microsoft private backbone.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (HNS enables O(1) renames and POSIX ACLs), 2-C (POSIX traversal needs --x on ancestor directories), 3-A (Cool/Cold
+    penalizes early file deletes from frequent MERGE/VACUUM), 4-D (Private Endpoints + Entra Managed Identity keep traffic off the public internet).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Microsoft Learn: Introduction to Azure Data Lake Storage Gen2',
+      url: 'https://learn.microsoft.com/en-us/azure/storage/blobs/data-lake-storage-introduction',
+      note: 'Hierarchical Namespace architecture, abfss:// driver behavior, and transaction scaling.',
+    },
+    {
+      title: 'Microsoft Learn: Access Control in ADLS Gen2 (Azure RBAC & POSIX ACLs)',
+      url: 'https://learn.microsoft.com/en-us/azure/storage/blobs/data-lake-storage-access-control',
+      note: 'How Entra ID permissions combine coarse RBAC roles with directory traversal ACLs.',
+    },
+    {
+      title: 'Microsoft Learn: Azure Blob Storage Access Tiers (Hot, Cool, Cold, Archive)',
+      url: 'https://learn.microsoft.com/en-us/azure/storage/blobs/access-tiers-overview',
+      note: 'Minimum retention rules, early-deletion penalties, and lifecycle policy guidelines.',
+    },
+  ]}
+/>

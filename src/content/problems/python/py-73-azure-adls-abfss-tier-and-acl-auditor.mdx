@@ -1,0 +1,116 @@
+---
+id: py-73-azure-adls-abfss-tier-and-acl-auditor
+title: Audit Azure ADLS Gen2 ABFSS URIs, POSIX ACLs, and Storage Tier Costs
+type: python
+difficulty: intermediate
+module: infrastructure-and-cloud
+tags:
+  - azure
+  - adls-gen2
+  - storage-tiers
+  - acl
+  - finops
+prompt: Implement audit_adls_path(uri, acl_entries, objects) to validate abfss:// URIs, check POSIX ACL execute+read permissions, and calculate monthly Hot/Cool/Cold/Archive cost including early-deletion penalties.
+starterCode: |
+  def audit_adls_path(
+      uri: str,
+      principal_id: str,
+      acl_entries: dict[str, str],
+      objects: list[dict[str, object]],
+  ) -> dict[str, object]:
+      # objects items: {"size_gb": float, "tier": "hot"|"cool"|"cold"|"archive", "age_days": int, "deleted_early": bool}
+      raise NotImplementedError
+hints:
+  - 'Validate uri matches ^abfss://([^@]+)@([a-z0-9]{3,24})\.dfs\.core\.windows\.net(/.*)?$ using regex.'
+  - 'Look up acl_entries.get(principal_id, "---"); principal can read directory data only if both "r" and "x" are present (e.g., "r-x" or "rwx").'
+  - 'Use rates per GB-month {"hot": 0.0184, "cool": 0.0100, "cold": 0.0036, "archive": 0.0010} and min retention days {"hot": 0, "cool": 30, "cold": 90, "archive": 180}. If deleted_early and age_days < min_days, add penalty = size_gb * rate * ((min_days - age_days) / 30.0).'
+solution: |
+  import re
+
+  ABFSS_RE = re.compile(
+      r"^abfss://([a-z0-9](?:[a-z0-9-]{1,61}[a-z0-9])?)@([a-z0-9]{3,24})\.dfs\.core\.windows\.net(/.*)?$"
+  )
+  RATES_PER_GB = {"hot": 0.0184, "cool": 0.0100, "cold": 0.0036, "archive": 0.0010}
+  MIN_DAYS = {"hot": 0, "cool": 30, "cold": 90, "archive": 180}
+
+
+  def audit_adls_path(
+      uri: str,
+      principal_id: str,
+      acl_entries: dict[str, str],
+      objects: list[dict[str, object]],
+  ) -> dict[str, object]:
+      m = ABFSS_RE.match(uri.strip())
+      if not m:
+          raise ValueError(f"Invalid ADLS Gen2 ABFSS URI: {uri}")
+
+      container, account, rel_path = m.group(1), m.group(2), (m.group(3) or "/")
+      perm = acl_entries.get(principal_id, "---")
+      can_read = "r" in perm and "x" in perm
+
+      monthly_usd = 0.0
+      penalty_usd = 0.0
+      for obj in objects:
+          size_gb = float(obj["size_gb"])
+          tier = str(obj["tier"]).lower()
+          if tier not in RATES_PER_GB:
+              raise ValueError(f"Unknown ADLS tier: {tier}")
+          rate = RATES_PER_GB[tier]
+          monthly_usd += size_gb * rate
+          age_days = int(obj.get("age_days", 0))
+          if bool(obj.get("deleted_early", False)) and age_days < MIN_DAYS[tier]:
+              penalty_usd += size_gb * rate * ((MIN_DAYS[tier] - age_days) / 30.0)
+
+      return {
+          "container": container,
+          "account": account,
+          "path": rel_path,
+          "can_read": can_read,
+          "monthly_storage_usd": round(monthly_usd, 2),
+          "early_deletion_penalty_usd": round(penalty_usd, 2),
+          "total_usd": round(monthly_usd + penalty_usd, 2),
+      }
+tests: |
+  def test_validates_abfss_acl_and_early_deletion_penalty():
+      res = audit_adls_path(
+          uri="abfss://lakehouse@acmedataprod01.dfs.core.windows.net/silver/orders",
+          principal_id="sp-databricks-etl",
+          acl_entries={"sp-databricks-etl": "r-x"},
+          objects=[
+              {"size_gb": 1000.0, "tier": "hot", "age_days": 5, "deleted_early": True},
+              {"size_gb": 1000.0, "tier": "cool", "age_days": 15, "deleted_early": True},
+          ],
+      )
+      assert res["container"] == "lakehouse"
+      assert res["account"] == "acmedataprod01"
+      assert res["path"] == "/silver/orders"
+      assert res["can_read"] is True
+      assert res["monthly_storage_usd"] == 28.40
+      assert res["early_deletion_penalty_usd"] == 5.00
+      assert res["total_usd"] == 33.40
+
+
+  def test_rejects_wasbs_and_missing_execute_bit():
+      try:
+          audit_adls_path("wasbs://lake@acct.blob.core.windows.net/raw", "sp-1", {}, [])
+          assert False, "Expected ValueError"
+      except ValueError:
+          pass
+
+      res = audit_adls_path(
+          "abfss://lake@acmedataprod01.dfs.core.windows.net/gold",
+          "sp-reader",
+          {"sp-reader": "r--"},
+          [],
+      )
+      assert res["can_read"] is False
+explanation: ADLS Gen2 requires both read (r) and traverse execute (x) POSIX bits across hierarchical directories and penalizes deleting Cool/Cold/Archive blobs before their minimum 30/90/180-day windows.
+---
+
+Implement `audit_adls_path(uri, principal_id, acl_entries, objects)`.
+
+Requirements:
+
+- Validate `uri` follows `abfss://<container>@<account>.dfs.core.windows.net/<path>` (raising `ValueError` on `wasbs://` or malformed accounts).
+- Check `acl_entries.get(principal_id, "---")`: directory traversal + read requires both `'r'` and `'x'`.
+- Sum monthly storage across `objects` using GB-month rates (`hot: 0.0184`, `cool: 0.0100`, `cold: 0.0036`, `archive: 0.0010`) plus early-deletion charges when `deleted_early=True` before minimum retention (`cool: 30`, `cold: 90`, `archive: 180` days).

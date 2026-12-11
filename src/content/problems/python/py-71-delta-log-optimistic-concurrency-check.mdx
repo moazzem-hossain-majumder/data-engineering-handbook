@@ -1,0 +1,106 @@
+---
+id: py-71-delta-log-optimistic-concurrency-check
+title: Check Delta Log Optimistic Concurrency Commit Conflicts
+type: python
+difficulty: intermediate
+module: warehouses-and-lakehouses
+tags:
+  - delta-lake
+  - concurrency
+  - acid
+  - transaction-log
+prompt: Implement detect_delta_commit_conflict(read_partitions, concurrent_commits, candidate_commit) to simulate Delta Lake Optimistic Concurrency Control across overlapping partition writes.
+starterCode: |
+  def detect_delta_commit_conflict(
+      read_partitions: set[str] | None,
+      concurrent_commits: list[dict[str, object]],
+      candidate_commit: dict[str, object],
+  ) -> dict[str, object]:
+      # Return {"conflict": bool, "reasons": sorted list[str], "winning_version": int}
+      raise NotImplementedError
+hints:
+  - 'If read_partitions is None, treat the candidate read scope as whole-table ("*"). Any concurrent commit adding or removing files overlaps a whole-table read unless the candidate is blind append-only (candidate read_partitions is empty set()).'
+  - 'Two concurrent commits conflict on metadataChanged if any concurrent commit has metadata_changed=True. They conflict on data removal/update when a concurrent commit removes a file in a partition covered by read_partitions (or adds a file in a read partition when candidate_is_idempotent_overwrite=False).'
+  - 'Specifically track four checks: metadata changed concurrently -> "metadata_changed"; concurrent remove in read_partitions -> "concurrent_delete_in_read_scope"; concurrent add in read_partitions when not blind append -> "concurrent_append_in_read_scope". Return conflict=bool(reasons), sorted unique reasons, and winning_version=latest concurrent version + 1 if not conflict else latest concurrent version.'
+solution: |
+  def detect_delta_commit_conflict(
+      read_partitions: set[str] | None,
+      concurrent_commits: list[dict[str, object]],
+      candidate_commit: dict[str, object],
+  ) -> dict[str, object]:
+      if not concurrent_commits:
+          base_v = int(candidate_commit.get("base_version", 0))
+          return {"conflict": False, "reasons": [], "winning_version": base_v + 1}
+
+      reasons: set[str] = set()
+      max_version = max(int(c["version"]) for c in concurrent_commits)
+      is_blind_append = bool(candidate_commit.get("blind_append", False))
+
+      def _intersects(part: str) -> bool:
+          if is_blind_append:
+              return False
+          if read_partitions is None:
+              return True
+          return part in read_partitions
+
+      for commit in concurrent_commits:
+          if bool(commit.get("metadata_changed", False)):
+              reasons.add("metadata_changed")
+          for p in commit.get("removed_partitions", []):
+              if _intersects(str(p)):
+                  reasons.add("concurrent_delete_in_read_scope")
+          for p in commit.get("added_partitions", []):
+              if _intersects(str(p)):
+                  reasons.add("concurrent_append_in_read_scope")
+
+      has_conflict = len(reasons) > 0
+      return {
+          "conflict": has_conflict,
+          "reasons": sorted(reasons),
+          "winning_version": max_version if has_conflict else max_version + 1,
+      }
+tests: |
+  def test_disjoint_partition_merges_and_blind_appends_succeed():
+      res = detect_delta_commit_conflict(
+          read_partitions={"dt=2024-01-16"},
+          concurrent_commits=[
+              {"version": 11, "metadata_changed": False, "added_partitions": ["dt=2024-01-15"], "removed_partitions": ["dt=2024-01-15"]},
+          ],
+          candidate_commit={"base_version": 10, "blind_append": False},
+      )
+      assert res == {"conflict": False, "reasons": [], "winning_version": 12}
+
+      blind = detect_delta_commit_conflict(
+          read_partitions=None,
+          concurrent_commits=[
+              {"version": 11, "metadata_changed": False, "added_partitions": ["dt=2024-01-15"], "removed_partitions": ["dt=2024-01-15"]},
+          ],
+          candidate_commit={"base_version": 10, "blind_append": True},
+      )
+      assert blind == {"conflict": False, "reasons": [], "winning_version": 12}
+
+
+  def test_overlapping_delete_or_metadata_change_aborts():
+      res = detect_delta_commit_conflict(
+          read_partitions={"dt=2024-01-15"},
+          concurrent_commits=[
+              {"version": 11, "metadata_changed": True, "added_partitions": [], "removed_partitions": ["dt=2024-01-15"]},
+          ],
+          candidate_commit={"base_version": 10, "blind_append": False},
+      )
+      assert res == {
+          "conflict": True,
+          "reasons": ["concurrent_delete_in_read_scope", "metadata_changed"],
+          "winning_version": 11,
+      }
+explanation: Delta Lake uses partition-level read isolation in _delta_log so disjoint MERGE jobs and blind INSERTs commit cleanly via log rebasing without coarse whole-table locks.
+---
+
+Implement `detect_delta_commit_conflict(read_partitions, concurrent_commits, candidate_commit)`.
+
+Requirements:
+
+- `read_partitions`: `set[str]` of partitions scanned by the candidate transaction, or `None` to denote a full-table scan.
+- `concurrent_commits`: list of commits `{version, metadata_changed, added_partitions, removed_partitions}` that landed after the candidate's read snapshot.
+- If `candidate_commit.get("blind_append")` is `True`, data adds/removes never conflict with the read scope; only `metadata_changed` causes a conflict.
+- Otherwise collect applicable reasons (`metadata_changed`, `concurrent_delete_in_read_scope`, `concurrent_append_in_read_scope`) and return `{"conflict": bool, "reasons": sorted list, "winning_version": int}` (`max_version + 1` on success, `max_version` on conflict).

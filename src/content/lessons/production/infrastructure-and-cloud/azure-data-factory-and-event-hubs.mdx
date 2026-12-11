@@ -1,0 +1,303 @@
+---
+title: Azure Data Factory and Event Hubs Pipelines
+description: Build metadata-driven hybrid batch ELT pipelines in Azure Data Factory using Self-Hosted Integration Runtimes, and stream high-throughput Kafka-compatible events through Azure Event Hubs.
+track: production
+module: infrastructure-and-cloud
+moduleNumber: 15
+order: 8
+difficulty: intermediate
+estimatedMinutes: 25
+prerequisites:
+  - azure-storage-adls-gen2-and-security
+  - dags-dependencies-and-idempotency
+  - kafka-architecture-topics-and-partitions
+tags:
+  - azure
+  - azure-data-factory
+  - event-hubs
+  - shir
+  - hybrid-elt
+lastReviewed: '2026-12-11'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+In real enterprise Azure migrations, data arrives from two worlds simultaneously: legacy on-premises SQL Server/Oracle ERP tables behind corporate firewalls, and real-time mobile/IoT clickstreams. **Azure Data Factory (ADF)** orchestrates hybrid batch extraction without writing custom glue scripts for 200 tables, while **Azure Event Hubs** acts as Azure's managed distributed log supporting native **Apache Kafka** clients. Understanding when ADF **Copy Activity** beats **Mapping Data Flows** (and how Event Hubs Capture feeds Bronze lakes) prevents massive orchestration cost overruns.
+
+## Core idea
+
+### 1. Azure Data Factory Core Architecture
+
+ADF organizes data movement around five declarative primitives:
+
+- **Linked Services:** Connection definitions (SQL Server, Snowflake, Key Vault, ADLS Gen2 via Managed Identity).
+- **Datasets & Pipelines:** Parameterized JSON contracts describing input/output schemas and DAG steps (**Activities**: `Lookup`, `ForEach`, `Copy`, `DatabricksNotebook`, `Script`).
+- **Integration Runtimes (IR):** The compute bridge moving bytes:
+  - **Azure IR (Serverless Cloud):** Transfers data between public or Private-Link-enabled Azure cloud services.
+  - **Managed VNet Azure IR:** Provisions ephemeral private compute inside a managed VNet for zero-public-internet cloud sources.
+  - **Self-Hosted Integration Runtime (SHIR):** Lightweight agent installed on VMs inside an on-premises network or private hub VNet. SHIR opens **outbound HTTPS (port 443)** only, pulling internal SQL Server rows directly over ExpressRoute/VPN into ADLS Gen2 without inbound firewall holes.
+
+### 2. Metadata-Driven ELT & Cost Trap: Copy Activity vs Mapping Data Flows
+
+Rather than maintaining 150 separate copy pipelines, configure one **Metadata Control Table** (`source_schema, source_table, watermark_column, last_watermark, active_flag`) -> `Lookup` active tables -> `ForEach (batchCount=8)` running parameterized **Copy Activity** (`WHERE updated_at > @watermark` -> ADLS Gen2 Parquet) -> `Stored Procedure / Script` committing the new watermark safely after file verification.
+
+Crucially, separate **ADF Copy Activity** (serverless data movement billed lightly per DIU-hour) from **ADF Mapping Data Flows** (which spin up slow, pricey Spark clusters behind the scenes with multi-minute startup latency). Use ADF Copy Activity for cheap raw extraction into Bronze, and run transformations in **Azure Databricks** or **dbt**.
+
+### 3. Azure Event Hubs (Managed Kafka-Compatible Streaming)
+
+**Azure Event Hubs** provides partitioned append-only event streaming with a drop-in **Kafka endpoint** on port `9093` (SASL/OAuth over TLS):
+
+- **Partitions & Consumer Groups:** Key producers (`partitionKey = device_id`) identically to Kafka so ordered updates hit the same partition while isolated **Consumer Groups** (e.g., `flink-alerts` vs `lakehouse-sink`) maintain independent offsets.
+- **Event Hubs Capture:** Built-in zero-code auto-archival flushing raw Avro/Parquet micro-batches every N minutes or MB straight into ADLS Gen2 Bronze for replayable backfills.
+- **Throughput / Processing Units:** Provision Standard Throughput Units (`1 MB/s` or `1,000 events/s` ingress per TU) or Premium/Dedicated clusters with predictable isolated partitions and Private Endpoints.
+
+```mermaid
+flowchart LR
+  OnPrem["On-Prem SQL Server / ERP"] -->|"SHIR Outbound 443 + Watermark"| Copy["ADF Metadata ForEach Copy Activity"]
+  Copy -->|"Parquet Partitioned Bronze"| ADLS["ADLS Gen2 (abfss://bronze/)"]
+  Producers["App / IoT Producers"] -->|"Kafka Protocol (TLS 9093)"| EH["Azure Event Hubs (Partitioned Log + Consumer Groups)"]
+  EH -->|"Event Hubs Capture (5m Window)"| ADLS
+  EH -->|"Low-Latency Stream"| Stream["Spark / Flink / Databricks Alerts"]
+  ADLS -->|"Triggers Databricks Activity"| Silver["Silver Delta Merge"]
+```
+
+## Worked example
+
+First, query `usgs_earthquakes` in DuckDB SQL to build a metadata-driven watermark checkpoint table and compute the incremental batch slice (`occurred_at > stored_watermark AND occurred_at <= target_window_end`) across seismic stations:
+
+```sql
+WITH watermark_control AS (
+  SELECT 'earthquake_feed' AS pipeline_name, TIMESTAMP '2024-01-10 00:00:00' AS last_watermark, TIMESTAMP '2024-01-15 00:00:00' AS window_end
+),
+incremental_slice AS (
+  SELECT
+    w.pipeline_name,
+    e.mag_type,
+    COUNT(*) AS extracted_events,
+    MIN(e.occurred_at) AS min_event_ts,
+    MAX(e.occurred_at) AS new_watermark
+  FROM usgs_earthquakes e
+  JOIN watermark_control w
+    ON e.occurred_at > w.last_watermark
+   AND e.occurred_at <= w.window_end
+  GROUP BY 1, 2
+)
+SELECT * FROM incremental_slice ORDER BY extracted_events DESC, mag_type ASC;
+```
+
+DuckDB output:
+
+```text
+pipeline_name   | mag_type | extracted_events | min_event_ts        | new_watermark
+----------------+----------+------------------+---------------------+--------------------
+earthquake_feed | mb       |              166 | 2024-01-10 01:20:13 | 2024-01-14 23:18:33
+earthquake_feed | ml       |               75 | 2024-01-10 00:37:55 | 2024-01-14 23:12:46
+earthquake_feed | md       |               10 | 2024-01-10 05:01:22 | 2024-01-14 10:58:53
+earthquake_feed | mwr      |                6 | 2024-01-11 23:28:53 | 2024-01-14 05:17:52
+earthquake_feed | mww      |                5 | 2024-01-11 15:20:26 | 2024-01-14 07:08:14
+earthquake_feed | mb_lg    |                1 | 2024-01-11 20:52:46 | 2024-01-11 20:52:46
+```
+
+Second, size **Azure Event Hubs Throughput Units (TUs)** and compare **ADF Copy Activity vs Mapping Data Flows** extraction costs in Python across `open_meteo_weather` / telemetry throughput targets:
+
+```python
+import math
+
+
+def plan_event_hubs_and_adf(events_per_sec: int, avg_bytes: int, daily_copy_gb: float) -> dict[str, object]:
+    ingress_mb_sec = (events_per_sec * avg_bytes) / (1024 * 1024)
+    # 1 Standard TU = 1 MB/s or 1,000 events/s ingress (whichever binds first), plus 25% burst margin
+    tus_by_bw = math.ceil(ingress_mb_sec * 1.25)
+    tus_by_eps = math.ceil((events_per_sec * 1.25) / 1000.0)
+    required_tus = max(tus_by_bw, tus_by_eps)
+
+    # ADF Copy (~$0.25/DIU-hr * 4 DIUs) vs Mapping Data Flow (~$0.274/vCore-hr * 16 vCores + 4m cluster startup)
+    copy_hours = (daily_copy_gb / 360.0) * 30.0  # ~100 MB/s -> 360 GB/hr across 30 days
+    copy_cost_month = round(copy_hours * 4 * 0.25, 2)
+    flow_hours = (daily_copy_gb / 360.0 + (4.0 / 60.0)) * 30.0
+    flow_cost_month = round(flow_hours * 16 * 0.274, 2)
+
+    return {
+        "ingress_mb_sec": round(ingress_mb_sec, 2),
+        "recommended_eventhub_tus": required_tus,
+        "recommended_partitions": max(4, min(32, required_tus * 2)),
+        "monthly_adf_copy_usd": copy_cost_month,
+        "monthly_adf_dataflow_usd": flow_cost_month,
+    }
+
+
+print(plan_event_hubs_and_adf(events_per_sec=12000, avg_bytes=750, daily_copy_gb=300.0))
+```
+
+Python output:
+
+```text
+{'ingress_mb_sec': 8.58, 'recommended_eventhub_tus': 15, 'recommended_partitions': 30, 'monthly_adf_copy_usd': 25.0, 'monthly_adf_dataflow_usd': 118.37}
+```
+
+## Common mistakes
+
+- **Installing a single Self-Hosted Integration Runtime (SHIR) node in production:** Symptom: OS patching or VM reboots freeze all corporate SQL Server extractions overnight. Fix: register at least 2 SHIR VMs sharing one logical SHIR key inside a Private VNet subnet for high availability.
+- **Building 100 individual Copy pipelines instead of a metadata-driven `Lookup + ForEach` loop:** Symptom: adding one new upstream table triggers copy-pasted JSON edits and brittle CI deploys. Fix: store table watermarks in one SQL metadata config table iterated dynamically via `ForEach`.
+- **Running ADF Mapping Data Flows every 15 minutes for small 500 MB incremental batches:** Symptom: paying 4 minutes of Spark cluster spin-up overhead 96 times a day explodes orchestration bills. Fix: keep ADF on lightweight Copy Activity + Databricks Job/Serverless activities.
+- **Choosing too few Event Hubs partitions at topic creation:** Symptom: Standard Event Hubs caps partition resizing safely below peak fan-out needs, bottlenecking downstream consumers. Fix: pre-size Event Hubs partition counts cleanly for 12 to 24 months of peak throughput.
+
+## Practice
+
+Design hybrid Azure ingestion pipelines, validate ADLS targets, and compare Kafka stream semantics locally:
+
+- <a href={withBase('/problems/sys-18-azure-databricks-adf-delta-lakehouse/')}>Design an Enterprise Azure Lakehouse Platform</a>: size SHIR, Event Hubs partitions, ADLS Bronze, and Databricks compute
+  end-to-end.
+- <a href={withBase('/problems/py-73-azure-adls-abfss-tier-and-acl-auditor/')}>Audit Azure ADLS Gen2 ABFSS URIs, POSIX ACLs, and Storage Tier Costs</a>: validate landing targets written by ADF and
+  Event Hubs Capture.
+- <a href={withBase('/labs/05-kafka-windowed-aggregation/')}>Lab 05: Kafka Windowed Aggregation</a>: practice keyed partition producers and consumer groups matching Event Hubs Kafka endpoints.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="infra-azure-adf-eventhubs"
+  questions={[
+    {
+      id: 'q1-shir-firewall',
+      prompt: 'How does an ADF Self-Hosted Integration Runtime (SHIR) extract data securely from an on-premises SQL Server?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'SHIR runs inside the private network, initiates outbound HTTPS (443) control connections to ADF, and streams rows directly to ADLS Gen2 without inbound firewall ports.',
+          explanation: 'Outbound-only connectivity satisfies strict enterprise network security rules.',
+        },
+        {
+          label: 'B',
+          text: 'It opens SQL Server port 1433 directly to the public internet.',
+          explanation: 'Never expose internal databases on 1433 publicly; SHIR bridges privately.',
+        },
+        {
+          label: 'C',
+          text: 'It converts SQL Server logs into Event Hubs Capture manually.',
+          explanation: 'SHIR executes batch/incremental Copy queries over JDBC/ODBC/native drivers.',
+        },
+        {
+          label: 'D',
+          text: 'It requires disabling Entra ID authentication.',
+          explanation: 'SHIR writes cleanly to ADLS Gen2 using Managed Identity or Key Vault secrets.',
+        },
+      ],
+    },
+    {
+      id: 'q2-copy-vs-dataflow',
+      prompt: 'Why do production teams prefer ADF Copy Activity for Bronze extraction over ADF Mapping Data Flows?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Copy Activity cannot read Parquet files.',
+          explanation: 'Copy Activity reads and writes Parquet, CSV, Avro, and ORC natively.',
+        },
+        {
+          label: 'B',
+          text: 'Mapping Data Flows have zero startup latency.',
+          explanation: 'Mapping Data Flows spin up managed Spark clusters adding several minutes of cold-start billing.',
+        },
+        {
+          label: 'C',
+          text: 'Copy Activity provides serverless low-cost byte movement without paying Spark cluster spin-up per run when heavy transforms happen later in Databricks or dbt.',
+          explanation: 'Decoupling cheap ELT extraction from Spark/warehouse compute cuts costs significantly.',
+        },
+        {
+          label: 'D',
+          text: 'Mapping Data Flows cannot connect to ADLS Gen2.',
+          explanation: 'Both support ADLS Gen2, though Copy Activity is far leaner for raw extract.',
+        },
+      ],
+    },
+    {
+      id: 'q3-eventhubs-kafka',
+      prompt: 'How can existing Apache Kafka producers and consumers migrate to Azure Event Hubs with minimal code changes?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Rewrite all Java/Python producers to call ADF HTTP webhooks.',
+          explanation: 'ADF is a batch orchestrator, not a low-latency streaming broker.',
+        },
+        {
+          label: 'B',
+          text: 'Point standard Kafka clients directly at the Event Hubs namespace FQDN on port 9093 using SASL_SSL / OAuth configuration.',
+          explanation: 'Event Hubs Standard/Premium speaks native Kafka protocol out of the box.',
+        },
+        {
+          label: 'C',
+          text: 'Store JSON files locally and FTP them nightly.',
+          explanation: 'Manual FTP breaks streaming latency SLAs.',
+        },
+        {
+          label: 'D',
+          text: 'Deploy ZooKeeper manually inside ADLS containers.',
+          explanation: 'Event Hubs is fully managed with no ZooKeeper or broker VMs to administer.',
+        },
+      ],
+    },
+    {
+      id: 'q4-eventhubs-capture',
+      prompt: 'What does enabling Event Hubs Capture automate without maintaining a separate streaming sink cluster?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Rewriting SQL stored procedures inside SQL Server.',
+          explanation: 'Capture writes event streams to storage, not OLTP stored procedures.',
+        },
+        {
+          label: 'B',
+          text: 'Deleting consumer group offsets every 5 minutes.',
+          explanation: 'Offsets remain preserved cleanly per Consumer Group.',
+        },
+        {
+          label: 'C',
+          text: 'Encrypting Power BI dashboards.',
+          explanation: 'Capture archives raw event payloads cleanly to object storage.',
+        },
+        {
+          label: 'D',
+          text: 'Automatically flushing time- or size-windowed Avro/Parquet batches from the stream straight into ADLS Gen2 Bronze for replay.',
+          explanation: 'Capture turns live streams into durable lakehouse Bronze files automatically.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-A (SHIR uses outbound 443 with no inbound ports), 2-C (Copy Activity avoids Mapping Data Flow Spark startup cost on
+    raw extract), 3-B (Event Hubs speaks native Kafka over port 9093 TLS), 4-D (Capture archives time/size batches straight to ADLS Gen2 Bronze).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Microsoft Learn: What Is Azure Data Factory?',
+      url: 'https://learn.microsoft.com/en-us/azure/data-factory/introduction',
+      note: 'Pipelines, linked services, parameterized metadata loops, and Copy Activity pricing concepts.',
+    },
+    {
+      title: 'Microsoft Learn: Integration Runtimes in Azure Data Factory',
+      url: 'https://learn.microsoft.com/en-us/azure/data-factory/concepts-integration-runtime',
+      note: 'Comparing Azure IR, Managed VNet IR, and Self-Hosted Integration Runtime (SHIR) for hybrid ingestion.',
+    },
+    {
+      title: 'Microsoft Learn: Azure Event Hubs for Apache Kafka',
+      url: 'https://learn.microsoft.com/en-us/azure/event-hubs/event-hubs-for-kafka-ecosystem-overview',
+      note: 'Using native Kafka producers, consumer groups, and Event Hubs Capture on port 9093.',
+    },
+  ]}
+/>

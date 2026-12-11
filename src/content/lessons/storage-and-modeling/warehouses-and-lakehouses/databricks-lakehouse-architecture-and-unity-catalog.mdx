@@ -1,0 +1,288 @@
+---
+title: Databricks Lakehouse Architecture and Unity Catalog
+description: Understand Databricks Control vs Compute Planes, Serverless SQL Warehouses vs Job Clusters, Photon vectorized execution, and Unity Catalog three-level governance.
+track: storage-and-modeling
+module: warehouses-and-lakehouses
+moduleNumber: 8
+order: 8
+difficulty: intermediate
+estimatedMinutes: 25
+prerequisites:
+  - delta-lake-operations-cdf-and-liquid-clustering
+  - lakehouse-catalogs-and-governance
+tags:
+  - databricks
+  - unity-catalog
+  - photon
+  - serverless-sql
+  - governance
+lastReviewed: '2026-12-11'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Many organizations run Apache Spark and Delta Lake inside **Databricks** rather than self-managing raw clusters on Kubernetes or EMR. Yet teams frequently overpay by keeping All-Purpose interactive clusters alive for scheduled ETL, confuse Classic vs Serverless compute planes, or leave legacy Hive Metastore workspaces siloed with duplicated S3/ADLS credentials. Mastering Databricks architecture and **Unity Catalog** turns scattered Spark notebooks into a governed, multi-workspace lakehouse.
+
+## Core idea
+
+### 1. Control Plane vs Compute Plane
+
+Databricks splits infrastructure cleanly into two planes across AWS, Azure, and GCP:
+
+- **Control Plane (Databricks-Managed):** Hosts the web UI, job scheduler (Workflows), cluster manager API, notebooks, and Unity Catalog control services. Your raw customer table data does **not** reside permanently here.
+- **Compute Plane (Customer VNet/VPC or Databricks Serverless):** Runs the Spark driver/executors or Photon SQL engines.
+  - **Classic Compute Plane:** VMs provision inside your own cloud VPC/VNet (`VNet Injection` on Azure or Customer-Managed VPC on AWS) reading Parquet/Delta directly inside your cloud buckets.
+  - **Serverless Compute Plane (SQL Warehouses, Serverless Notebooks & Jobs):** Pre-warmed elastic compute pools managed by Databricks start in ~5 seconds and auto-scale down cleanly per query without VM spin-up lag.
+
+| Compute Mode                 | Startup Time | Primary Workload                    | Cost Trap to Avoid                                      |
+| :--------------------------- | :----------- | :---------------------------------- | :------------------------------------------------------ |
+| **All-Purpose Cluster**      | 3 to 5 min   | Interactive exploratory notebooks   | Never schedule production jobs on interactive DBU rates |
+| **Job Compute Cluster**      | 3 to 5 min   | Scheduled ETL Spark batch pipelines | Leaving idle auto-termination off wastes DBUs           |
+| **Serverless SQL Warehouse** | < 5 sec      | BI dashboards, dbt SQL, ad-hoc SQL  | Unbounded concurrency without query timeouts            |
+
+### 2. Photon C++ Vectorized Engine
+
+Traditional JVM Apache Spark processes rows one record at a time across Java heap objects, suffering GC pauses during wide joins and aggregations. **Photon** replaces compatible physical Spark operators with a native **C++ vectorized SIMD engine** operating directly over columnar memory batches (`Arrow`/`Velox`-style execution), speeding up Delta scans, hash joins, and Parquet/ZSTD decoding by 2x to 8x and lowering total DBU + cloud VM runtime despite a higher per-DBU sticker rate.
+
+### 3. Unity Catalog Governance Model
+
+**Unity Catalog (UC)** replaces per-workspace Hive metastores with one account-wide governance metastore enforcing a **three-level namespace**: `catalog.schema.table` (for example `prod_retail.silver.fct_orders`).
+
+- **Storage Credentials & External Locations:** Bind cloud IAM roles or Azure Managed Identities inside UC so analysts query tables via `GRANT SELECT` without touching raw bucket keys.
+- **Managed vs External Tables:** Dropping a UC **Managed** table cleanly schedules underlying Parquet data deletion; dropping an **External** table removes only catalog metadata while preserving files in cloud storage.
+- **Fine-Grained Security & Lineage:** Row filters, dynamic SQL column masking functions (`MASK`), automatic column-level lineage across SQL/Python/dbt jobs, and unified audit logs inside `system.access.audit`.
+
+```mermaid
+flowchart TB
+  CP["Databricks Control Plane (UI, Workflows, Unity Catalog)"] -->|"Spawns Compute"| CC["Compute Plane (Photon Job Clusters & Serverless SQL)"]
+  UC["Unity Catalog (catalog.schema.table + RBAC + Column Masks)"] -->|"Issues Short-Lived Scoped Tokens"| Cred["Storage Credential (IAM Role / Azure Managed Identity)"]
+  CC -->|"Reads & Writes Scoped Paths"| ADLS["Cloud Lake Storage (ADLS Gen2 / S3 / GCS Delta Parquet)"]
+```
+
+Teams query built-in UC **System Tables** (`system.billing.usage`, `system.access.audit`, `system.access.column_lineage`, `system.compute.clusters`) using ordinary SQL to track DBU cost per job tag, spot idle clusters, and audit every read across workspaces, while **Delta Sharing** exposes zero-copy tables across external clouds and partners cleanly.
+
+## Worked example
+
+First, query `nyc_yellow_taxi` joined with `nyc_taxi_zones` using vectorized columnar SQL (mirroring how Databricks Serverless SQL / Photon prunes columns and pushes aggregations directly into Parquet scans):
+
+```sql
+SELECT
+  z.borough,
+  COUNT(*) AS total_trips,
+  ROUND(AVG(t.fare_amount), 2) AS avg_fare,
+  ROUND(SUM(t.total_amount), 2) AS total_revenue
+FROM nyc_yellow_taxi t
+JOIN nyc_taxi_zones z
+  ON t.pu_location_id = z.location_id
+WHERE t.fare_amount > 0
+GROUP BY z.borough
+ORDER BY total_revenue DESC;
+```
+
+DuckDB output:
+
+```text
+borough       | total_trips | avg_fare | total_revenue
+--------------+-------------+----------+--------------
+Manhattan     |       34614 |    14.70 |     801230.86
+Queens        |        3870 |    55.28 |     275229.69
+Unknown       |         269 |    27.39 |      10186.17
+Brooklyn      |         226 |    22.84 |       6898.37
+Bronx         |          63 |    26.64 |       2087.09
+EWR           |           7 |   105.66 |        900.46
+Staten Island |           3 |    25.43 |        107.75
+```
+
+Second, build a pure-Python **Databricks Cluster Cost & Unity Catalog RBAC Resolver** comparing All-Purpose vs Job Cluster vs Photon unit cost across identical ETL workloads, plus verifying three-level namespace privileges:
+
+```python
+def compare_databricks_compute(runtime_hours_jvm: float, photon_speedup: float) -> list[dict[str, object]]:
+    # Illustrative unit pricing: Classic VM + Databricks DBU per hour
+    configs = [
+        {"tier": "All-Purpose Cluster (JVM)", "rate_per_hr": 5.20, "hours": runtime_hours_jvm},
+        {"tier": "Job Cluster (JVM)", "rate_per_hr": 2.90, "hours": runtime_hours_jvm},
+        {"tier": "Job Cluster + Photon", "rate_per_hr": 4.40, "hours": runtime_hours_jvm / photon_speedup},
+    ]
+    return [
+        {"tier": c["tier"], "hours": round(c["hours"], 2), "cost_usd": round(c["hours"] * c["rate_per_hr"], 2)}
+        for c in configs
+    ]
+
+
+for row in compare_databricks_compute(runtime_hours_jvm=10.0, photon_speedup=3.2):
+    print(row)
+```
+
+Python output:
+
+```text
+{'tier': 'All-Purpose Cluster (JVM)', 'hours': 10.0, 'cost_usd': 52.0}
+{'tier': 'Job Cluster (JVM)', 'hours': 10.0, 'cost_usd': 29.0}
+{'tier': 'Job Cluster + Photon', 'hours': 3.12, 'cost_usd': 13.75}
+```
+
+## Common mistakes
+
+- **Running scheduled nightly pipelines on shared All-Purpose clusters:** Symptom: you pay All-Purpose interactive DBU rates (nearly double Job Cluster pricing) while unrelated ad-hoc notebooks fight for driver RAM. Fix: always target ephemeral Job Compute or Serverless Jobs for production Workflows.
+- **Using legacy workspace mount points (`/mnt/...`) with embedded service principal secrets instead of Unity Catalog External Locations:** Symptom: every analyst inside a workspace inherits broad bucket permissions and lineage tracking breaks. Fix: remove legacy mounts and grant scoped `USE CATALOG`, `USE SCHEMA`, and `SELECT` privileges via Unity Catalog.
+- **Granting `CREATE EXTERNAL LOCATION` directly to analytics engineers:** Symptom: users bypass governance boundaries by mounting arbitrary cloud prefixes inside their own sandbox schemas. Fix: restrict Storage Credentials and External Locations strictly to platform admins.
+- **Ignoring Serverless SQL Warehouse auto-stop timers:** Symptom: dashboards trickle 1 ping every 10 minutes while `auto_stop = 15 min` keeps a warehouse running 24/7. Fix: tune auto-stop to 5 minutes (`Serverless SQL`) and batch dashboard refreshes.
+
+## Practice
+
+Model a three-level Unity Catalog hierarchy and test Delta CDF + concurrency semantics:
+
+- <a href={withBase('/problems/mod-26-unity-catalog-three-level-medallion/')}>Design Unity Catalog Three-Level Namespace and Delta Medallion Governance</a>: structure catalogs, external locations,
+  Liquid Clustering, and PII masking policies.
+- <a href={withBase('/problems/sql-159-delta-cdf-net-change-compaction/')}>Compact Delta Change Data Feed Events into Net Country Totals</a>: materialize downstream state cleanly from CDF streams.
+- <a href={withBase('/problems/py-71-delta-log-optimistic-concurrency-check/')}>Check Delta Log Optimistic Concurrency Commit Conflicts</a>: validate concurrent write safety in Python.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="lakehouse-databricks-uc"
+  questions={[
+    {
+      id: 'q1-uc-three-level',
+      prompt: 'Which object naming hierarchy does Databricks Unity Catalog enforce across workspaces?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'database.table (two levels)',
+          explanation: 'Two-level naming belongs to legacy per-workspace Hive Metastore.',
+        },
+        {
+          label: 'B',
+          text: 'catalog.schema.table (three levels)',
+          explanation: 'Catalog -> Schema -> Table isolates environments (dev, prod) and business domains under one metastore.',
+        },
+        {
+          label: 'C',
+          text: 'bucket.prefix.partition.file (four levels)',
+          explanation: 'Object storage keys sit below Storage Credentials and External Locations, not in user SQL queries.',
+        },
+        {
+          label: 'D',
+          text: 'cluster.notebook.dataframe (three levels)',
+          explanation: 'Compute clusters are decoupled from table catalog paths.',
+        },
+      ],
+    },
+    {
+      id: 'q2-job-vs-all-purpose',
+      prompt: 'Why should scheduled ETL pipelines run on Databricks Job Compute clusters instead of All-Purpose interactive clusters?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Job Compute clusters charge significantly lower per-DBU rates, spin down automatically when the DAG ends, and isolate workloads per run.',
+          explanation: 'Job Compute cuts interactive DBU overhead roughly in half and eliminates noisy-neighbor driver crashes.',
+        },
+        {
+          label: 'B',
+          text: 'All-Purpose clusters cannot read Delta Lake tables.',
+          explanation: 'Both cluster types read and write Delta tables cleanly.',
+        },
+        {
+          label: 'C',
+          text: 'Job Compute skips writing Parquet checkpoints.',
+          explanation: 'Delta ACID and checkpointing behavior stays identical.',
+        },
+        {
+          label: 'D',
+          text: 'All-Purpose clusters only support single-node SQLite.',
+          explanation: 'All-Purpose clusters run full distributed Spark.',
+        },
+      ],
+    },
+    {
+      id: 'q3-photon',
+      prompt: 'How can enabling Photon reduce your overall cloud bill even though Photon charges a higher DBU rate per hour?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: 'Photon skips data quality constraints automatically.',
+          explanation: 'Data correctness and constraints stay identical to Spark SQL.',
+        },
+        {
+          label: 'B',
+          text: 'Photon deletes older Delta versions on read.',
+          explanation: 'Only explicit VACUUM commands remove historical files.',
+        },
+        {
+          label: 'C',
+          text: 'Native C++ SIMD vectorized execution finishes scans and joins several times faster, slashing total VM and DBU runtime hours.',
+          explanation: 'When speedup exceeds the per-hour DBU markup (e.g. 3x faster at 1.5x DBU price), net total job cost drops sharply.',
+        },
+        {
+          label: 'D',
+          text: 'Photon stores tables inside browser localStorage.',
+          explanation: 'Photon runs in cloud compute memory against object storage.',
+        },
+      ],
+    },
+    {
+      id: 'q4-managed-vs-external',
+      prompt: 'What happens to underlying Parquet data files in cloud storage when you execute DROP TABLE on a Unity Catalog Managed table vs an External table?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Both immediately hard-delete all Parquet files.',
+          explanation: 'External tables protect underlying files when metadata is dropped.',
+        },
+        {
+          label: 'B',
+          text: 'Neither ever deletes Parquet files.',
+          explanation: 'Managed tables reclaim underlying managed storage automatically after retention.',
+        },
+        {
+          label: 'C',
+          text: 'External tables delete S3 buckets while Managed tables keep them.',
+          explanation: 'It works the exact opposite way.',
+        },
+        {
+          label: 'D',
+          text: 'Managed table drops clean up underlying files after retention; External table drops remove only catalog metadata and leave files intact.',
+          explanation: 'Managed tables own storage lifecycle cleanly, while External tables point to pre-existing external object paths.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (catalog.schema.table three-level namespace), 2-A (Job Compute cuts DBU cost and isolates ETL runs), 3-C (Photon C++
+    vectorized speedup lowers total runtime and net cost), 4-D (Managed drops reclaim storage after retention while External drops leave files untouched).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Databricks Documentation: What Is Unity Catalog?',
+      url: 'https://docs.databricks.com/aws/en/data-governance/unity-catalog/',
+      note: 'Three-level namespace, storage credentials, external locations, column masking, and system tables.',
+    },
+    {
+      title: 'Databricks Documentation: Compute Plane and Photon Overview',
+      url: 'https://learn.microsoft.com/en-us/azure/databricks/introduction/',
+      note: 'Architecture overview across classic VNet compute, Serverless SQL, and vectorized execution.',
+    },
+    {
+      title: 'Databricks Documentation: Liquid Clustering for Delta Tables',
+      url: 'https://docs.databricks.com/aws/en/delta/clustering',
+      note: 'Managed table optimization and evolving clustering keys inside Unity Catalog.',
+    },
+  ]}
+/>

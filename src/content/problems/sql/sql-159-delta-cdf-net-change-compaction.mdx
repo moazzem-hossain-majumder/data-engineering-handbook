@@ -1,0 +1,183 @@
+---
+id: sql-159-delta-cdf-net-change-compaction
+title: Compact Delta Change Data Feed Events into Net Country Totals
+type: sql
+difficulty: intermediate
+module: warehouses-and-lakehouses
+tags:
+  - delta-lake
+  - change-data-feed
+  - compaction
+  - window-functions
+  - retail
+datasets:
+  - retail_orders
+  - retail_customers
+prompt: "Construct a simulated Delta Change Data Feed (CDF) log over retail_orders joined to retail_customers. First emit an 'insert' event at _commit_version = 1 with net_amount = total for every invoice. Next emit version 2 changes: an 'update_preimage' (-total) and 'update_postimage' (+ROUND(total * 1.10, 2)) for every invoice where invoice_id % 5 = 0, plus a 'delete' (-total) for every invoice where invoice_id % 11 = 0. Ignore 'update_preimage' rows when keeping only latest-commit state, or collapse all versions deterministically per invoice_id to compute each customer country's active_invoices (latest op != 'delete') and active_revenue (ROUND(SUM(latest_amount), 2)). Return country, active_invoices, and active_revenue ordered by active_revenue DESC, country ASC."
+starterCode: |
+  WITH cdf_events AS (
+    SELECT
+      o.invoice_id,
+      c.country,
+      1 AS _commit_version,
+      'insert' AS _change_type,
+      o.total AS amount
+    FROM retail_orders o
+    JOIN retail_customers c ON o.customer_id = c.customer_id
+    UNION ALL
+    SELECT
+      o.invoice_id,
+      c.country,
+      2 AS _commit_version,
+      'update_postimage' AS _change_type,
+      ROUND(o.total * 1.10, 2) AS amount
+    FROM retail_orders o
+    JOIN retail_customers c ON o.customer_id = c.customer_id
+    WHERE o.invoice_id % 5 = 0
+  )
+  -- TODO: Include deletes (WHERE o.invoice_id % 11 = 0), keep the latest commit per invoice_id,
+  --       and aggregate active_invoices and active_revenue by country.
+  SELECT
+    country,
+    COUNT(*) AS active_invoices,
+    ROUND(SUM(amount), 2) AS active_revenue
+  FROM cdf_events
+  GROUP BY country
+  ORDER BY active_revenue DESC, country ASC;
+hints:
+  - 'In a single CTE, union three sources: commit v1 insert (all rows), commit v2 update_postimage (WHERE invoice_id % 5 = 0, total * 1.10), and commit v3 delete (WHERE invoice_id % 11 = 0, 0.00 or excluded after latest-state ranking).'
+  - 'Filter out update_preimage if included, then rank per invoice_id by _commit_version DESC (and _change_type tie-breaker if equal version) using ROW_NUMBER() = 1 so every invoice resolves to its final state.'
+  - "Filter WHERE _change_type != 'delete' before grouping by country to count active_invoices and compute ROUND(SUM(amount), 2) AS active_revenue."
+expectedQuery: |
+  WITH cdf_stream AS (
+    SELECT
+      o.invoice_id,
+      c.country,
+      1 AS _commit_version,
+      'insert' AS _change_type,
+      o.total AS amount
+    FROM retail_orders o
+    JOIN retail_customers c ON o.customer_id = c.customer_id
+    UNION ALL
+    SELECT
+      o.invoice_id,
+      c.country,
+      2 AS _commit_version,
+      'update_preimage' AS _change_type,
+      o.total AS amount
+    FROM retail_orders o
+    JOIN retail_customers c ON o.customer_id = c.customer_id
+    WHERE o.invoice_id % 5 = 0
+    UNION ALL
+    SELECT
+      o.invoice_id,
+      c.country,
+      2 AS _commit_version,
+      'update_postimage' AS _change_type,
+      ROUND(o.total * 1.10, 2) AS amount
+    FROM retail_orders o
+    JOIN retail_customers c ON o.customer_id = c.customer_id
+    WHERE o.invoice_id % 5 = 0
+    UNION ALL
+    SELECT
+      o.invoice_id,
+      c.country,
+      3 AS _commit_version,
+      'delete' AS _change_type,
+      o.total AS amount
+    FROM retail_orders o
+    JOIN retail_customers c ON o.customer_id = c.customer_id
+    WHERE o.invoice_id % 11 = 0
+  ),
+  latest_per_invoice AS (
+    SELECT
+      invoice_id,
+      country,
+      _change_type,
+      amount,
+      ROW_NUMBER() OVER (
+        PARTITION BY invoice_id
+        ORDER BY _commit_version DESC
+      ) AS rn
+    FROM cdf_stream
+    WHERE _change_type != 'update_preimage'
+  )
+  SELECT
+    country,
+    COUNT(*) AS active_invoices,
+    ROUND(SUM(amount), 2) AS active_revenue
+  FROM latest_per_invoice
+  WHERE rn = 1
+    AND _change_type != 'delete'
+  GROUP BY country
+  ORDER BY active_revenue DESC, country ASC;
+solution: |
+  WITH cdf_stream AS (
+    SELECT
+      o.invoice_id,
+      c.country,
+      1 AS _commit_version,
+      'insert' AS _change_type,
+      o.total AS amount
+    FROM retail_orders o
+    JOIN retail_customers c ON o.customer_id = c.customer_id
+    UNION ALL
+    SELECT
+      o.invoice_id,
+      c.country,
+      2 AS _commit_version,
+      'update_preimage' AS _change_type,
+      o.total AS amount
+    FROM retail_orders o
+    JOIN retail_customers c ON o.customer_id = c.customer_id
+    WHERE o.invoice_id % 5 = 0
+    UNION ALL
+    SELECT
+      o.invoice_id,
+      c.country,
+      2 AS _commit_version,
+      'update_postimage' AS _change_type,
+      ROUND(o.total * 1.10, 2) AS amount
+    FROM retail_orders o
+    JOIN retail_customers c ON o.customer_id = c.customer_id
+    WHERE o.invoice_id % 5 = 0
+    UNION ALL
+    SELECT
+      o.invoice_id,
+      c.country,
+      3 AS _commit_version,
+      'delete' AS _change_type,
+      o.total AS amount
+    FROM retail_orders o
+    JOIN retail_customers c ON o.customer_id = c.customer_id
+    WHERE o.invoice_id % 11 = 0
+  ),
+  latest_per_invoice AS (
+    SELECT
+      invoice_id,
+      country,
+      _change_type,
+      amount,
+      ROW_NUMBER() OVER (
+        PARTITION BY invoice_id
+        ORDER BY _commit_version DESC
+      ) AS rn
+    FROM cdf_stream
+    WHERE _change_type != 'update_preimage'
+  )
+  SELECT
+    country,
+    COUNT(*) AS active_invoices,
+    ROUND(SUM(amount), 2) AS active_revenue
+  FROM latest_per_invoice
+  WHERE rn = 1
+    AND _change_type != 'delete'
+  GROUP BY country
+  ORDER BY active_revenue DESC, country ASC;
+orderByMatters: true
+explanation: Delta Change Data Feed consumers must discard update_preimage rows before picking the highest _commit_version per primary key, then exclude final delete rows so downstream Gold tables stay idempotent and exact.
+---
+
+Downstream Silver and Gold pipelines often consume Delta Lake's Change Data Feed (`table_changes()`) instead of re-reading full snapshots. Because CDF emits `insert`, `update_preimage`, `update_postimage`, and `delete` rows with `_commit_version`, naive `SUM` aggregations double-count updated records and retain deleted rows.
+
+Build an idempotent CDF compaction query over `retail_orders` and `retail_customers` that resolves each `invoice_id` to its final active state (`_commit_version = 1` base inserts, `_commit_version = 2` 10% price adjustments on `invoice_id % 5 = 0`, `_commit_version = 3` deletes on `invoice_id % 11 = 0`) and returns `country`, `active_invoices`, and `active_revenue` ordered by `active_revenue DESC, country ASC`.

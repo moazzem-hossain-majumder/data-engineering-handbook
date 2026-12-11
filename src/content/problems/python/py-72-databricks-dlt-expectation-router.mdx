@@ -1,0 +1,114 @@
+---
+id: py-72-databricks-dlt-expectation-router
+title: Evaluate Databricks DLT Expectations and Auto Loader Rescued Data
+type: python
+difficulty: intermediate
+module: batch-processing
+tags:
+  - databricks
+  - delta-live-tables
+  - autoloader
+  - data-quality
+prompt: Implement evaluate_dlt_expectations(records, expected_columns, rules) combining Auto Loader unexpected-column rescue (_rescued_data) with DLT expectation actions (warn, drop, fail).
+starterCode: |
+  def evaluate_dlt_expectations(
+      records: list[dict[str, object]],
+      expected_columns: set[str],
+      rules: list[dict[str, object]],
+  ) -> dict[str, object]:
+      # rules items: {"name": str, "predicate": callable(record)->bool, "action": "warn"|"drop"|"fail"}
+      raise NotImplementedError
+hints:
+  - 'For each record copy expected_columns into clean_row, put unexpected keys into JSON string under "_rescued_data" (sorted keys, only if non-empty, else None).'
+  - 'Evaluate all rules against clean_row: if action == "fail" and predicate returns False, raise ValueError immediately citing the rule name.'
+  - 'If any "drop" rule returns False, increment dropped_count and skip keeping the row. If any "warn" rule fails, keep the row and increment warnings_by_rule[name]. Return {"passed": list[dict], "dropped_count": int, "warnings": dict[str, int], "rescued_count": int}.'
+solution: |
+  import json
+
+
+  def evaluate_dlt_expectations(
+      records: list[dict[str, object]],
+      expected_columns: set[str],
+      rules: list[dict[str, object]],
+  ) -> dict[str, object]:
+      passed: list[dict[str, object]] = []
+      dropped_count = 0
+      rescued_count = 0
+      warnings: dict[str, int] = {}
+
+      for rec in records:
+          clean_row: dict[str, object] = {k: rec.get(k) for k in sorted(expected_columns)}
+          extra = {k: rec[k] for k in sorted(rec.keys()) if k not in expected_columns}
+          if extra:
+              clean_row["_rescued_data"] = json.dumps(extra, sort_keys=True)
+              rescued_count += 1
+          else:
+              clean_row["_rescued_data"] = None
+
+          drop_row = False
+          for rule in rules:
+              name = str(rule["name"])
+              action = str(rule["action"])
+              pred = rule["predicate"]
+              if not pred(clean_row):
+                  if action == "fail":
+                      raise ValueError(f"DLT expectation failed: {name}")
+                  if action == "drop":
+                      drop_row = True
+                  elif action == "warn":
+                      warnings[name] = warnings.get(name, 0) + 1
+                  else:
+                      raise ValueError(f"Unsupported rule action: {action}")
+
+          if drop_row:
+              dropped_count += 1
+          else:
+              passed.append(clean_row)
+
+      return {
+          "passed": passed,
+          "dropped_count": dropped_count,
+          "warnings": warnings,
+          "rescued_count": rescued_count,
+      }
+tests: |
+  import json
+
+
+  def test_routes_warn_drop_and_rescued_data():
+      records = [
+          {"id": 1, "fare": 25.0, "promo_tag": "vip"},
+          {"id": 2, "fare": -5.0},
+          {"id": 3, "fare": 10.0, "tip": 0.0},
+      ]
+      rules = [
+          {"name": "positive_fare", "predicate": lambda r: float(r["fare"]) > 0, "action": "drop"},
+          {"name": "has_fare", "predicate": lambda r: r["fare"] is not None, "action": "warn"},
+      ]
+      res = evaluate_dlt_expectations(records, {"id", "fare"}, rules)
+      assert res["dropped_count"] == 1
+      assert res["rescued_count"] == 2
+      assert res["warnings"] == {}
+      assert len(res["passed"]) == 2
+      assert json.loads(str(res["passed"][0]["_rescued_data"])) == {"promo_tag": "vip"}
+      assert res["passed"][1]["_rescued_data"] == '{"tip": 0.0}'
+
+
+  def test_fail_expectation_aborts_pipeline():
+      records = [{"id": None, "fare": 12.0}]
+      rules = [{"name": "not_null_id", "predicate": lambda r: r["id"] is not None, "action": "fail"}]
+      try:
+          evaluate_dlt_expectations(records, {"id", "fare"}, rules)
+          assert False, "Expected ValueError"
+      except ValueError as exc:
+          assert "not_null_id" in str(exc)
+explanation: Combining Auto Loader _rescued_data preservation with DLT warn/drop/fail expectations prevents silent data loss when upstream JSON adds columns while blocking corrupted records before Gold tables.
+---
+
+Implement `evaluate_dlt_expectations(records, expected_columns, rules)`.
+
+Requirements:
+
+- Project `expected_columns` onto each cleaned row and capture any unknown columns under `_rescued_data` as a sorted JSON string (or `None` if no unexpected keys exist), incrementing `rescued_count` when non-null.
+- Evaluate every rule `{"name", "predicate", "action"}`: `"fail"` raises `ValueError`, `"drop"` discards the record and increments `dropped_count`, `"warn"` keeps the record and increments `warnings[name]`.
+- Return `{"passed": list[dict], "dropped_count": int, "warnings": dict[str, int], "rescued_count": int}`.

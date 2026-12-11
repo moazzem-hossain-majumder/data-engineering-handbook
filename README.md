@@ -1,17 +1,17 @@
 # Data Engineering Handbook
 
-An open-source, self-contained learning platform for data engineering covering Unix shell, Git, Python, analytical SQL, databases, storage formats, dimensional modeling, batch and streaming pipelines, orchestration, data quality, cloud infrastructure, DataOps, governance, serving, system design, and interview preparation.
+An open-source, self-contained learning platform for data engineering covering Unix shell, Git, Python, analytical SQL, databases, storage formats, dimensional modeling, ETL/ELT, batch and streaming pipelines, Apache Spark, Kafka, Airflow, dbt, Delta Lake, Databricks (Unity Catalog, Auto Loader, Delta Live Tables, Workflows), Azure (ADLS Gen2, Data Factory, Event Hubs, Azure Databricks, Synapse, Fabric), data quality checks, cloud infrastructure, DataOps, governance, serving, system design, and interview preparation.
 
 **Live site (GitHub Pages):** https://moazzem-hossain-majumder.github.io/data-engineering-handbook/
 
 ## What Is Inside
 
-- **5 Tracks & 20 Modules (`136` Lessons)**: Structured from foundations through production systems and career interviews, complete with build-time rendered Mermaid architecture diagrams, runnable DuckDB/Python worked examples, `<Quiz>` knowledge checks, and `<FurtherReading>` references.
-- **`276` Interactive Practice Problems**:
-  - `160` SQL problems executed and graded directly in-browser via **DuckDB WASM** (`@duckdb/duckdb-wasm@1.28.0`) over real Parquet datasets.
-  - `72` Python problems (`pandas`, `polars`, `pyarrow`, stdlib) executed and tested in-browser via **Pyodide**.
-  - `26` Dimensional & Schema Modeling prompts with DDL scratchpads and interactive self-grading rubrics.
-  - `18` System Design prompts with quantitative capacity/sizing templates and architecture tradeoffs.
+- **5 Tracks & 20 Modules (`142` Lessons)**: Structured from foundations through production systems and career interviews, complete with build-time rendered Mermaid architecture diagrams, runnable DuckDB/Python worked examples, `<Quiz>` knowledge checks, and `<FurtherReading>` references.
+- **`282` Interactive Practice Problems**:
+  - `161` SQL problems executed and graded directly in-browser via **DuckDB WASM** (`@duckdb/duckdb-wasm@1.28.0`) over real Parquet datasets.
+  - `75` Python problems (`pandas`, `polars`, `pyarrow`, stdlib) executed and tested in-browser via **Pyodide**.
+  - `27` Dimensional & Schema Modeling prompts with DDL scratchpads and interactive self-grading rubrics.
+  - `19` System Design prompts with quantitative capacity/sizing templates and architecture tradeoffs.
 - **`12` Real Open Datasets (`public/data/`)**: NYC Yellow Taxi trips & zones, USGS Earthquakes, Open-Meteo historical weather, GitHub public archive events, Wikimedia hourly pageviews, World Bank development indicators, Telco customer churn, and Chinook/retail commerce tables (see [DATA_SOURCES.md](./public/data/DATA_SOURCES.md)).
 - **`7` Docker-Verified Local Labs (`labs/`)**:
   1. `labs/01-postgres-python-ingestion` — Idempotent Postgres 16 upsert ingestion with watermarks
@@ -45,8 +45,8 @@ pnpm install
 pnpm dev              # Start local Astro dev server
 pnpm check            # Run astro check and tsc --noEmit
 pnpm lint             # Run ESLint and Prettier formatting checks
-pnpm verify:content   # Validate 136 lessons, editorial rules, word counts, and acyclic curriculum DAG
-pnpm verify:code      # Execute all 160 SQL problems, 72 Python problems, and runnable lesson examples
+pnpm verify:content   # Validate 142 lessons, editorial rules, word counts, and acyclic curriculum DAG
+pnpm verify:code      # Execute all 161 SQL problems, 75 Python problems, and runnable lesson examples
 pnpm test             # Run Vitest unit and grader suites
 pnpm build            # Build production static site into dist/ and generate Pagefind index
 ```
@@ -69,7 +69,7 @@ python scripts/fetch_data.py
 ├── scripts/             Dataset fetchers and content/code verification scripts
 ├── src/
 │   ├── components/      Interactive React islands and Astro UI components
-│   ├── content/         lessons/ (136), problems/ (276), labs/ (7), projects/ (3)
+│   ├── content/         lessons/ (142), problems/ (282), labs/ (7), projects/ (3)
 │   ├── data/            curriculum.ts (5 tracks, 20 modules) and datasets.ts metadata
 │   ├── layouts/         BaseLayout, HandbookLayout, and LessonLayout
 │   ├── lib/             Path helpers, progress store, DuckDB/Pyodide clients, graders

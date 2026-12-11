@@ -1,0 +1,313 @@
+---
+title: Databricks Auto Loader, Workflows, and Delta Live Tables
+description: Ingest millions of cloud files incrementally with Auto Loader RocksDB checkpoints and _rescued_data, enforce quality gates with DLT expectations, and deploy Workflows via Asset Bundles.
+track: pipelines
+module: batch-processing
+moduleNumber: 11
+order: 7
+difficulty: intermediate
+estimatedMinutes: 25
+prerequisites:
+  - caching-and-adaptive-query-execution
+  - databricks-lakehouse-architecture-and-unity-catalog
+tags:
+  - databricks
+  - auto-loader
+  - delta-live-tables
+  - workflows
+  - asset-bundles
+lastReviewed: '2026-12-11'
+---
+
+import FurtherReading from '../../../../components/FurtherReading.astro';
+import { Quiz } from '../../../../components/Quiz';
+import { withBase } from '../../../../lib/paths';
+
+## Why this matters
+
+Standard Spark `spark.read.parquet("s3://raw-landing/")` or OSS Structured Streaming lists **every file in the entire directory tree** on every trigger. Once a raw Bronze bucket crosses 10 million daily JSON files, `LIST` API latency stalls job startup for 20 minutes and unexpected upstream keys silently break downstream Gold schemas. **Databricks Auto Loader (`cloudFiles`)**, **Delta Live Tables (DLT / Lakeflow Declarative Pipelines)**, **Workflows**, and **Databricks Asset Bundles (DABs)** solve incremental discovery, schema rescue, inline quality enforcement, and Git-backed CI/CD together.
+
+## Core idea
+
+### 1. Auto Loader (`cloudFiles`): Scalable File Discovery
+
+Auto Loader streams new cloud files (JSON, CSV, Parquet, Avro) into Bronze Delta tables while maintaining a RocksDB checkpoint (`checkpointLocation`) so each file processes **exactly once**:
+
+- **Directory Listing Mode:** Default incremental listing; works well below ~100,000 files or when lexical prefixes (`2024/01/15/`) grow sequentially.
+- **File Notification Mode:** Auto Loader wires cloud event notifications (AWS SQS + SNS, Azure Event Grid + Queue Storage, GCP Pub/Sub) so file arrivals push straight to a queue in `O(1)` time without listing millions of existing files.
+- **Schema Inference & `_rescued_data`:** When upstream payloads add unexpected fields or type mismatches (`"fare": "N/A"` inside a `DOUBLE` column), `schemaEvolutionMode = "rescue"` diverts bad values and unknown keys into a JSON string column `_rescued_data` instead of dropping data or crashing overnight pipelines.
+
+### 2. Delta Live Tables (DLT / Lakeflow) & Expectations
+
+DLT replaces imperative notebook glue with declarative Python/SQL DAGs across two table primitives:
+
+- **Streaming Tables (`CREATE STREAMING TABLE`):** Incremental append-only reads (e.g., Auto Loader Bronze ingestion) processing each new input file once.
+- **Materialized Views (`CREATE MATERIALIZED VIEW`):** Declaratively maintained Silver/Gold queries recomputing incrementally when upstream Delta tables update via CDF/Deletion Vectors.
+- **Data Quality Expectations (`@dlt.expect*`):** Attach inline quality contracts directly onto transformations with three enforcement modes:
+  1. `expect` (warn + keep): increments quality metric dashboards while keeping failing rows.
+  2. `expect_or_drop` (quarantine/drop): strips violating records cleanly before writing the target table.
+  3. `expect_or_fail` (circuit breaker): halts pipeline execution immediately when critical primary keys turn `NULL`.
+
+```yaml
+# Declarative Lakeflow / DLT pipeline & Databricks Asset Bundle (databricks.yml)
+bundle:
+  name: retail_lakehouse
+resources:
+  jobs:
+    daily_retail_etl:
+      tasks:
+        - task_key: bronze_autoloader
+          spark_python_task:
+            python_file: src/bronze_ingest.py
+        - task_key: silver_dlt_gate
+          depends_on: [{ task_key: bronze_autoloader }]
+          pipeline_task:
+            pipeline_id: ${resources.pipelines.retail_dlt.id}
+```
+
+### 3. Databricks Workflows & Asset Bundles (DABs)
+
+**Databricks Workflows** natively orchestrates multi-task DAGs mixing notebooks, Python wheels, dbt tasks, SQL queries, and DLT pipelines with automatic task retries, parameter passing (`dbutils.jobs.taskValues`), shared job clusters (eliminating multi-cluster startup delays across consecutive tasks), and **Repair and Rerun** (re-running only failed tasks and their downstream dependents). **Databricks Asset Bundles (DABs)** package infrastructure, workflows, permissions, and source code into version-controlled YAML deployed across `dev`, `staging`, and `prod` via GitHub Actions.
+
+```mermaid
+flowchart LR
+  Files["Cloud Raw Files (S3 / ADLS / GCS)"] -->|"File Notification Queue (O(1))"| AL["Auto Loader + RocksDB Checkpoint"]
+  AL -->|"Preserves Unknown Keys in _rescued_data"| Bronze["Bronze Streaming Table"]
+  Bronze -->|"DLT Expectations (expect_or_drop / fail)"| Silver["Silver Clean Delta Table"]
+  Silver -->|"Materialized View Rollup"| Gold["Gold Serving Mart"]
+  DAB["Git CI/CD (databricks bundle deploy)"] -.->|"Deploys Job DAG & Permissions"| AL
+```
+
+## Worked example
+
+First, simulate **Auto Loader incremental RocksDB file checkpointing + `_rescued_data` capture + DLT expectation evaluation** over real `nyc_yellow_taxi` samples in pure Python:
+
+```python
+import json
+import os
+from pathlib import Path
+import pyarrow.parquet as pq
+
+data_dir = Path(os.environ.get("DATA_DIR", "public/data"))
+rows = pq.read_table(
+    data_dir / "nyc_yellow_taxi.parquet",
+    columns=["vendor_id", "trip_distance", "fare_amount"],
+).slice(0, 50).to_pylist()
+
+# Simulate file arrival chunks + 2 corrupted/drifted records
+seen_files: set[str] = {"part-000.parquet"}
+incoming_files = {
+    "part-000.parquet": rows[:25],
+    "part-001.parquet": rows[25:] + [
+        {"vendor_id": 2, "trip_distance": 1.8, "fare_amount": -12.0, "surge_note": "manual_adj"},
+        {"vendor_id": 1, "trip_distance": 0.9, "fare_amount": 11.5, "surge_note": "rain_promo"},
+    ],
+}
+
+expected_cols = {"vendor_id", "trip_distance", "fare_amount"}
+new_files = sorted(f for f in incoming_files if f not in seen_files)
+kept, dropped, rescued = 0, 0, 0
+
+for fname in new_files:
+    seen_files.add(fname)
+    for rec in incoming_files[fname]:
+        extra = {k: rec[k] for k in sorted(rec) if k not in expected_cols}
+        rescued_json = json.dumps(extra) if extra else None
+        if rescued_json:
+            rescued += 1
+        # DLT @dlt.expect_or_drop("positive_fare", "fare_amount > 0")
+        if rec["fare_amount"] <= 0:
+            dropped += 1
+        else:
+            kept += 1
+
+print(f"Discovered new files={new_files}, kept={kept}, dlt_dropped={dropped}, rescued={rescued}")
+```
+
+Python output:
+
+```text
+Discovered new files=['part-001.parquet'], kept=26, dlt_dropped=1, rescued=2
+```
+
+Second, compute real data quality pass/drop rates on `nyc_yellow_taxi` in DuckDB SQL (`positive_fare` and `non_null_passenger_count` expectations) so engineers set empirical alert thresholds before deploying a DLT gate:
+
+```sql
+SELECT
+  COUNT(*) AS total_rows,
+  COUNT(*) FILTER (WHERE fare_amount <= 0) AS expect_drop_negative_fare,
+  COUNT(*) FILTER (WHERE passenger_count IS NULL) AS expect_warn_null_passengers,
+  ROUND(100.0 * COUNT(*) FILTER (WHERE fare_amount > 0) / COUNT(*), 2) AS clean_pass_pct
+FROM nyc_yellow_taxi;
+```
+
+DuckDB output:
+
+```text
+total_rows | expect_drop_negative_fare | expect_warn_null_passengers | clean_pass_pct
+-----------+---------------------------+-----------------------------+---------------
+     39478 |                       424 |                        1468 |          98.93
+```
+
+## Common mistakes
+
+- **Running Auto Loader in Directory Listing mode across millions of unpartitioned raw JSON files:** Symptom: Databricks spends 15+ minutes calling S3/ADLS `LIST` APIs on every micro-batch trigger and hits cloud storage rate limits. Fix: enable File Notification mode (`cloudFiles.useNotifications = true`) once ingestion surpasses tens of thousands of files.
+- **Omitting `checkpointLocation` or deleting the checkpoint directory during routine code deploys:** Symptom: Auto Loader loses its RocksDB ingested-file state and either refuses to restart or duplicates historical Bronze files. Fix: store checkpoints in durable versioned paths outside ephemeral `/tmp` directories.
+- **Manually editing production Workflows through the Databricks UI without Asset Bundles:** Symptom: undocumented UI cluster overrides diverge from `dev` and break during incident recovery. Fix: manage jobs, pipelines, and cluster policies strictly via `databricks.yml` Asset Bundles checked into Git.
+- **Putting `expect_or_fail` on flaky non-critical optional columns:** Symptom: 0.1% missing marketing metadata pages the on-call engineer at 2 AM and stalls billing tables. Fix: reserve `expect_or_fail` for primary-key and financial invariants, and route messy optional rows with `expect` or `expect_or_drop` + quarantine tables.
+
+## Practice
+
+Build Auto Loader rescued-data handling and DLT expectation gates in Python and audit real taxi quality thresholds in SQL:
+
+- <a href={withBase('/problems/py-72-databricks-dlt-expectation-router/')}>Evaluate Databricks DLT Expectations and Auto Loader Rescued Data</a>: implement `warn`, `drop`, `fail`, and `_rescued_data`
+  capture in Python.
+- <a href={withBase('/problems/sql-129-dq-null-and-negative-fare-audit/')}>Audit Null Counts and Negative Fares in NYC Taxi</a>: measure real anomaly rates before configuring DLT expectation
+  thresholds.
+- <a href={withBase('/labs/04-pyspark-skewed-join/')}>Lab 04: PySpark Skewed Join Fix</a>: tune Spark shuffle partitions and key salting locally in Docker.
+
+## Check yourself
+
+<Quiz
+  client:load
+  quizId="pipelines-databricks-autoloader-dlt"
+  questions={[
+    {
+      id: 'q1-autoloader-mode',
+      prompt: 'When does Auto Loader File Notification mode (SQS/Event Grid) dramatically outperform Directory Listing mode?',
+      correctIndex: 1,
+      options: [
+        {
+          label: 'A',
+          text: 'Only when the input directory has fewer than 10 small CSV files.',
+          explanation: 'Directory listing is fast on tiny folders without extra queue setup.',
+        },
+        {
+          label: 'B',
+          text: 'When raw buckets contain millions of files across nested folders where repeated LIST calls become slow and costly.',
+          explanation: 'Queue notifications deliver new file events in O(1) without scanning all existing directory keys.',
+        },
+        {
+          label: 'C',
+          text: 'When running without a Spark checkpoint location.',
+          explanation: 'Auto Loader always requires a durable checkpointLocation to track processed files in RocksDB.',
+        },
+        {
+          label: 'D',
+          text: 'Only for reading static single-node SQLite databases.',
+          explanation: 'Auto Loader reads cloud object storage prefixes (S3, ADLS Gen2, GCS).',
+        },
+      ],
+    },
+    {
+      id: 'q2-rescued-data',
+      prompt: 'What problem does Auto Loader _rescued_data solve when upstream JSON schemas drift unexpectedly?',
+      correctIndex: 0,
+      options: [
+        {
+          label: 'A',
+          text: 'Unparsed or unexpected columns are captured cleanly as a JSON string column so no raw values vanish silently while target schemas stay intact.',
+          explanation: 'Engineering teams can replay or extract fields from _rescued_data without data loss or overnight pipeline aborts.',
+        },
+        {
+          label: 'B',
+          text: 'It automatically drops the entire cloud container.',
+          explanation: '_rescued_data preserves unexpected payload keys safely inside the Bronze row.',
+        },
+        {
+          label: 'C',
+          text: 'It converts Parquet files into unindexed XML.',
+          explanation: 'It stores unexpected attributes as JSON text inside a Delta column.',
+        },
+        {
+          label: 'D',
+          text: 'It encrypts IAM credentials inside notebooks.',
+          explanation: 'Secrets belong in Key Vault or Databricks secret scopes, not _rescued_data.',
+        },
+      ],
+    },
+    {
+      id: 'q3-dlt-expect',
+      prompt: 'Which Delta Live Tables expectation action removes bad rows from the target table while keeping the pipeline running and recording dropped counts?',
+      correctIndex: 2,
+      options: [
+        {
+          label: 'A',
+          text: '@dlt.expect (retain and warn)',
+          explanation: 'expect retains invalid rows in the output table while logging metrics.',
+        },
+        {
+          label: 'B',
+          text: '@dlt.expect_or_fail (circuit breaker)',
+          explanation: 'expect_or_fail immediately aborts the pipeline update on violation.',
+        },
+        {
+          label: 'C',
+          text: '@dlt.expect_or_drop',
+          explanation: 'expect_or_drop discards violating records cleanly before writing to the Silver or Gold Delta table.',
+        },
+        {
+          label: 'D',
+          text: '@dlt.ignore_all',
+          explanation: 'That decorator does not exist in DLT.',
+        },
+      ],
+    },
+    {
+      id: 'q4-dabs',
+      prompt: 'Why should data teams deploy Databricks Workflows and DLT pipelines using Databricks Asset Bundles (databricks.yml) rather than manual UI edits?',
+      correctIndex: 3,
+      options: [
+        {
+          label: 'A',
+          text: 'Because UI-created jobs cannot use Job Compute clusters.',
+          explanation: 'The UI supports Job clusters, but manual clicks create configuration drift between dev and prod.',
+        },
+        {
+          label: 'B',
+          text: 'Because Asset Bundles bypass Unity Catalog security checks.',
+          explanation: 'DABs integrate directly with Unity Catalog permissions and service principals.',
+        },
+        {
+          label: 'C',
+          text: 'Because Asset Bundles replace SQL with C++ macros.',
+          explanation: 'DABs wrap existing SQL, Python, dbt, and DLT assets cleanly.',
+        },
+        {
+          label: 'D',
+          text: 'Declarative YAML enables Git code review, parameterized dev/staging/prod targets, and automated CI/CD deployments.',
+          explanation: 'Infrastructure-as-code bundling prevents manual drift and automates safe multi-environment releases.',
+        },
+      ],
+    },
+  ]}
+/>
+
+<noscript>
+  <p>
+    Enable JavaScript for interactive quiz grading. Self-check summary answers: 1-B (File Notifications deliver new keys in O(1) across millions of files), 2-A (_rescued_data preserves drifted fields
+    without dropping data), 3-C (expect_or_drop removes invalid records cleanly), 4-D (Asset Bundles enable Git-reviewed CI/CD across dev/staging/prod).
+  </p>
+</noscript>
+
+## Further reading
+
+<FurtherReading
+  items={[
+    {
+      title: 'Databricks Documentation: What Is Auto Loader?',
+      url: 'https://docs.databricks.com/aws/en/ingestion/cloud-object-storage/auto-loader/',
+      note: 'Directory listing vs file notification queues, RocksDB state, and _rescued_data schema evolution.',
+    },
+    {
+      title: 'Databricks Documentation: Lakeflow Declarative Pipelines (DLT)',
+      url: 'https://docs.databricks.com/aws/en/dlt/',
+      note: 'Streaming tables, materialized views, and data quality expectations.',
+    },
+    {
+      title: 'Databricks Documentation: Databricks Asset Bundles (DABs)',
+      url: 'https://docs.databricks.com/aws/en/dev-tools/bundles/',
+      note: 'Managing multi-task Workflows and DLT configurations cleanly in Git CI/CD.',
+    },
+  ]}
+/>
